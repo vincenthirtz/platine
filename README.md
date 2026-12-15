@@ -433,7 +433,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.3.0.vsix --force
+code --install-extension platine-dj-0.4.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
