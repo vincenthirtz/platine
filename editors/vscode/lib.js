@@ -8,7 +8,7 @@ const MASTER = {
   delaytime: 'Durée du delay en temps : `0.75` = croche pointée.',
   delayfb: 'Réinjection du delay (0 à 0.95).',
   master: 'Volume général (1 = normal).',
-  map: 'Affecte un bouton ou potard MIDI : `map cc 21 filter`, `map note 36 mute kick`.',
+  map: 'Affecte un bouton ou potard MIDI : `map cc 21 filter`, `map note 36 mute kick`, `map note 11 ch 1 play a`, `map bend ch 1 pitch a 8`. La commande `learn` de Platine les écrit pour toi.',
   scene: 'Scène : `scene drop kick hats bass`, puis la commande `scene drop` en live (bascule à la mesure suivante).',
 };
 
@@ -44,8 +44,11 @@ const SCALES = ['major', 'minor', 'dorian', 'phrygian', 'lydian', 'mixolydian', 
 const CHORDS = { maj: '0 4 7', min: '0 3 7', dim: '0 3 6', aug: '0 4 8', sus2: '0 2 7', sus4: '0 5 7', five: '0 7', six: '0 4 7 9', m6: '0 3 7 9', 7: '0 4 7 10', maj7: '0 4 7 11', min7: '0 3 7 10', dim7: '0 3 6 9', m7b5: '0 3 6 10', 9: '0 4 7 10 14', maj9: '0 4 7 11 14', min9: '0 3 7 10 14', add9: '0 4 7 14', min11: '0 3 7 10 14 17' };
 const ARP = { up: 'Du grave à l\'aigu.', down: 'De l\'aigu au grave.', updown: 'Monte, puis descend au pas suivant.', random: 'Ordre au hasard (reproductible).' };
 const EVERY_OPS = ['rev', 'fast', 'slow', 'mute', 'degrade'];
-const MAP_CC = ['filter', 'fader', 'eq', 'bpm', 'xfade'];
-const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue'];
+const MAP_CC = ['filter', 'fader', 'eq', 'bpm', 'xfade', 'vol', 'pitch', 'jog'];
+const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue', 'cuepoint', 'sync', 'hot', 'loop', 'jump'];
+const DECKS = ['a', 'b', 'c', 'd'];
+// Actions dont le premier argument est un deck (facultatif pour filter, eq et play).
+const MAP_DECK = ['vol', 'pitch', 'jog', 'cuepoint', 'sync', 'hot', 'loop', 'jump', 'filter', 'eq', 'play'];
 const LFO = { sin: 'LFO sinus : `lpf sin 300 3000 16` (min, max, mesures).', tri: 'LFO triangle.', saw: 'LFO dent de scie (monte puis retombe).', sqr: 'LFO carré.', rand: 'Valeur au hasard à chaque note : `gain rand 0.3 0.8`.' };
 
 /** Erreurs et remarques de `platine check --json` → positions dans le texte (lignes à partir de 0). */
@@ -112,8 +115,20 @@ function completions(line, col, prevLines, ctx) {
   if (first === null && !/^\s/.test(line)) return fromMap(MASTER, 'keyword');
   if (first === 'map') {
     const n = words.length - (startsNew ? 0 : 1);
-    if (n === 1) return [item('cc', 'keyword', 'Potentiomètre / fader (control change).'), item('note', 'keyword', 'Bouton / pad (note).')];
-    if (n === 3) return (words[1] === 'cc' ? MAP_CC : MAP_NOTE).map((a) => item(a, 'keyword'));
+    if (n === 1) return [item('cc', 'keyword', 'Potentiomètre / fader (control change).'), item('note', 'keyword', 'Bouton / pad (note).'), item('bend', 'keyword', 'Pitch bend 14 bits (fader de pitch).')];
+    // map cc N [ch C] action… ; map bend [ch C] pitch D N
+    let at = words[1] === 'bend' ? 2 : 3;
+    if (words[at] === 'ch' && n > at) at += 2;
+    if (n === at) {
+      const acts = words[1] === 'bend' ? ['pitch'] : words[1] === 'cc' ? MAP_CC : MAP_NOTE;
+      const ch = words[at - 2] === 'ch' ? [] : [item('ch', 'keyword', 'Canal MIDI (1 à 16), si le contrôleur en utilise un par deck.')];
+      return [...acts.map((a) => item(a, 'keyword')), ...ch];
+    }
+    if (n === at + 1 && MAP_DECK.includes(prev)) {
+      const decks = DECKS.map((x) => item(x, 'keyword', 'Deck ' + x.toUpperCase()));
+      return prev === 'eq' ? [...decks, ...['low', 'mid', 'high'].map((b) => item(b, 'keyword'))] : decks;
+    }
+    if (words[at] === 'eq' && n === at + 2 && DECKS.includes(prev)) return ['low', 'mid', 'high'].map((b) => item(b, 'keyword'));
     if (['fader', 'mute', 'solo', 'cue'].includes(prev)) return tracks.map((t) => item(t, 'track'));
     if (['eq', 'kill'].includes(prev)) return ['low', 'mid', 'high'].map((b) => item(b, 'keyword'));
     return [];

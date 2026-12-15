@@ -16,7 +16,7 @@ use ratatui::widgets::{Block, BorderType, Paragraph};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::engine::{Cmd, Shared};
-use crate::engine::{CueTarget, SLOTS};
+use crate::engine::{CueTarget, DECKS, SIDE_A, SIDE_B, SLOTS, THRU};
 use crate::lang::name_hash;
 use crate::lang::MAX_TRACKS;
 use crate::live::deck_letter;
@@ -183,7 +183,7 @@ Raccourcis : Alt+1…9 mute/démute la piste N · ←/→ filtre DJ · Échap fi
              F3 tap tempo · F9/F10 nudge -/+5 ms · F6/F7/F8 kill basses/médiums/aigus · ↑/↓ historique · F2 play/stop · F5 recharger · Ctrl+C quitter";
 
 fn draw(f: &mut Frame, ui: &Ui, c: &Control, shared: &Shared) {
-    let n = c.tracks.len().max(1) as u16 + u16::from(c.dual());
+    let n = track_rows(c);
     let [head, tracks, log, input, foot] = Layout::vertical([
         Constraint::Length(4),
         Constraint::Length(n + 4),
@@ -193,7 +193,7 @@ fn draw(f: &mut Frame, ui: &Ui, c: &Control, shared: &Shared) {
     ])
     .areas(f.area());
     draw_header(f, head, ui, c, shared);
-    draw_tracks(f, tracks, ui, c, shared.pos_now());
+    draw_tracks(f, tracks, ui, c, shared);
 
     let block = panel(" journal ");
     let inner = block.inner(log);
@@ -249,6 +249,10 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
     if c.external {
         l1.push(Span::styled(" (MIDI)", Style::new().fg(DIM)));
     }
+    if c.link.is_some() {
+        let (txt, color) = if c.link_peers > 0 { (format!(" Link ● {}", c.link_peers), Color::LightGreen) } else { (" Link ○".to_string(), DIM) };
+        l1.push(Span::styled(txt, Style::new().fg(color).add_modifier(Modifier::BOLD)));
+    }
     l1.push(Span::styled("    filtre ", Style::new().fg(DIM)));
     l1.extend(filter_knob(c.filter));
     l1.push(Span::styled("    EQ ", Style::new().fg(DIM)));
@@ -300,11 +304,19 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
     }
     l2.push(Span::styled(format!("  ·  {version}{}", c.info.join("  ·  ")), Style::new().fg(DIM)));
     let l2 = Line::from(l2);
-    let files: Vec<String> = c
-        .decks
-        .iter()
-        .enumerate()
-        .filter_map(|(i, d)| d.as_ref().map(|d| if c.dual() { format!("{} {}", deck_letter(i), d.file_name) } else { d.file_name.clone() }))
+    let files: Vec<String> = (0..DECKS)
+        .filter_map(|i| {
+            let what = if let Some(d) = &c.decks[i] {
+                d.file_name.clone()
+            } else if let Some(m) = &c.media[i] {
+                m.name.clone()
+            } else if c.input_deck == Some(i) {
+                "entrée".to_string()
+            } else {
+                return None;
+            };
+            Some(if c.dual() { format!("{} {what}", deck_letter(i)) } else { what })
+        })
         .collect();
     let title = format!(" PLATINE — {} ", files.join(" · "));
     let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
@@ -378,18 +390,70 @@ fn grid(track: &crate::lang::Track, pos: f64, silent: bool) -> Vec<Span<'static>
 
 const GRID_W: usize = 21;
 
-fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, pos: f64) {
+/// Réglages non neutres d'une tranche de console (« vol 80% · B✕ · filtre -0.30 »).
+fn strip_tag(c: &Control, d: usize) -> String {
+    let s = &c.strips[d];
+    let mut v = Vec::new();
+    if s.vol < 0.995 {
+        v.push(format!("vol {:.0}%", s.vol * 100.0));
+    }
+    for (b, label) in ["B", "M", "A"].iter().enumerate() {
+        if s.eq[b] < 0.01 {
+            v.push(format!("{label}✕"));
+        } else if (s.eq[b] - 1.0).abs() > 0.01 {
+            v.push(format!("{label}{:.0}%", s.eq[b] * 100.0));
+        }
+    }
+    if s.filter.abs() > 0.01 {
+        v.push(format!("filtre {:+.2}", s.filter));
+    }
+    // Seulement si ce n'est pas l'affectation par défaut (A → côté A, B → côté B, C et D hors crossfader).
+    if s.assign != [SIDE_A, SIDE_B, THRU, THRU][d] {
+        v.push(match s.assign {
+            SIDE_A => "xf A".into(),
+            SIDE_B => "xf B".into(),
+            _ => "hors xf".into(),
+        });
+    }
+    v.join(" · ")
+}
+
+/// Decks sans set (morceau, entrée) : une ligne chacun.
+fn media_decks(c: &Control) -> Vec<usize> {
+    (0..DECKS).filter(|&d| c.media[d].is_some() || c.input_deck == Some(d)).collect()
+}
+
+/// Lignes du panneau des pistes (pour la mise en page).
+fn track_rows(c: &Control) -> u16 {
+    let set_decks = (0..DECKS).filter(|&d| c.decks[d].is_some()).count();
+    let sep = if c.dual() { set_decks } else { 0 };
+    (c.tracks.len() + sep + media_decks(c).len()).max(1) as u16
+}
+
+/// Barre de progression d'un morceau.
+fn progress(frac: f64, w: usize) -> String {
+    let k = (frac.clamp(0.0, 1.0) * (w - 1) as f64).round() as usize;
+    (0..w).map(|i| if i < k { '━' } else if i == k { '●' } else { '─' }).collect()
+}
+
+fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared) {
+    let pos = shared.pos_now();
     let block = panel(" pistes ");
     let inner = block.inner(area);
     // La grille n'apparaît que si la fenêtre est assez large pour garder des vumètres lisibles.
     let show_grid = inner.width as usize >= 42 + GRID_W + 20;
     let width = (inner.width as usize).saturating_sub(42 + if show_grid { GRID_W } else { 0 }).max(8);
     let mut lines = Vec::new();
+    let mut last_deck = None;
     for (i, t) in c.tracks.iter().enumerate().take(SLOTS) {
-        if c.dual() && t.slot == MAX_TRACKS {
-            let name = c.decks[1].as_ref().map(|d| d.file_name.as_str()).unwrap_or("");
-            lines.push(Line::styled(format!("  ── deck B · {name} ──"), Style::new().fg(DIM)));
+        let d = t.slot / MAX_TRACKS;
+        if c.dual() && last_deck != Some(d) {
+            let name = c.decks[d].as_ref().map(|x| x.file_name.as_str()).unwrap_or("");
+            let tag = strip_tag(c, d);
+            let tag = if tag.is_empty() { String::new() } else { format!(" · {tag}") };
+            lines.push(Line::styled(format!("  ── deck {} · {name}{tag} ──", deck_letter(d)), Style::new().fg(DIM)));
         }
+        last_deck = Some(d);
         let s = t.slot;
         let muted = c.mutes.contains(&t.name);
         let soloed = c.solo.as_ref() == Some(&t.name);
@@ -428,7 +492,63 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, pos: f64) {
         }
         lines.push(Line::from(spans));
     }
-    if c.tracks.is_empty() {
+    // Morceaux et entrée : une ligne par deck.
+    for d in media_decks(c) {
+        let v = shared.deck(d);
+        let mut spans = vec![Span::styled(format!("{} ", deck_letter(d)), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))];
+        if let Some(m) = &c.media[d] {
+            let (icon, color) = if m.loading {
+                ("⏳", DIM)
+            } else if v.playing {
+                ("▶", Color::LightGreen)
+            } else if v.waiting {
+                ("…", Color::Yellow)
+            } else {
+                ("■", DIM)
+            };
+            spans.push(Span::styled(format!("{icon} "), Style::new().fg(color)));
+            spans.push(Span::styled(format!("{:<20.20}", m.name), Style::new().fg(Color::White).add_modifier(Modifier::BOLD)));
+            if m.loading {
+                spans.push(Span::styled(" chargement et analyse du tempo…", Style::new().fg(DIM)));
+            } else if !v.player {
+                spans.push(Span::styled(format!(" {:6.2} bpm", m.meta.bpm), Style::new().fg(Color::White)));
+            } else {
+                let frac = if m.secs > 0.0 { v.secs / m.secs } else { 0.0 };
+                spans.push(Span::styled(format!(" {} ", progress(frac, 16)), Style::new().fg(if v.playing { Color::White } else { DIM })));
+                spans.push(Span::styled(format!("{:>5}/{:<5}", crate::live::clock(v.secs), crate::live::clock(m.secs)), Style::new().fg(DIM)));
+                spans.push(Span::styled(format!(" {:6.2} bpm ", v.bpm), Style::new().fg(Color::White)));
+                if v.sync {
+                    spans.push(Span::styled("SYNC ", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
+                } else {
+                    let pct = (v.bpm as f64 / m.meta.bpm - 1.0) * 100.0;
+                    spans.push(Span::styled(format!("{pct:+.1}% "), Style::new().fg(ACCENT)));
+                }
+                if v.looping {
+                    spans.push(Span::styled("BOUCLE ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                }
+                if v.leader {
+                    spans.push(Span::styled("MAÎTRE ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                }
+            }
+        } else {
+            spans.push(Span::styled("◉ ", Style::new().fg(Color::LightGreen)));
+            spans.push(Span::styled(format!("{:<20.20}", "entrée audio"), Style::new().fg(Color::White).add_modifier(Modifier::BOLD)));
+            if c.follow {
+                spans.push(Span::styled(" FOLLOW ", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
+            }
+        }
+        spans.push(Span::raw(" "));
+        spans.extend(meter(ui.meters[d * MAX_TRACKS], width.min(24)));
+        let tag = strip_tag(c, d);
+        if !tag.is_empty() {
+            spans.push(Span::styled(format!("  {tag}"), Style::new().fg(ACCENT)));
+        }
+        if c.cue == CueTarget::Deck(d) {
+            spans.push(Span::styled("  CASQUE", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
+        }
+        lines.push(Line::from(spans));
+    }
+    if c.tracks.is_empty() && media_decks(c).is_empty() {
         lines.push(Line::styled("  (aucune piste : le code contient peut-être une erreur, voir le journal)", Style::new().fg(DIM)));
     }
     lines.push(Line::raw(""));
@@ -522,5 +642,26 @@ mod tests {
         render_with(60, 12, true);
         render(60, 12);
         render(20, 6);
+    }
+
+    #[test]
+    fn morceau_et_entree() {
+        let mut c = crate::live::test_control(&[("kick", "perc")]);
+        let meta = crate::media::Meta { bpm: 124.0, first_beat: 0.1, cue: 0.1, hot: [None; 8], manual: false };
+        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "Mon morceau".into(), meta, secs: 372.0, loading: false });
+        c.input_deck = Some(2);
+        c.follow = true;
+        c.strips[1].eq[0] = 0.0;
+        c.strips[1].assign = SIDE_B;
+        c.strips[2].assign = SIDE_B;
+        let shared = Shared::new();
+        let mut term = ratatui::Terminal::new(TestBackend::new(140, 22)).unwrap();
+        term.draw(|f| draw(f, &test_ui(), &c, &shared)).unwrap();
+        let buf = term.backend().buffer().clone();
+        let s: String = (0..22).map(|y| (0..140).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        println!("{s}");
+        for needle in ["A set.dj · B Mon morceau · C entrée", "B ■ Mon morceau", "entrée audio", "FOLLOW", "B✕", "124.00 bpm", "xf B"] {
+            assert!(s.contains(needle), "manque « {needle} »");
+        }
     }
 }

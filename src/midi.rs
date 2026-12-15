@@ -352,6 +352,7 @@ mod tests {
     /// Moteur réel cadencé en temps réel + boucle d'horloge : mesure la régularité des impulsions.
     #[test]
     fn horloge_sortante_reguliere() {
+        let _rt = crate::realtime_test();
         use crate::engine::Engine;
         use crate::samples::SampleBank;
         let shared = Arc::new(Shared::new());

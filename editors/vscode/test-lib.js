@@ -21,10 +21,16 @@ assert.ok(labels('bass ').includes('saw'), 'après un nom de piste : formes d\'o
 assert.ok(labels('bass saw "c2" lpf ').includes('sin'), 'après un paramètre : LFO');
 assert.ok(labels('bass saw "c2" ').includes('chorus'));
 assert.ok(labels('      ', 6, ['bass saw "c2"']).includes('gain'), 'ligne indentée : paramètres');
-assert.deepStrictEqual(labels('map '), ['cc', 'note']);
+assert.deepStrictEqual(labels('map '), ['cc', 'note', 'bend']);
 assert.ok(labels('map cc 21 ').includes('xfade') && !labels('map cc 21 ').includes('tap'));
 assert.ok(labels('map note 36 ').includes('scene'));
 assert.deepStrictEqual(labels('map note 36 mute '), ['kick', 'bass']);
+assert.ok(labels('map note 11 ').includes('ch') && labels('map note 11 ').includes('hot'));
+assert.ok(labels('map note 11 ch 1 ').includes('cuepoint') && !labels('map note 11 ch 1 ').includes('ch'), 'action après le canal');
+assert.deepStrictEqual(labels('map bend ch 1 '), ['pitch']);
+assert.deepStrictEqual(labels('map cc 19 ch 2 vol '), ['a', 'b', 'c', 'd']);
+assert.ok(labels('map cc 4 eq ').includes('b') && labels('map cc 4 eq ').includes('low'), 'eq : deck ou bande');
+assert.deepStrictEqual(labels('map cc 4 eq b '), ['low', 'mid', 'high']);
 assert.deepStrictEqual(labels('scene drop '), ['kick', 'bass']);
 assert.ok(labels('kick "bd" every 4 ').includes('rev'));
 // Survol

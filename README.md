@@ -2,6 +2,14 @@
 
 Tu écris ton set dans un fichier texte `.dj` avec ton éditeur, tu sauvegardes, et la musique change **au début de la mesure suivante**, sans jamais décrocher du tempo. Une erreur de frappe ? Elle s'affiche (avec une suggestion : « tu voulais dire « kick » ? ») et l'ancien code continue de jouer.
 
+Et pour mixer, Platine sait aussi :
+- jouer **tes morceaux** (MP3, FLAC, WAV…) calés au tempo ;
+- prendre ta **platine vinyle** par l'entrée audio ;
+- se piloter avec **ton contrôleur DJ** ;
+- se synchroniser avec **Rekordbox, Traktor, Serato ou Ableton** par Ableton Link.
+
+Voir [Mixer avec Platine](#mixer-avec-platine).
+
 ```
 kick  "bd*4"                       gain 1.1
 hats  "[~ hh]*4"                   gain 0.5 cut 1
@@ -37,14 +45,14 @@ Ouvre `monset.dj` dans VS Code à côté du terminal, et retire les `//` devant 
 
 | Commande | Rôle |
 |---|---|
-| `platine live a.dj [b.dj] [options]` | joue en live (interface plein écran) ; un 2e fichier va sur le deck B |
+| `platine live a.dj [b.mp3] [options]` | joue en live (interface plein écran) ; le 2e fichier (set ou morceau) va sur le deck B |
 | `platine render set.dj -o x.wav --bars 16` | rendu hors-ligne ; `--stems` une piste par fichier, `--normalize` crête à -1 dBFS |
 | `platine check set.dj` | vérifie le code sans jouer (erreurs et remarques) ; `--json --stdin` pour les éditeurs |
 | `platine new set.dj --style house` | crée un set de départ, avec les samples de démo `brk` et `stab` |
 | `platine tuto [dossier]` | tutoriel en 8 leçons |
-| `platine devices` / `platine midi` | liste les sorties audio / les ports MIDI |
+| `platine devices` / `platine midi` | liste les sorties et entrées audio / les ports MIDI |
 
-Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--midi-out <port>`, `--midi-in <port>`, `--midi-ctl <port>` (contrôleur), `--cue <sortie>` (casque de pré-écoute), `--midi-offset <ms>`, `--plain` (console texte simple, utile pour les scripts).
+Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--midi-out <port>`, `--midi-in <port>`, `--midi-ctl <port>` (contrôleur), `--cue <sortie>` (casque de pré-écoute), `--midi-offset <ms>`, `--plain` (console texte simple, utile pour les scripts), `--input <entrée>` (platine vinyle, micro… ; `pc` = ce que joue le PC), `--link` (Ableton Link), `--map <fichier>` (affectations du contrôleur).
 
 ### Interface live
 
@@ -136,6 +144,118 @@ platine live set.dj suite.dj        # ou, en cours de set : load b suite.dj
 Les deux fichiers jouent sur la **même horloge**. Le deck B entre sur une frontière de mesure (ou de `quant`), et son `bpm` ne s'impose pas au tempo en cours. Chaque fichier se recharge à chaque sauvegarde, avec ses propres `samples/`.
 
 Le crossfader est à puissance constante : pas de creux de volume au milieu. Un deck seul joue toujours à fond. Les pistes du deck B sont préfixées `b.` dans les commandes (`mute b.kick`, `fader b.bass 0.5`). Une transition typique : `load b suite.dj`, `xf b 16`, puis `eject a` une fois arrivé.
+
+Il y a en fait **quatre decks** (A à D). Par défaut, A est à gauche du crossfader, B à droite, et C et D passent hors crossfader (`assign c a` les y met). `decks` affiche leur état.
+
+## Mixer avec Platine
+
+### Tes morceaux
+
+```powershell
+platine live set.dj morceau.mp3        # ou en cours de set : load b morceau.mp3
+platine live morceau.mp3               # un morceau seul : il mène le tempo
+```
+
+Formats lus : MP3, FLAC, WAV, AIFF, OGG Vorbis, AAC et ALAC (M4A). Au chargement, Platine :
+1. décode le fichier, en arrière-plan : le son ne décroche pas ;
+2. **détecte son tempo et sa grille**, en moins d'une seconde ;
+3. garde le résultat en cache, avec tes cues, dans `%LOCALAPPDATA%\platine\pistes\`.
+
+Un morceau est **synchronisé** par défaut :
+- il joue au tempo du set, calé sur la phase du maître ;
+- `play b` le fait partir sur le bon temps de la mesure (le « un » sur le « un »).
+
+Un morceau chargé seul impose son tempo au set.
+
+| Commande (D = deck a, b, c ou d) | Rôle |
+|---|---|
+| `play D` / `pause D` | lecture / pause |
+| `cp D` | bouton CUE : à l'arrêt, pose le point de cue ; en lecture, y revient |
+| `hot D 1` / `hot D 1 del` | hot cue 1 à 8 : le pose s'il est libre, sinon y saute / l'efface |
+| `loop D 4` / `loop D off` | boucle de 4 temps (calée sur la grille) / sortie de boucle |
+| `jump D 16` / `jump D -16` | saute de 16 temps en avant / en arrière, sans perdre la phase |
+| `seek D 1:30` | va à 1 min 30 |
+| `sync D off` / `pitch D 2.5` | joue au pitch, en %, comme sur une platine (sans keylock) |
+| `master D` / `master off` | le tempo du set suit ce morceau joué au pitch |
+| `grid D bpm 127.5` | corrige le tempo détecté ; aussi `grid D here` (1er temps ici), `grid D +10` (décale de 10 ms), `grid D x2`, `grid D /2` |
+
+Dans l'interface, chaque morceau a sa ligne :
+- avancement et temps ;
+- bpm, `SYNC` ou pitch en % ;
+- les états `BOUCLE` et `MAÎTRE` ;
+- le niveau.
+
+### Console : une tranche par deck
+
+Comme sur une table de mixage, chaque deck a son volume, son EQ 3 bandes et son filtre, avant le crossfader. Le master garde son propre filtre et son isolateur (`filter`, `eq`, `kill`).
+
+| | |
+|---|---|
+| `vol D 0.8` | volume de la tranche |
+| `eq D low 0` / `kill D low` / `eq D reset` | EQ de la tranche (0 … 1.5) / coupe ou rétablit une bande / tout au neutre |
+| `filter D -0.4` | filtre de la tranche (négatif = passe-bas, positif = passe-haut) |
+| `assign D a` / `b` / `thru` | côté du crossfader, ou hors crossfader |
+| `cue D` | pré-écoute du deck au casque (avec `--cue`), après son EQ |
+
+### Platine vinyle, micro, ou ce que joue le PC
+
+```powershell
+platine devices                                   # liste aussi les entrées
+platine live set.dj --input "Line In"             # la carte son où arrive ta platine
+platine live set.dj --input pc                    # capte ce que joue le PC (sortie par défaut)
+platine live set.dj --input "pc:CABLE Input" --device "Haut-parleurs"
+```
+
+L'entrée arrive sur le premier deck libre à partir de B, avec sa tranche : volume, EQ, filtre, crossfader et casque. `load c input` la déplace. Le tempo d'un vinyle n'est pas connu d'avance : `follow` fait suivre au set le tempo de l'entrée, qu'il réanalyse toutes les 2 s. `follow off` arrête de le suivre.
+
+`--input pc` capte la musique d'un autre lecteur, mais il faut que ce lecteur joue sur **une autre sortie** que Platine, sinon le son bouclerait (Platine refuse ce cas). Avec un câble virtuel (VB-Cable, Voicemeeter) :
+1. le lecteur joue dans le câble ;
+2. Platine le capte par `--input "pc:CABLE"` ;
+3. Platine sort sur tes enceintes.
+
+> **Spotify, Deezer, Apple Music…** n'offrent pas d'accès direct à leur flux audio, qui est chiffré (DRM), et leurs conditions d'utilisation interdisent de le capter ou de le diffuser. Techniquement, `--input pc` l'entend comme n'importe quel son du PC. C'est utilisable pour t'entraîner chez toi, **pas pour jouer en public**. Pour mixer en soirée, utilise des fichiers que tu as achetés (Bandcamp, Beatport…).
+
+### Ton contrôleur DJ
+
+```powershell
+platine midi                                       # trouve le nom de ton contrôleur
+platine live set.dj --midi-ctl "DDJ"               # puis, dans Platine :
+learn
+```
+
+`learn` demande les contrôles un par un, pour les decks A et B puis le crossfader :
+- play, CUE, sync, casque ;
+- hot cues 1 à 4, boucle ;
+- volume, EQ aigus / médiums / basses, filtre ;
+- pitch, jog.
+
+Touche le bouton ou tourne le potard demandé. `skip` passe un contrôle absent. À la fin, Platine écrit `controleur.map` à côté du set et le recharge **automatiquement** aux lancements suivants ; `--map autre.map` en choisit un autre. Le fichier se modifie à la main, avec la même syntaxe que les `map` d'un set :
+
+```
+map note 11 ch 1 play a         // ch : canal MIDI (1 à 16), si le contrôleur en utilise un par deck
+map note 12 ch 1 cuepoint a
+map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, loop a 4, jump a -16
+map cc 19 ch 1 vol a
+map cc 7 ch 1 eq a high         // eq D low|mid|high, filter D
+map bend ch 1 pitch a 8         // fader de pitch 14 bits, ±8 % (une plage négative l'inverse)
+map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à l'arrêt
+```
+
+Pas encore de retour lumineux (LED) vers le contrôleur.
+
+### Avec Rekordbox, Traktor, Serato, Ableton… (Ableton Link)
+
+```powershell
+platine live set.dj --link          # ou en cours de set : link / link off
+```
+
+Platine rejoint la session **Ableton Link** du réseau local : même machine, ou un autre PC sur le même Wi-Fi. Le tempo est partagé dans les deux sens et la mesure est alignée. L'en-tête affiche `Link ● 2` (2 autres participants). Activez Link dans l'autre logiciel :
+- dans Rekordbox et Traktor, c'est le bouton **LINK** ;
+- dans Serato, Ableton Link s'active dans les réglages.
+
+À la première utilisation, le pare-feu Windows peut demander d'autoriser Platine sur le réseau privé.
+
+Pour synchroniser une machine ou un logiciel **sans Link**, utilise l'horloge MIDI (voir [Synchro MIDI](#synchro-midi)).
 
 ## Le langage `.dj`
 
@@ -255,6 +375,8 @@ map note 37 kill low      // aussi : solo PISTE, tap, back, play, nudge 10, scen
 
 Si le même port sert d'horloge (`--midi-in`) et de contrôleur (`--midi-ctl`), une seule connexion fait les deux.
 
+Pour un contrôleur DJ (decks, jog, pitch, hot cues), `learn` écrit les affectations pour toi : voir [Ton contrôleur DJ](#ton-contrôleur-dj).
+
 ### Remarques non bloquantes
 
 Certaines lignes sont valides mais louches : Platine les joue quand même et l'affiche avec ⚠, en live, dans `check` et dans `render`. Par exemple :
@@ -320,10 +442,14 @@ node test-lib.js     # tests de la logique de l'extension
 ```
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
-  live.rs     sortie audio (cpal), decks et fichiers surveillés (notify), historique, commandes, contrôleur
+  live.rs     sortie et entrée audio (cpal), decks et fichiers surveillés (notify), historique, commandes, contrôleur, learn
   tui.rs      interface plein écran (ratatui)
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
-  engine.rs   séquenceur précis à l'échantillon, 2 decks, crossfader, scènes, casque, bus d'effets, isolateur, limiteur, PLL
+  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque, bus d'effets, isolateur, limiteur, PLL
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles, pitch, interpolation Hermite
+  media.rs    décodage des fichiers audio (symphonia), cache des grilles et des cues
+  analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
+  link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)
   voice.rs    batterie synthétisée, synthés (PolyBLEP, Karplus-Strong, FM), samples (tranches, fit, stretch), crush
   lang.rs     analyse des fichiers .dj, suggestions, remarques, affectations MIDI
   pattern.rs  mini-notation des motifs (+ tests)
@@ -333,7 +459,7 @@ tuto/         les 8 leçons de `platine tuto`
 editors/vscode/  extension VS Code pour les .dj
 ```
 
-Règles temps réel : le thread audio ne prend **aucun verrou** et **n'alloue pas**. Le code compilé lui arrive par un canal, et l'ancien set repart vers un autre thread pour y être libéré. L'enregistrement passe par un tampon circulaire sans verrou (`rtrb`). La position est publiée par un *seqlock*, ce qui permet à l'horloge MIDI et à l'interface de la lire et de l'extrapoler sans jamais bloquer l'audio.
+Règles temps réel : le thread audio ne prend **aucun verrou** et **n'alloue pas**. Le code compilé lui arrive par un canal, et l'ancien set repart vers un autre thread pour y être libéré. Les morceaux décodés arrivent de la même façon, et l'ancien lecteur repart libérer sa mémoire ailleurs. L'enregistrement et l'entrée audio passent par des tampons circulaires sans verrou (`rtrb`). La position est publiée par un *seqlock*, ce qui permet à l'horloge MIDI et à l'interface de la lire et de l'extrapoler sans jamais bloquer l'audio.
 
 ```powershell
 cargo test      # langage, motifs, moteur, decks, horloge MIDI (dont un test en temps réel), interface

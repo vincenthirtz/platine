@@ -208,6 +208,8 @@ impl Params {
 pub enum MidiSrc {
     Cc(u8),
     Note(u8),
+    /// Pitch bend (souvent le pitch fader des contrôleurs DJ), 14 bits.
+    Bend,
 }
 
 /// Ce que déclenche un bouton / potentiomètre du contrôleur.
@@ -229,12 +231,80 @@ pub enum MapAction {
     Nudge(f32),
     Scene(String),
     Cue(String),
+    // Decks (0 = A … 3 = D) : potentiomètres
+    Vol(usize),
+    DeckEq(usize, usize),
+    DeckFilter(usize),
+    /// Pitch fader : ± N %.
+    Pitch(usize, f32),
+    /// Jog (valeurs relatives) : freine / pousse en lecture, déplace à l'arrêt.
+    Jog(usize),
+    // Decks : boutons
+    DeckPlay(usize),
+    CuePoint(usize),
+    Sync(usize),
+    Hot(usize, u8),
+    Loop(usize, f32),
+    Jump(usize, f32),
 }
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Mapping {
     pub src: MidiSrc,
+    /// Canal MIDI (1-16) ; None = tous les canaux.
+    pub ch: Option<u8>,
     pub action: MapAction,
+}
+
+/// Deck désigné par sa lettre.
+pub fn deck_of(w: &str) -> Option<usize> {
+    match w {
+        "a" | "A" => Some(0),
+        "b" | "B" => Some(1),
+        "c" | "C" => Some(2),
+        "d" | "D" => Some(3),
+        _ => None,
+    }
+}
+
+/// Une affectation réécrite comme dans un fichier (pour `learn`).
+pub fn map_line(m: &Mapping) -> String {
+    let src = match m.src {
+        MidiSrc::Cc(n) => format!("cc {n}"),
+        MidiSrc::Note(n) => format!("note {n}"),
+        MidiSrc::Bend => "bend".into(),
+    };
+    let ch = m.ch.map(|c| format!(" ch {c}")).unwrap_or_default();
+    let l = |d: usize| ["a", "b", "c", "d"][d.min(3)];
+    let band = |b: usize| ["low", "mid", "high"][b.min(2)];
+    let act = match &m.action {
+        MapAction::Filter => "filter".into(),
+        MapAction::Fader(t) => format!("fader {t}"),
+        MapAction::Eq(b) => format!("eq {}", band(*b)),
+        MapAction::Bpm(a, b) => format!("bpm {a} {b}"),
+        MapAction::Xfade => "xfade".into(),
+        MapAction::Mute(t) => format!("mute {t}"),
+        MapAction::Solo(t) => format!("solo {t}"),
+        MapAction::Kill(b) => format!("kill {}", band(*b)),
+        MapAction::Tap => "tap".into(),
+        MapAction::Back => "back".into(),
+        MapAction::Play => "play".into(),
+        MapAction::Nudge(ms) => format!("nudge {ms}"),
+        MapAction::Scene(n) => format!("scene {n}"),
+        MapAction::Cue(t) => format!("cue {t}"),
+        MapAction::Vol(d) => format!("vol {}", l(*d)),
+        MapAction::DeckEq(d, b) => format!("eq {} {}", l(*d), band(*b)),
+        MapAction::DeckFilter(d) => format!("filter {}", l(*d)),
+        MapAction::Pitch(d, r) => format!("pitch {} {r}", l(*d)),
+        MapAction::Jog(d) => format!("jog {}", l(*d)),
+        MapAction::DeckPlay(d) => format!("play {}", l(*d)),
+        MapAction::CuePoint(d) => format!("cuepoint {}", l(*d)),
+        MapAction::Sync(d) => format!("sync {}", l(*d)),
+        MapAction::Hot(d, n) => format!("hot {} {n}", l(*d)),
+        MapAction::Loop(d, b) => format!("loop {} {b}", l(*d)),
+        MapAction::Jump(d, b) => format!("jump {} {b}", l(*d)),
+    };
+    format!("map {src}{ch} {act}")
 }
 
 #[derive(Clone)]
@@ -591,10 +661,11 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
         }
     }
     for (k, (m, ln)) in set.maps.iter().zip(&map_lines).enumerate() {
-        if set.maps[..k].iter().any(|o| o.src == m.src) {
+        if set.maps[..k].iter().any(|o| o.src == m.src && o.ch == m.ch) {
             let what = match m.src {
                 MidiSrc::Cc(n) => format!("cc {n}"),
                 MidiSrc::Note(n) => format!("note {n}"),
+                MidiSrc::Bend => "bend".into(),
             };
             set.warnings.push(format!("ligne {ln} : {what} est affecté plusieurs fois (toutes les actions s'appliquent)"));
         }
@@ -619,58 +690,119 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     Ok(set)
 }
 
-const MAP_HELP: &str = "map cc N filter | fader PISTE | eq low|mid|high | bpm MIN MAX | xfade ; map note N mute PISTE | solo PISTE | kill low|mid|high | tap | back | play | nudge MS | scene NOM | cue a|b|PISTE|off";
+const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | hot D 1..8 | loop D 4 | jump D -16 ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
 
 fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
     let mut i = 1;
     let kind = word_at(toks, &mut i, ln, "map")?;
-    let n = num_at(toks, &mut i, ln, "map")?;
-    if !(0.0..=127.0).contains(&n) || n.fract() != 0.0 {
-        return err(ln, "map : numéro MIDI entre 0 et 127");
-    }
-    let src = match kind.as_str() {
-        "cc" => MidiSrc::Cc(n as u8),
-        "note" => MidiSrc::Note(n as u8),
-        _ => return err(ln, format!("map : 'cc' ou 'note' attendu ({MAP_HELP})")),
+    let src = if kind == "bend" {
+        MidiSrc::Bend
+    } else {
+        let n = num_at(toks, &mut i, ln, "map")?;
+        if !(0.0..=127.0).contains(&n) || n.fract() != 0.0 {
+            return err(ln, "map : numéro MIDI entre 0 et 127");
+        }
+        match kind.as_str() {
+            "cc" => MidiSrc::Cc(n as u8),
+            "note" => MidiSrc::Note(n as u8),
+            _ => return err(ln, format!("map : 'cc', 'note' ou 'bend' attendu ({MAP_HELP})")),
+        }
     };
+    let mut ch = None;
+    if matches!(toks.get(i), Some(Tok::Word(w)) if w == "ch") {
+        i += 1;
+        let c = num_at(toks, &mut i, ln, "ch")?;
+        if !(1.0..=16.0).contains(&c) || c.fract() != 0.0 {
+            return err(ln, "map : canal MIDI entre 1 et 16");
+        }
+        ch = Some(c as u8);
+    }
     let what = word_at(toks, &mut i, ln, "map")?;
-    let band = |i: &mut usize| -> Result<usize, LangError> {
-        match word_at(toks, i, ln, &what)?.as_str() {
+    let band_of = |w: &str| -> Result<usize, LangError> {
+        match w {
             "low" => Ok(0),
             "mid" => Ok(1),
             "high" => Ok(2),
             b => err(ln, format!("map : bande '{b}' inconnue (low, mid, high)")),
         }
     };
-    let cc = matches!(src, MidiSrc::Cc(_));
-    let action = match (cc, what.as_str()) {
-        (true, "filter") => MapAction::Filter,
-        (true, "fader") => MapAction::Fader(word_at(toks, &mut i, ln, "fader")?),
-        (true, "eq") => MapAction::Eq(band(&mut i)?),
-        (true, "bpm") => {
+    // Deck facultatif (filter, eq, play) : présent si le mot suivant est une lettre de deck.
+    let opt_deck = |i: &mut usize| -> Option<usize> {
+        match toks.get(*i) {
+            Some(Tok::Word(w)) => deck_of(w).inspect(|_| *i += 1),
+            _ => None,
+        }
+    };
+    let deck = |i: &mut usize| -> Result<usize, LangError> {
+        let w = word_at(toks, i, ln, &what)?;
+        deck_of(&w).map_or_else(|| err(ln, format!("map {what} : deck a, b, c ou d attendu, pas '{w}'")), Ok)
+    };
+    let action = match (src, what.as_str()) {
+        (MidiSrc::Bend, "pitch") => {
+            let d = deck(&mut i)?;
+            MapAction::Pitch(d, num_at(toks, &mut i, ln, "pitch")?)
+        }
+        (MidiSrc::Bend, w) => return err(ln, format!("map bend : seul « pitch D N » s'y affecte, pas '{w}'")),
+        (MidiSrc::Cc(_), "filter") => match opt_deck(&mut i) {
+            Some(d) => MapAction::DeckFilter(d),
+            None => MapAction::Filter,
+        },
+        (MidiSrc::Cc(_), "fader") => MapAction::Fader(word_at(toks, &mut i, ln, "fader")?),
+        (MidiSrc::Cc(_), "eq") => match opt_deck(&mut i) {
+            Some(d) => MapAction::DeckEq(d, band_of(&word_at(toks, &mut i, ln, "eq")?)?),
+            None => MapAction::Eq(band_of(&word_at(toks, &mut i, ln, "eq")?)?),
+        },
+        (MidiSrc::Cc(_), "bpm") => {
             let lo = num_at(toks, &mut i, ln, "bpm")?;
             let hi = num_at(toks, &mut i, ln, "bpm")?;
             MapAction::Bpm(lo.clamp(20.0, 400.0), hi.clamp(20.0, 400.0))
         }
-        (true, "xfade") => MapAction::Xfade,
-        (false, "mute") => MapAction::Mute(word_at(toks, &mut i, ln, "mute")?),
-        (false, "solo") => MapAction::Solo(word_at(toks, &mut i, ln, "solo")?),
-        (false, "kill") => MapAction::Kill(band(&mut i)?),
-        (false, "tap") => MapAction::Tap,
-        (false, "back") => MapAction::Back,
-        (false, "play") => MapAction::Play,
-        (false, "nudge") => MapAction::Nudge(num_at(toks, &mut i, ln, "nudge")?),
-        (false, "scene") => MapAction::Scene(word_at(toks, &mut i, ln, "scene")?),
-        (false, "cue") => MapAction::Cue(word_at(toks, &mut i, ln, "cue")?),
+        (MidiSrc::Cc(_), "xfade") => MapAction::Xfade,
+        (MidiSrc::Cc(_), "vol") => MapAction::Vol(deck(&mut i)?),
+        (MidiSrc::Cc(_), "pitch") => {
+            let d = deck(&mut i)?;
+            MapAction::Pitch(d, num_at(toks, &mut i, ln, "pitch")?)
+        }
+        (MidiSrc::Cc(_), "jog") => MapAction::Jog(deck(&mut i)?),
+        (MidiSrc::Note(_), "mute") => MapAction::Mute(word_at(toks, &mut i, ln, "mute")?),
+        (MidiSrc::Note(_), "solo") => MapAction::Solo(word_at(toks, &mut i, ln, "solo")?),
+        (MidiSrc::Note(_), "kill") => MapAction::Kill(band_of(&word_at(toks, &mut i, ln, "kill")?)?),
+        (MidiSrc::Note(_), "tap") => MapAction::Tap,
+        (MidiSrc::Note(_), "back") => MapAction::Back,
+        (MidiSrc::Note(_), "play") => match opt_deck(&mut i) {
+            Some(d) => MapAction::DeckPlay(d),
+            None => MapAction::Play,
+        },
+        (MidiSrc::Note(_), "nudge") => MapAction::Nudge(num_at(toks, &mut i, ln, "nudge")?),
+        (MidiSrc::Note(_), "scene") => MapAction::Scene(word_at(toks, &mut i, ln, "scene")?),
+        (MidiSrc::Note(_), "cue") => MapAction::Cue(word_at(toks, &mut i, ln, "cue")?),
+        (MidiSrc::Note(_), "cuepoint") => MapAction::CuePoint(deck(&mut i)?),
+        (MidiSrc::Note(_), "sync") => MapAction::Sync(deck(&mut i)?),
+        (MidiSrc::Note(_), "hot") => {
+            let d = deck(&mut i)?;
+            let n = num_at(toks, &mut i, ln, "hot")?;
+            if !(1.0..=8.0).contains(&n) || n.fract() != 0.0 {
+                return err(ln, "map hot : numéro de 1 à 8");
+            }
+            MapAction::Hot(d, n as u8)
+        }
+        (MidiSrc::Note(_), "loop") => {
+            let d = deck(&mut i)?;
+            MapAction::Loop(d, num_at(toks, &mut i, ln, "loop")?.max(0.0))
+        }
+        (MidiSrc::Note(_), "jump") => {
+            let d = deck(&mut i)?;
+            MapAction::Jump(d, num_at(toks, &mut i, ln, "jump")?)
+        }
         (_, w) => {
-            let k = if cc { "un potentiomètre (cc)" } else { "un bouton (note)" };
+            let k = if matches!(src, MidiSrc::Cc(_)) { "un potentiomètre (cc)" } else { "un bouton (note)" };
             return err(ln, format!("map : '{w}' ne s'affecte pas à {k} ({MAP_HELP})"));
         }
     };
     if i < toks.len() {
         return err(ln, "map : trop de valeurs");
     }
-    Ok(Mapping { src, action })
+    Ok(Mapping { src, ch, action })
 }
 
 #[derive(Clone, Copy)]
@@ -1203,7 +1335,17 @@ mod tests {
     fn affectations_midi() {
         let s = p("kick \"bd\"\nmap cc 21 filter\nmap cc 22 fader kick\nmap note 36 kill low\nmap cc 7 bpm 100 140").unwrap();
         assert_eq!(s.maps.len(), 4);
-        assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), action: MapAction::Fader("kick".into()) });
+        assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), ch: None, action: MapAction::Fader("kick".into()) });
+        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low").unwrap();
+        assert_eq!(d.maps[0], Mapping { src: MidiSrc::Cc(19), ch: Some(2), action: MapAction::Vol(1) });
+        assert_eq!(d.maps[1].action, MapAction::DeckPlay(0));
+        assert_eq!(d.maps[2], Mapping { src: MidiSrc::Bend, ch: Some(1), action: MapAction::Pitch(0, 8.0) });
+        assert_eq!(d.maps[5].action, MapAction::DeckEq(1, 0));
+        // Réécriture fidèle (pour `learn`).
+        let again = p(&d.maps.iter().map(map_line).collect::<Vec<_>>().join("\n")).unwrap();
+        assert_eq!(again.maps, d.maps);
+        assert!(p("map cc 1 ch 17 vol a").is_err());
+        assert!(p("map cc 1 vol e").is_err());
         assert!(p("map cc 21 tap").is_err(), "tap est un bouton");
         assert!(p("map note 36 mute personne").is_err(), "piste inconnue");
         assert!(p("map cc 200 filter").is_err());

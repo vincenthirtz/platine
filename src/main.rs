@@ -1,11 +1,15 @@
 //! Platine — DJ live coding en Rust.
 
+mod analysis;
 mod dsp;
 mod engine;
 mod lang;
+mod link;
 mod live;
+mod media;
 mod midi;
 mod pattern;
+mod player;
 mod samples;
 mod tui;
 mod voice;
@@ -15,6 +19,21 @@ use std::sync::Arc;
 
 use engine::{Cmd, Engine, Shared};
 use samples::SampleBank;
+
+/// Tests : ceux qui chargent le CPU prennent ce verrou en lecture, le test en temps réel de
+/// l'horloge MIDI en écriture. Sans ça, il mesure les à-coups des autres tests, pas les siens.
+#[cfg(test)]
+static TEST_CPU: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+#[cfg(test)]
+fn heavy_test() -> std::sync::RwLockReadGuard<'static, ()> {
+    TEST_CPU.read().unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
+fn realtime_test() -> std::sync::RwLockWriteGuard<'static, ()> {
+    TEST_CPU.write().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Sets de départ pour `platine new --style …` (le premier est celui par défaut).
 const STYLES: [(&str, &str); 6] = [
@@ -81,7 +100,7 @@ Platine — DJ live coding
 
   platine tuto [dossier]                tutoriel en 8 leçons (crée les fichiers et lance la 1re)
   platine new <set.dj> [--style S]      crée un set de départ (styles : demarrage, techno, house, dnb, hiphop, ambient)
-  platine live <set.dj> [b.dj] [options] joue le set (et un 2e sur le deck B), rechargés à chaque sauvegarde
+  platine live <set.dj> [b.dj|morceau.mp3] [options] joue le set (et un 2e fichier ou un morceau sur le deck B)
       --rec <sortie.wav>                enregistre tout ce qui sort
       --device <n>                      choisit la sortie audio (voir `devices`)
       --midi-out <port>                 envoie l'horloge MIDI (Platine maître)
@@ -89,12 +108,15 @@ Platine — DJ live coding
       --midi-offset <ms>                décale l'horloge sortante (+ = plus tard)
       --midi-ctl <port>                 contrôleur MIDI (affectations « map » du set)
       --cue <sortie>                    casque de pré-écoute (commande `cue`, voir `devices`)
+      --input <entrée>                  entrée audio sur un deck (platine vinyle… ; pc:<sortie> = ce que joue le PC)
+      --link                            Ableton Link (Rekordbox, Traktor, Serato, Ableton…)
+      --map <fichier>                   affectations du contrôleur (écrites par `learn`)
       --plain                           console texte au lieu de l'interface
   platine render <set.dj> [-o x.wav] [--bars 16]   rendu hors-ligne en WAV
       --stems                           + une piste par fichier (dossier <nom>-pistes/)
       --normalize                       crête à -1 dBFS (même gain pour toutes les pistes)
   platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
-  platine devices                       liste les sorties audio
+  platine devices                       liste les sorties et les entrées audio
   platine midi                          liste les ports MIDI (numéro ou morceau de nom)
 
 Raccourci : `platine set.dj` = `platine live set.dj`";
@@ -113,7 +135,7 @@ fn main() {
         Some("tuto" | "tutoriel") => cmd_tuto(&args[1..]),
         Some("devices") => live::list_devices(),
         Some("midi") => midi::list(),
-        Some(p) if p.ends_with(".dj") => cmd_live(&args),
+        Some(p) if p.ends_with(".dj") || media::is_media(Path::new(p)) => cmd_live(&args),
         Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
     };
     if let Err(e) = res {
@@ -161,7 +183,7 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
         None => 0.0,
     };
     // Deuxième fichier .dj facultatif : chargé sur le deck B.
-    let path_b = args.get(1).filter(|a| a.ends_with(".dj")).map(PathBuf::from);
+    let path_b = args.get(1).filter(|a| !a.starts_with('-') && (a.ends_with(".dj") || media::is_media(Path::new(a)))).map(PathBuf::from);
     live::run(
         &path,
         path_b.as_deref(),
@@ -174,6 +196,9 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
             cue: opt(args, &["--cue"]),
             midi_offset,
             plain: args.iter().any(|a| a == "--plain"),
+            input: opt(args, &["--input"]),
+            link: args.iter().any(|a| a == "--link"),
+            map: opt(args, &["--map"]).map(PathBuf::from),
         },
     )
 }

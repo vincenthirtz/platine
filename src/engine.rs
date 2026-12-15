@@ -1,8 +1,9 @@
-//! Moteur audio : séquenceur + voix + effets. Tourne dans le thread audio.
+//! Moteur audio : séquenceur + voix + lecteurs de morceaux + console de mixage + effets.
+//! Tourne dans le thread audio.
 //!
 //! Règles temps réel : pas de verrou, pas d'allocation dans `process` (les
-//! buffers sont pré-alloués) ; les anciens sets sont renvoyés à un autre
-//! thread pour y être libérés.
+//! buffers sont pré-alloués) ; les anciens sets et morceaux sont renvoyés à un
+//! autre thread pour y être libérés.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
@@ -12,20 +13,28 @@ use std::time::Instant;
 use crate::dsp::{ANTI_DENORMAL, Chorus, DcBlock, Delay, Isolator, Limiter, Phaser, Reverb, Svf, midi_to_hz, soft_clip};
 use crate::lang::{MAX_TRACKS, Set, TrackKind, Value};
 use crate::pattern::Event;
+use crate::player::Player;
 use crate::voice::{Kind, Voice, VoiceParams};
 
 pub const MAX_VOICES: usize = 64;
-/// Deux decks (A, B) qui jouent sur la même horloge.
-pub const DECKS: usize = 2;
+/// Quatre decks (A à D) sur la même horloge. Chacun reçoit un set .dj, un morceau ou l'entrée audio.
+pub const DECKS: usize = 4;
 /// Une case par piste et par deck : slot = deck × MAX_TRACKS + piste.
 pub const SLOTS: usize = DECKS * MAX_TRACKS;
+
+/// Affectation au crossfader : côté A, côté B, ou hors crossfader.
+pub const SIDE_A: u8 = 0;
+pub const SIDE_B: u8 = 1;
+pub const THRU: u8 = 2;
 
 pub enum Cmd {
     /// Nouveau code pour un deck : appliqué au début de la prochaine mesure (ou multiple de `quant`).
     Load { deck: usize, set: Box<Set> },
-    /// Retire le set d'un deck.
+    /// Un morceau sur un deck (remplace ce qu'il y avait), à l'arrêt sur son point de cue.
+    LoadPlayer { deck: usize, player: Box<Player> },
+    /// Vide un deck.
     Eject(usize),
-    /// Crossfader : 0 = deck A, 1 = deck B ; instantané (`bars` = 0) ou fondu sur N mesures.
+    /// Crossfader : 0 = côté A, 1 = côté B ; instantané (`bars` = 0) ou fondu sur N mesures.
     Xfade { to: f32, bars: f32 },
     /// Change le tempo, instantanément (`bars` = 0) ou en rampe sur N mesures.
     Bpm { bpm: f32, bars: f32 },
@@ -33,9 +42,9 @@ pub enum Cmd {
     /// Fader de piste (0..1), appliqué en continu.
     Fader { hash: u64, gain: f32 },
     Solo(Option<u64>),
-    /// Filtre DJ : -1 (passe-bas fermé) … 0 (neutre) … 1 (passe-haut).
+    /// Filtre DJ du master : -1 (passe-bas fermé) … 0 (neutre) … 1 (passe-haut).
     Filter(f32),
-    /// `true` : (re)part de la mesure 1 ; `false` : arrêt.
+    /// `true` : (re)part de la mesure 1 ; `false` : arrêt (les morceaux se mettent en pause).
     Play(bool),
     /// Reprend là où on s'était arrêté (MIDI Continue).
     Resume,
@@ -50,12 +59,56 @@ pub enum Cmd {
     Align { pos: f64, at: Instant },
     /// Pousse (+) ou retient (-) la lecture de N mesures, sans changer le tempo.
     Nudge(f64),
-    /// Isolateur DJ : bande 0 = basses, 1 = médiums, 2 = aigus ; gain 0 (kill) … 1 (neutre) … 1.5.
+    /// Isolateur DJ du master : bande 0 = basses, 1 = médiums, 2 = aigus ; gain 0 (kill) … 1 (neutre) … 1.5.
     Eq { band: usize, gain: f32 },
     /// Mute appliqué au début de la prochaine mesure (scènes).
     QueueMute { hash: u64, on: bool },
     /// Ce qui part dans le casque.
     Cue(CueTarget),
+    /// Réglage de console ou transport d'un deck.
+    Deck { deck: usize, op: DeckOp },
+    /// Deck qui reçoit l'entrée audio (None : entrée coupée).
+    InputDeck(Option<usize>),
+    /// Ableton Link : le temps `beat` de la session (compté modulo la mesure) doit
+    /// tomber à l'instant `at` sur le son *audible*.
+    LinkPhase { beat: f64, at: Instant },
+    /// Session Link avec d'autres pairs : ils mènent le tempo et la phase.
+    LinkActive(bool),
+    /// Le tempo du maître suit ce morceau (joué sans sync, au pitch), comme un vinyle qu'on suit.
+    Leader(Option<usize>),
+}
+
+/// Ce qu'on fait sur un deck.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum DeckOp {
+    /// Volume de la tranche (0 … 1).
+    Vol(f32),
+    /// EQ de la tranche : bande, gain (0 = kill … 1 = neutre … 1.5).
+    Eq(usize, f32),
+    /// Filtre de la tranche : -1 … 0 … 1.
+    Filter(f32),
+    /// Côté du crossfader : SIDE_A, SIDE_B ou THRU.
+    Assign(u8),
+    Pause,
+    Toggle,
+    /// Va à un point de cue (secondes). `play` : hot cue (la lecture continue / démarre) ;
+    /// sinon retour au cue et pause.
+    Cue { secs: f64, play: bool },
+    /// Saut à un instant du morceau (secondes) ; la phase est gardée si la sync est active.
+    Seek(f64),
+    /// Saut de N temps (négatif = en arrière).
+    Jump(f64),
+    /// Boucle de N temps depuis le temps en cours (0 = sortie de boucle).
+    Loop(f64),
+    Sync(bool),
+    /// Pitch sans sync : +0.02 = 2 % plus vite.
+    Pitch(f64),
+    /// Coup de jog pendant la lecture (vitesse relative, retombe seule).
+    Bend(f64),
+    /// Jog à l'arrêt : déplace la tête de lecture de N secondes.
+    Scrub(f64),
+    /// Grille corrigée : tempo d'origine et premier temps (secondes).
+    Grid { bpm: f64, first_beat: f64 },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -65,6 +118,12 @@ pub enum CueTarget {
     Track(u64),
 }
 
+/// Ce que le moteur rend à libérer hors du thread audio.
+pub enum Garbage {
+    Set(#[allow(dead_code)] Box<Set>),
+    Player(#[allow(dead_code)] Box<Player>),
+}
+
 /// Mutes en attente de la prochaine mesure (tableau fixe : pas d'allocation dans le thread audio).
 const QUEUE_MAX: usize = 128;
 
@@ -72,14 +131,39 @@ pub enum Notice {
     Applied { deck: usize, bar: i64 },
 }
 
-/// État lisible depuis les autres threads (interface, horloge MIDI).
+/// État d'un deck à morceau, tel que l'interface le lit.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub struct DeckView {
+    /// Position de lecture (secondes).
+    pub secs: f64,
+    /// Tempo auquel il joue réellement.
+    pub bpm: f32,
+    pub playing: bool,
+    pub sync: bool,
+    pub looping: bool,
+    /// Attend le bon temps du maître pour partir.
+    pub waiting: bool,
+    pub leader: bool,
+    pub player: bool,
+    pub input: bool,
+}
+
+const F_PLAYING: u32 = 1;
+const F_SYNC: u32 = 2;
+const F_LOOP: u32 = 4;
+const F_WAIT: u32 = 8;
+const F_LEADER: u32 = 16;
+const F_PLAYER: u32 = 32;
+const F_INPUT: u32 = 64;
+
+/// État lisible depuis les autres threads (interface, horloge MIDI, Link).
 pub struct Shared {
     epoch: Instant,
     bpm: AtomicU32,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
     pub playing: AtomicBool,
-    /// Vrai quand la position avance (lecture + un set chargé).
+    /// Vrai quand la position avance (lecture + une source chargée).
     pub running: AtomicBool,
     /// Incrémenté à chaque départ depuis la mesure 1 (→ MIDI Start).
     pub starts: AtomicU32,
@@ -99,6 +183,12 @@ pub struct Shared {
     gr: AtomicU32,
     /// Voix actives.
     pub voices: AtomicU32,
+    deck_secs: [AtomicU64; DECKS],
+    deck_bpm: [AtomicU32; DECKS],
+    deck_flags: [AtomicU32; DECKS],
+    /// Écoute de l'entrée (pour `follow`) : échantillons poussés, et position du maître au dernier.
+    tap_count: AtomicU64,
+    tap_pos: AtomicU64,
 }
 
 impl Default for Shared {
@@ -128,6 +218,11 @@ impl Shared {
             cpu: AtomicU32::new(0),
             gr: AtomicU32::new(0),
             voices: AtomicU32::new(0),
+            deck_secs: std::array::from_fn(|_| AtomicU64::new(0)),
+            deck_bpm: std::array::from_fn(|_| AtomicU32::new(0)),
+            deck_flags: std::array::from_fn(|_| AtomicU32::new(0)),
+            tap_count: AtomicU64::new(0),
+            tap_pos: AtomicU64::new(0),
         }
     }
     /// Charge audio : 1.0 = le calcul prend tout le temps du tampon (décrochages).
@@ -149,8 +244,16 @@ impl Shared {
     pub fn bpm(&self) -> f32 {
         f32::from_bits(self.bpm.load(SeqCst))
     }
+    /// Origine de l'horloge de `now_ns`.
+    pub fn epoch(&self) -> Instant {
+        self.epoch
+    }
     pub fn now_ns(&self) -> u64 {
         self.epoch.elapsed().as_nanos() as u64
+    }
+    /// Instant (même horloge que `now_ns`) d'un `Instant`.
+    pub fn ns_of(&self, t: Instant) -> u64 {
+        t.saturating_duration_since(self.epoch).as_nanos() as u64
     }
     fn publish_pos(&self, pos: f64) {
         self.seq.fetch_add(1, SeqCst);
@@ -182,12 +285,39 @@ impl Shared {
         let dt = self.now_ns().saturating_sub(t) as f64 * 1e-9;
         p + dt * self.bpm() as f64 / 240.0
     }
+    /// Latence de sortie (s) : le bloc calculé maintenant s'entend une période plus tard.
+    pub fn latency(&self) -> f64 {
+        self.block.load(SeqCst) as f64 / self.sr.load(SeqCst).max(1) as f64
+    }
+    /// Position *audible* maintenant (en mesures).
+    pub fn pos_audible(&self) -> f64 {
+        self.pos_now() - self.latency() * self.bpm() as f64 / 240.0
+    }
     /// Crêtes depuis la dernière lecture (remises à zéro).
     pub fn take_peaks(&self) -> (f32, f32) {
         (f32::from_bits(self.peak_l.swap(0, SeqCst)), f32::from_bits(self.peak_r.swap(0, SeqCst)))
     }
     pub fn take_track_peak(&self, i: usize) -> f32 {
         f32::from_bits(self.track_peak[i].swap(0, SeqCst))
+    }
+    pub fn deck(&self, d: usize) -> DeckView {
+        let f = self.deck_flags[d].load(SeqCst);
+        DeckView {
+            secs: f64::from_bits(self.deck_secs[d].load(SeqCst)),
+            bpm: f32::from_bits(self.deck_bpm[d].load(SeqCst)),
+            playing: f & F_PLAYING != 0,
+            sync: f & F_SYNC != 0,
+            looping: f & F_LOOP != 0,
+            waiting: f & F_WAIT != 0,
+            leader: f & F_LEADER != 0,
+            player: f & F_PLAYER != 0,
+            input: f & F_INPUT != 0,
+        }
+    }
+    /// Écoute de l'entrée : (échantillons poussés au total, position du maître au dernier).
+    pub fn tap_state(&self) -> (u64, f64) {
+        let n = self.tap_count.load(SeqCst);
+        (n, f64::from_bits(self.tap_pos.load(SeqCst)))
     }
     fn hold_max(a: &AtomicU32, v: f32) {
         if v > f32::from_bits(a.load(SeqCst)) {
@@ -196,12 +326,18 @@ impl Shared {
     }
 }
 
+/// Décimation de l'écoute de l'entrée (analyse du tempo à sr / 4).
+pub const TAP_DECIM: u32 = 4;
+
 pub struct Engine {
     sr: f32,
     set: [Option<Box<Set>>; DECKS],
     pending: [Option<Box<Set>>; DECKS],
+    players: [Option<Box<Player>>; DECKS],
     playing: bool,
     external: bool,
+    link: bool,
+    leader: Option<usize>,
     /// Position en cycles (1 cycle = 1 mesure de 4 temps).
     pos: f64,
     cur: i64,
@@ -238,6 +374,26 @@ pub struct Engine {
     cue_slot: [bool; SLOTS],
     cue_out: Option<rtrb::Producer<f32>>,
     cue_lr: (f32, f32),
+    // Console : une tranche par deck.
+    dbus: [(f32, f32); DECKS],
+    vol: [f32; DECKS],
+    vol_cur: [f32; DECKS],
+    deq: [[f32; 3]; DECKS],
+    deq_cur: [[f32; 3]; DECKS],
+    dfilt: [f32; DECKS],
+    dfilt_cur: [f32; DECKS],
+    dsvf: [[Svf; 2]; DECKS],
+    diso: [[Isolator; 2]; DECKS],
+    assign: [u8; DECKS],
+    /// Échantillons muets d'affilée, par tranche.
+    quiet: [u32; DECKS],
+    // Entrée audio (platine vinyle, autre table…).
+    input: Option<rtrb::Consumer<f32>>,
+    input_deck: Option<usize>,
+    tap: Option<rtrb::Producer<f32>>,
+    tap_acc: f32,
+    tap_n: u32,
+    tap_count: u64,
     chorus: Vec<Chorus>,
     phaser: Vec<Phaser>,
     delay: Delay,
@@ -251,19 +407,34 @@ pub struct Engine {
     eq: [f32; 3],
     eq_target: [f32; 3],
     shared: Arc<Shared>,
-    trash: Option<SyncSender<Box<Set>>>,
+    trash: Option<SyncSender<Garbage>>,
     notices: Option<SyncSender<Notice>>,
 }
 
+/// Filtre DJ : -1 … 0 … 1 → (passe-bas | passe-haut), résonance qui monte avec l'amplitude.
+#[inline]
+fn dj_filter(svf: &mut [Svf; 2], f: f32, sr: f32, l: &mut f32, r: &mut f32) {
+    let res = 0.35 * (f.abs() * 5.0).min(1.0);
+    let fc = if f < 0.0 { 20000.0 * (f * 9.5).exp2() } else { 20.0 * (f * 9.5).exp2() };
+    for (k, x) in [l, r].into_iter().enumerate() {
+        svf[k].set(fc, res, sr);
+        let (lo, _, hi) = svf[k].process(*x);
+        *x = if f < 0.0 { lo } else { hi };
+    }
+}
+
 impl Engine {
-    pub fn new(sr: f32, shared: Arc<Shared>, trash: Option<SyncSender<Box<Set>>>, notices: Option<SyncSender<Notice>>) -> Self {
+    pub fn new(sr: f32, shared: Arc<Shared>, trash: Option<SyncSender<Garbage>>, notices: Option<SyncSender<Notice>>) -> Self {
         shared.sr.store(sr as u32, SeqCst);
         Engine {
             sr,
-            set: [None, None],
-            pending: [None, None],
+            set: Default::default(),
+            pending: Default::default(),
+            players: Default::default(),
             playing: true,
             external: false,
+            link: false,
+            leader: None,
             pos: 0.0,
             cur: i64::MIN,
             skip_past: false,
@@ -296,6 +467,23 @@ impl Engine {
             cue_slot: [false; SLOTS],
             cue_out: None,
             cue_lr: (0.0, 0.0),
+            dbus: [(0.0, 0.0); DECKS],
+            vol: [1.0; DECKS],
+            vol_cur: [1.0; DECKS],
+            deq: [[1.0; 3]; DECKS],
+            deq_cur: [[1.0; 3]; DECKS],
+            dfilt: [0.0; DECKS],
+            dfilt_cur: [0.0; DECKS],
+            dsvf: [[Svf::default(); 2]; DECKS],
+            diso: [[Isolator::default(); 2]; DECKS],
+            assign: [SIDE_A, SIDE_B, THRU, THRU],
+            quiet: [u32::MAX; DECKS],
+            input: None,
+            input_deck: None,
+            tap: None,
+            tap_acc: 0.0,
+            tap_n: 0,
+            tap_count: 0,
             chorus: (0..SLOTS).map(|_| Chorus::new(sr)).collect(),
             phaser: (0..SLOTS).map(|_| Phaser::new()).collect(),
             delay: Delay::new((sr * 4.0) as usize),
@@ -323,6 +511,12 @@ impl Engine {
         self.cue_out = Some(p);
     }
 
+    /// Entrée audio (stéréo entrelacé) et écoute décimée pour l'analyse du tempo.
+    pub fn set_input(&mut self, input: rtrb::Consumer<f32>, tap: Option<rtrb::Producer<f32>>) {
+        self.input = Some(input);
+        self.tap = tap;
+    }
+
     fn apply_mute(&mut self, hash: u64, on: bool) {
         for s in self.set.iter_mut().chain(self.pending.iter_mut()).flatten() {
             for t in s.tracks.iter_mut().filter(|t| t.hash == hash) {
@@ -342,20 +536,33 @@ impl Engine {
         }
     }
 
-    fn any_set(&self) -> bool {
-        self.set.iter().any(Option::is_some)
+    /// Le deck a quelque chose : un set, un morceau ou l'entrée.
+    fn active(&self, d: usize) -> bool {
+        self.set[d].is_some() || self.players[d].is_some() || self.input_deck == Some(d)
     }
 
-    /// Deck « dominant » (celui vers lequel penche le crossfader) : ses réglages
+    fn any_source(&self) -> bool {
+        (0..DECKS).any(|d| self.active(d))
+    }
+
+    /// Le deck produit du son en ce moment (un morceau en pause ne compte pas).
+    fn sounding(&self, d: usize) -> bool {
+        self.set[d].is_some() || self.input_deck == Some(d) || self.players[d].as_ref().is_some_and(|p| p.playing || p.start_at.is_some())
+    }
+
+    /// Set « dominant » (du côté vers lequel penche le crossfader) : ses réglages
     /// globaux (delay, master) s'appliquent.
     fn main_set(&self) -> Option<&Set> {
-        let d = if self.xf < 0.5 { 0 } else { 1 };
-        self.set[d].as_deref().or(self.set[1 - d].as_deref())
+        let side = if self.xf < 0.5 { SIDE_A } else { SIDE_B };
+        (0..DECKS)
+            .find(|&d| self.assign[d] == side && self.set[d].is_some())
+            .or_else(|| (0..DECKS).find(|&d| self.set[d].is_some()))
+            .and_then(|d| self.set[d].as_deref())
     }
 
-    fn dispose(&self, old: Box<Set>) {
+    fn dispose(&self, g: Garbage) {
         if let Some(tx) = &self.trash {
-            let _ = tx.try_send(old); // si le canal est plein, libéré ici (rare)
+            let _ = tx.try_send(g); // si le canal est plein, libéré ici (rare)
         }
     }
 
@@ -384,13 +591,29 @@ impl Engine {
         self.skip_past = true;
     }
 
+    /// Vide un deck (set, morceau, entrée).
+    fn clear_deck(&mut self, deck: usize) {
+        for old in [self.set[deck].take(), self.pending[deck].take()].into_iter().flatten() {
+            self.dispose(Garbage::Set(old));
+        }
+        if let Some(p) = self.players[deck].take() {
+            self.dispose(Garbage::Player(p));
+        }
+        if self.input_deck == Some(deck) {
+            self.input_deck = None;
+        }
+        if self.leader == Some(deck) {
+            self.leader = None;
+        }
+    }
+
     pub fn handle(&mut self, cmd: Cmd) {
         match cmd {
             Cmd::Load { deck, set } => {
                 let deck = deck.min(DECKS - 1);
-                if !self.any_set() {
+                if !self.any_source() {
                     // Premier code valide : on démarre proprement en début de mesure.
-                    if !self.external {
+                    if !self.external && !self.link {
                         self.bpm = set.bpm;
                         self.bpm_target = set.bpm;
                     }
@@ -405,15 +628,21 @@ impl Engine {
                     }
                 } else if let Some(old) = self.pending[deck].replace(set) {
                     // Un deck vide qui arrive attend lui aussi la frontière de mesure.
-                    self.dispose(old);
+                    self.dispose(Garbage::Set(old));
                 }
             }
-            Cmd::Eject(deck) => {
+            Cmd::LoadPlayer { deck, player } => {
                 let deck = deck.min(DECKS - 1);
-                for old in [self.set[deck].take(), self.pending[deck].take()].into_iter().flatten() {
-                    self.dispose(old);
+                let alone = !self.any_source();
+                self.clear_deck(deck);
+                if alone && !self.external && !self.link {
+                    self.bpm = player.bpm as f32;
+                    self.bpm_target = self.bpm;
+                    self.bpm_rate = 0.0;
                 }
+                self.players[deck] = Some(player);
             }
+            Cmd::Eject(deck) => self.clear_deck(deck.min(DECKS - 1)),
             Cmd::Xfade { to, bars } => {
                 self.xf_goal = to.clamp(0.0, 1.0);
                 self.xf_rate = if bars > 0.0 { (self.xf_goal - self.xf) / (bars * self.samples_per_cycle()) } else { 0.0 };
@@ -428,13 +657,7 @@ impl Engine {
                     self.bpm_rate = (bpm - self.bpm) / (bars * self.samples_per_cycle());
                 }
             }
-            Cmd::Mute { hash, on } => {
-                for s in self.set.iter_mut().chain(self.pending.iter_mut()).flatten() {
-                    for t in s.tracks.iter_mut().filter(|t| t.hash == hash) {
-                        t.muted = on;
-                    }
-                }
-            }
+            Cmd::Mute { hash, on } => self.apply_mute(hash, on),
             Cmd::Fader { hash, gain } => {
                 for s in self.set.iter_mut().chain(self.pending.iter_mut()).flatten() {
                     for t in s.tracks.iter_mut().filter(|t| t.hash == hash) {
@@ -451,13 +674,17 @@ impl Engine {
             Cmd::Play(on) => {
                 if on {
                     self.restart();
+                } else {
+                    for p in self.players.iter_mut().flatten() {
+                        p.pause();
+                    }
                 }
                 self.playing = on;
             }
             Cmd::Resume => self.playing = true,
             Cmd::Seek(p) => self.seek(p),
             Cmd::Phase { pos, at } => {
-                if !self.playing || !self.any_set() {
+                if !self.playing || !self.any_source() {
                     return;
                 }
                 let target = pos + at.elapsed().as_secs_f64() * self.bpm as f64 / 240.0;
@@ -474,6 +701,23 @@ impl Engine {
                 let err = (target - self.pos + 0.125).rem_euclid(0.25) - 0.125;
                 self.soft_correct(err);
             }
+            Cmd::LinkPhase { beat, at } => {
+                if !self.playing || !self.any_source() {
+                    return;
+                }
+                // Position calculée = position audible + latence de sortie.
+                let lat = self.shared.latency();
+                let target = beat / 4.0 + (at.elapsed().as_secs_f64() + lat) * self.bpm as f64 / 240.0;
+                // Phase dans la mesure seulement : le compteur de mesures de Platine est gardé.
+                let err = (target - self.pos + 0.5).rem_euclid(1.0) - 0.5;
+                if err.abs() > 0.06 {
+                    self.seek(self.pos + err);
+                } else if err.abs() > 0.0005 {
+                    self.soft_correct(err);
+                }
+            }
+            Cmd::LinkActive(on) => self.link = on,
+            Cmd::Leader(d) => self.leader = d.filter(|d| *d < DECKS),
             Cmd::Nudge(cycles) => self.soft_correct(cycles),
             Cmd::Eq { band, gain } => {
                 if band < 3 {
@@ -498,21 +742,131 @@ impl Engine {
                     self.playing = false; // attend le Start de la machine maître
                 }
             }
+            Cmd::InputDeck(d) => {
+                if let Some(d) = d.filter(|d| *d < DECKS) {
+                    self.clear_deck(d);
+                    self.input_deck = Some(d);
+                } else {
+                    self.input_deck = None;
+                }
+            }
+            Cmd::Deck { deck, op } if deck < DECKS => self.deck_op(deck, op),
+            Cmd::Deck { .. } => {}
         }
         self.shared.playing.store(self.playing, SeqCst);
     }
 
+    fn deck_op(&mut self, d: usize, op: DeckOp) {
+        match op {
+            DeckOp::Vol(v) => self.vol[d] = v.clamp(0.0, 1.0),
+            DeckOp::Eq(b, g) if b < 3 => self.deq[d][b] = g.clamp(0.0, 1.5),
+            DeckOp::Eq(..) => {}
+            DeckOp::Filter(x) => self.dfilt[d] = x.clamp(-1.0, 1.0),
+            DeckOp::Assign(s) => self.assign[d] = s.min(THRU),
+
+            DeckOp::Toggle => {
+                if self.players[d].as_ref().is_some_and(|p| p.playing || p.start_at.is_some()) {
+                    self.deck_op(d, DeckOp::Pause);
+                } else {
+                    self.start_player(d);
+                }
+            }
+            op => {
+                let Some(p) = self.players[d].as_mut() else { return };
+                match op {
+                    DeckOp::Pause => p.pause(),
+                    DeckOp::Cue { secs, play: false } => {
+                        p.jump_to(secs * p.audio.sr as f64);
+                        p.pause();
+                    }
+                    DeckOp::Cue { secs, play: true } => {
+                        if p.playing {
+                            p.seek_secs(secs);
+                        } else {
+                            p.jump_to(secs * p.audio.sr as f64);
+                            self.start_player(d);
+                        }
+                    }
+                    DeckOp::Seek(s) => p.seek_secs(s),
+                    DeckOp::Jump(b) => p.jump_beats(b),
+                    DeckOp::Loop(b) => p.set_loop(b),
+                    DeckOp::Sync(on) => {
+                        p.sync = on;
+                        p.offset = 0.0;
+                    }
+                    DeckOp::Pitch(x) => p.pitch = x.clamp(-0.5, 0.5),
+                    DeckOp::Bend(x) => {
+                        if p.sync && p.playing {
+                            // Avec la sync, le jog décale la phase pour de bon (caler à l'oreille).
+                            p.offset = (p.offset + x * 0.5).clamp(-0.5, 0.5);
+                        }
+                        p.nudge(x);
+                    }
+                    DeckOp::Scrub(s) => {
+                        if !p.playing {
+                            p.scrub(s);
+                        }
+                    }
+                    DeckOp::Grid { bpm, first_beat } => {
+                        p.bpm = bpm.clamp(20.0, 400.0);
+                        p.first_beat = first_beat;
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+
+    /// Lance un morceau. Synchronisé, il part sur le bon temps du maître ; s'il est seul
+    /// à jouer, c'est le maître qui se cale sur lui (départ immédiat).
+    fn start_player(&mut self, d: usize) {
+        let alone = !(0..DECKS).any(|k| k != d && self.sounding(k));
+        let follows = self.external || self.link;
+        let Some(p) = self.players[d].as_mut() else { return };
+        if p.playing {
+            return;
+        }
+        if !p.sync {
+            p.play();
+            return;
+        }
+        if alone && !follows {
+            let (bpm, tb) = (p.bpm as f32, p.beat());
+            p.play();
+            self.bpm = bpm;
+            self.bpm_target = bpm;
+            self.bpm_rate = 0.0;
+            // Le maître prend la place du morceau dans la mesure.
+            let frac = (tb / 4.0).rem_euclid(1.0);
+            let base = self.pos.floor();
+            self.seek(base + frac);
+            self.playing = true;
+        } else if self.playing {
+            let mb = self.pos * 4.0;
+            p.queue_start(mb);
+        } else {
+            p.play();
+        }
+    }
+
     /// Remplit un buffer stéréo entrelacé [g, d, g, d, …].
     pub fn process(&mut self, out: &mut [f32]) {
-        let running = self.playing && self.any_set();
+        let running = self.playing && self.any_source();
         self.shared.publish_pos(self.pos);
         self.shared.running.store(running, SeqCst);
+        // Entrée : si les deux cartes son dérivent, on jette l'excédent (latence bornée à ~20 ms).
+        if let Some(c) = self.input.as_mut() {
+            let max = (self.sr as usize / 50) * 2 + out.len();
+            while c.slots() > max {
+                let _ = c.pop();
+            }
+        }
         let (mut pl, mut pr, mut gmin) = (0f32, 0f32, 1f32);
         for fr in out.as_chunks_mut::<2>().0 {
             if running {
                 self.tick();
             }
-            let (l, r) = self.mix();
+            let (l, r) = self.mix(running);
             fr[0] = l;
             fr[1] = r;
             if let Some(p) = self.cue_out.as_mut()
@@ -538,6 +892,27 @@ impl Engine {
         }
         self.shared.bpm.store(self.bpm.to_bits(), SeqCst);
         self.shared.xf.store(self.xf.to_bits(), SeqCst);
+        self.shared.tap_pos.store(self.pos.to_bits(), SeqCst);
+        self.shared.tap_count.store(self.tap_count, SeqCst);
+        for d in 0..DECKS {
+            let mut f = 0;
+            if let Some(p) = &self.players[d] {
+                f |= F_PLAYER;
+                f |= if p.playing { F_PLAYING } else { 0 };
+                f |= if p.sync { F_SYNC } else { 0 };
+                f |= if p.looping.is_some() { F_LOOP } else { 0 };
+                f |= if p.start_at.is_some() { F_WAIT } else { 0 };
+                self.shared.deck_secs[d].store(p.secs().to_bits(), SeqCst);
+                self.shared.deck_bpm[d].store((p.tempo(self.bpm as f64) as f32).to_bits(), SeqCst);
+            }
+            if self.leader == Some(d) {
+                f |= F_LEADER;
+            }
+            if self.input_deck == Some(d) {
+                f |= F_INPUT;
+            }
+            self.shared.deck_flags[d].store(f, SeqCst);
+        }
     }
 
     fn tick(&mut self) {
@@ -547,6 +922,20 @@ impl Engine {
                 self.bpm = self.bpm_target;
                 self.bpm_rate = 0.0;
             }
+        }
+        // Le maître suit un morceau joué au pitch (tempo et phase), comme on suit un vinyle.
+        if let Some(d) = self.leader
+            && !self.external
+            && !self.link
+            && let Some(p) = self.players[d].as_deref()
+            && p.playing
+            && !p.sync
+        {
+            self.bpm = p.tempo(self.bpm as f64) as f32;
+            self.bpm_target = self.bpm;
+            self.bpm_rate = 0.0;
+            let err = ((p.beat() - self.pos * 4.0 + 0.5).rem_euclid(1.0) - 0.5) / 4.0;
+            self.pos += err * 2e-4;
         }
         let c = self.pos.floor() as i64;
         let frac = self.pos - c as f64;
@@ -582,7 +971,13 @@ impl Engine {
                 && c.rem_euclid(p.quant.max(1) as i64) == 0
             {
                 let new = self.pending[d].take().unwrap();
-                let other_playing = self.set[1 - d].is_some();
+                let others = (0..DECKS).any(|k| k != d && self.active(k));
+                if let Some(p) = self.players[d].take() {
+                    self.dispose(Garbage::Player(p));
+                }
+                if self.input_deck == Some(d) {
+                    self.input_deck = None;
+                }
                 let old = self.set[d].replace(new);
                 let set = self.set[d].as_ref().unwrap();
                 // Le BPM du fichier ne s'impose que s'il a été modifié dans le fichier
@@ -590,15 +985,15 @@ impl Engine {
                 // arrive à côté d'un autre ne change pas le tempo en cours.
                 let apply = match &old {
                     Some(o) => o.bpm != set.bpm,
-                    None => !other_playing,
+                    None => !others,
                 };
-                if !self.external && apply {
+                if !self.external && !self.link && apply {
                     self.bpm = set.bpm;
                     self.bpm_target = set.bpm;
                     self.bpm_rate = 0.0;
                 }
                 if let Some(old) = old {
-                    self.dispose(old);
+                    self.dispose(Garbage::Set(old));
                 }
                 if let Some(tx) = &self.notices {
                     let _ = tx.try_send(Notice::Applied { deck: d, bar: c });
@@ -744,7 +1139,7 @@ impl Engine {
         self.voices[idx].cue_only = cue_only;
     }
 
-    fn mix(&mut self) -> (f32, f32) {
+    fn mix(&mut self, running: bool) -> (f32, f32) {
         for j in 0..SLOTS {
             self.duck_tgt[j] *= self.duck_rel;
             self.duck_cur[j] += (self.duck_tgt[j] - self.duck_cur[j]) * self.duck_att;
@@ -767,16 +1162,29 @@ impl Engine {
         } else {
             self.xf += (self.xf_goal - self.xf) * 0.002;
         }
-        // Courbe à puissance constante (pas de creux au centre). Un deck seul joue toujours à fond.
-        let deck_gain = match (self.set[0].is_some(), self.set[1].is_some()) {
-            (true, true) => {
-                let a = self.xf * std::f32::consts::FRAC_PI_2;
-                [a.cos(), a.sin()]
+        // Courbe à puissance constante (pas de creux au centre). Si un seul côté a
+        // quelque chose, il joue toujours à fond.
+        let mut side = [false; 2];
+        for d in 0..DECKS {
+            if self.active(d) && self.assign[d] < THRU {
+                side[self.assign[d] as usize] = true;
             }
-            _ => [1.0, 1.0],
+        }
+        let xg = if side[0] && side[1] {
+            let a = self.xf * std::f32::consts::FRAC_PI_2;
+            [a.cos(), a.sin()]
+        } else {
+            [1.0, 1.0]
         };
-        let (mut l, mut r, mut ds, mut vs) = (0.0, 0.0, 0.0, 0.0);
+        // Gain de sortie de chaque tranche : volume × crossfader.
+        let mut g = [0f32; DECKS];
+        for d in 0..DECKS {
+            self.vol_cur[d] += (self.vol[d] - self.vol_cur[d]) * 0.002;
+            g[d] = self.vol_cur[d] * if self.assign[d] < THRU { xg[self.assign[d] as usize] } else { 1.0 };
+        }
+        let (mut ds, mut vs) = (0.0, 0.0);
         let (mut cl, mut cr) = (0.0, 0.0);
+        self.dbus = [(0.0, 0.0); DECKS];
         for v in self.voices.iter_mut() {
             if !v.active {
                 continue;
@@ -790,22 +1198,22 @@ impl Engine {
             if v.cue_only {
                 continue;
             }
-            let s = raw * self.fader[v.track] * deck_gain[v.track / MAX_TRACKS];
+            let d = v.track / MAX_TRACKS;
+            let s = raw * self.fader[v.track];
             let tp = &mut self.track_peak[v.track];
-            *tp = tp.max(s.abs());
+            *tp = tp.max((s * g[d]).abs());
             let fx = self.fx_amt[v.track];
             if fx[0] > 0.0 || fx[1] > 0.0 {
                 let b = &mut self.bus[v.track];
                 b.0 += s * v.pan_l;
                 b.1 += s * v.pan_r;
             } else {
-                l += s * v.pan_l;
-                r += s * v.pan_r;
+                self.dbus[d].0 += s * v.pan_l;
+                self.dbus[d].1 += s * v.pan_r;
             }
-            ds += s * v.delay;
-            vs += s * v.verb;
+            ds += s * g[d] * v.delay;
+            vs += s * g[d] * v.verb;
         }
-        self.cue_lr = (cl, cr);
         for k in 0..self.fx_n {
             let slot = self.fx_slots[k] as usize;
             let (mut bl, mut br) = std::mem::take(&mut self.bus[slot]);
@@ -816,9 +1224,86 @@ impl Engine {
             if ph > 0.0 {
                 (bl, br) = self.phaser[slot].process(bl, br, ph, self.sr);
             }
-            l += bl;
-            r += br;
+            let d = slot / MAX_TRACKS;
+            self.dbus[d].0 += bl;
+            self.dbus[d].1 += br;
         }
+        // Morceaux.
+        let mb = running.then_some(self.pos * 4.0);
+        for d in 0..DECKS {
+            if let Some(p) = self.players[d].as_mut() {
+                let (a, b) = p.render(self.bpm as f64, mb, self.sr as f64);
+                self.dbus[d].0 += a;
+                self.dbus[d].1 += b;
+            }
+        }
+        // Entrée audio, et son écoute décimée pour l'analyse du tempo (`follow`).
+        if let Some(c) = self.input.as_mut() {
+            let a = c.pop().unwrap_or(0.0);
+            let b = c.pop().unwrap_or(0.0);
+            if let Some(d) = self.input_deck {
+                self.dbus[d].0 += a;
+                self.dbus[d].1 += b;
+            }
+            if let Some(t) = self.tap.as_mut() {
+                self.tap_acc += (a + b) * 0.5;
+                self.tap_n += 1;
+                if self.tap_n == TAP_DECIM {
+                    let _ = t.push(self.tap_acc / TAP_DECIM as f32);
+                    self.tap_acc = 0.0;
+                    self.tap_n = 0;
+                    self.tap_count += 1;
+                }
+            }
+        }
+        // Tranches de console : filtre → EQ → (casque) → volume × crossfader.
+        let (mut l, mut r) = (0.0, 0.0);
+        #[allow(clippy::needless_range_loop)] // d indexe plusieurs tableaux de la console
+        for d in 0..DECKS {
+            let (mut x, mut y) = self.dbus[d];
+            // Tranche muette depuis 0,5 s (deck vide, morceau en pause) : on ne la calcule plus, et ses
+            // filtres repartent de zéro. Sinon leurs queues finissent en nombres dénormalisés (CPU).
+            if x == 0.0 && y == 0.0 {
+                if !self.active(d) {
+                    continue;
+                }
+                self.quiet[d] = self.quiet[d].saturating_add(1);
+                if self.quiet[d] as f32 > self.sr * 0.5 {
+                    if self.quiet[d] as f32 <= self.sr * 0.5 + 1.0 {
+                        self.dsvf[d] = Default::default();
+                        self.diso[d] = Default::default();
+                    }
+                    self.dfilt_cur[d] = self.dfilt[d];
+                    self.deq_cur[d] = self.deq[d];
+                    continue;
+                }
+            } else {
+                self.quiet[d] = 0;
+            }
+            x += ANTI_DENORMAL;
+            y += ANTI_DENORMAL;
+            self.dfilt_cur[d] += (self.dfilt[d] - self.dfilt_cur[d]) * 0.0008;
+            if self.dfilt_cur[d].abs() > 0.002 {
+                dj_filter(&mut self.dsvf[d], self.dfilt_cur[d], self.sr, &mut x, &mut y);
+            }
+            for b in 0..3 {
+                self.deq_cur[d][b] += (self.deq[d][b] - self.deq_cur[d][b]) * 0.004;
+            }
+            x = self.diso[d][0].process(x, self.deq_cur[d], self.sr);
+            y = self.diso[d][1].process(y, self.deq_cur[d], self.sr);
+            if self.set[d].is_none() {
+                // Morceau ou entrée : casque après l'EQ, avant le volume.
+                if self.cue == CueTarget::Deck(d) {
+                    cl += x;
+                    cr += y;
+                }
+                let tp = &mut self.track_peak[d * MAX_TRACKS];
+                *tp = tp.max((x.abs().max(y.abs())) * g[d]);
+            }
+            l += x * g[d];
+            r += y * g[d];
+        }
+        self.cue_lr = (cl, cr);
         let (dt, fb, master) = match self.main_set() {
             Some(s) => (s.delay_time, s.delay_fb, s.master),
             None => (0.75, 0.4, 1.0),
@@ -833,14 +1318,7 @@ impl Engine {
         // Filtre DJ, lissé pour éviter les « zips » quand on tourne le bouton.
         self.filt += (self.filt_target - self.filt) * 0.0008;
         if self.filt.abs() > 0.002 {
-            let f = self.filt;
-            let res = 0.35 * (f.abs() * 5.0).min(1.0);
-            let fc = if f < 0.0 { 20000.0 * (f * 9.5).exp2() } else { 20.0 * (f * 9.5).exp2() };
-            for (k, x) in [&mut l, &mut r].into_iter().enumerate() {
-                self.dj[k].set(fc, res, self.sr);
-                let (lo, _, hi) = self.dj[k].process(*x);
-                *x = if f < 0.0 { lo } else { hi };
-            }
+            dj_filter(&mut self.dj, self.filt, self.sr, &mut l, &mut r);
         }
         // Isolateur : gains lissés (~5 ms) pour que les kills ne claquent pas.
         for b in 0..3 {
@@ -880,6 +1358,7 @@ mod tests {
 
     #[test]
     fn position_et_declenchements() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
         run(&mut e, 2.0); // 120 bpm : 1 mesure = 2 s
         let p = sh.pos_snapshot().0;
@@ -889,6 +1368,7 @@ mod tests {
 
     #[test]
     fn saut_sans_rejouer_le_passe() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
         e.handle(Cmd::Seek(3.6)); // après le 3e temps de la mesure 4
         run(&mut e, 0.5);
@@ -897,6 +1377,7 @@ mod tests {
 
     #[test]
     fn groupe_de_coupure() {
+        let _cpu = crate::heavy_test();
         // L'open hat (oh, long) est coupé par le closed hat suivant du même groupe.
         let (mut e, _) = engine("bpm 120\noh \"oh ~\" cut 1\nhh \"~ hh\" cut 1");
         run(&mut e, 1.05); // juste après le hh (à 1 s)
@@ -906,6 +1387,7 @@ mod tests {
 
     #[test]
     fn jamais_a_court_de_voix() {
+        let _cpu = crate::heavy_test();
         // 96 notes longues par mesure : bien plus que 64 voix, sans jamais couper net.
         let (mut e, sh) = engine("bpm 120\npad sine \"c3*96\" rel 3 sus 1");
         run(&mut e, 2.0);
@@ -915,6 +1397,7 @@ mod tests {
 
     #[test]
     fn nudge_decale_sans_changer_le_tempo() {
+        let _cpu = crate::heavy_test();
         let (mut a, _) = engine("bpm 120\nkick \"bd*4\"");
         let (mut b, _) = engine("bpm 120\nkick \"bd*4\"");
         run(&mut a, 0.5);
@@ -928,6 +1411,7 @@ mod tests {
 
     #[test]
     fn fader_coupe_la_piste() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"\nhats \"hh*8\"");
         e.handle(Cmd::Fader { hash: crate::lang::name_hash("kick"), gain: 0.0 });
         run(&mut e, 0.1);
@@ -945,6 +1429,7 @@ mod tests {
 
     #[test]
     fn deck_b_entre_sur_la_mesure_sans_changer_le_tempo() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
         run(&mut e, 0.7); // au milieu de la mesure 1
         load(&mut e, 1, "bpm 140\nhats \"hh*4\"");
@@ -957,6 +1442,7 @@ mod tests {
 
     #[test]
     fn crossfader_automatique() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
         load(&mut e, 1, "hats \"hh*8\"");
         run(&mut e, 2.1);
@@ -973,6 +1459,7 @@ mod tests {
 
     #[test]
     fn deck_seul_jamais_coupe_par_le_crossfader() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
         e.handle(Cmd::Xfade { to: 1.0, bars: 0.0 });
         run(&mut e, 1.0);
@@ -997,6 +1484,7 @@ mod tests {
 
     #[test]
     fn chorus_et_phaser() {
+        let _cpu = crate::heavy_test();
         let pad = "bpm 120\npad saw \"c3'min7\" sus 1 rel 0.2";
         let (m0, s0) = mid_side(pad, 2.0);
         assert!(m0 > 1.0 && s0 < 1e-6, "sans effet : son centré");
@@ -1010,6 +1498,7 @@ mod tests {
 
     #[test]
     fn nouveaux_sons_de_batterie() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nk \"808 rd cl ~\"");
         let mut buf = vec![0f32; 1024];
         let mut peaks = [0f32; 3];
@@ -1025,6 +1514,7 @@ mod tests {
 
     #[test]
     fn scene_a_la_mesure_suivante() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"\nhats \"hh*4\"");
         run(&mut e, 0.5);
         e.handle(Cmd::QueueMute { hash: crate::lang::name_hash("hats"), on: true });
@@ -1055,6 +1545,7 @@ mod tests {
 
     #[test]
     fn pre_ecoute_du_deck_b() {
+        let _cpu = crate::heavy_test();
         let (mut e, _) = engine("bpm 120\nkick \"~\"");
         load(&mut e, 1, "hats \"hh*8\"");
         e.handle(Cmd::Xfade { to: 0.0, bars: 0.0 });
@@ -1066,6 +1557,7 @@ mod tests {
 
     #[test]
     fn piste_coupee_ecoutee_au_casque() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nbass saw \"c2*4\" duck kick 1\nkick \"bd*4\"");
         e.handle(Cmd::Mute { hash: crate::lang::name_hash("kick"), on: true });
         e.handle(Cmd::Cue(CueTarget::Track(crate::lang::name_hash("kick"))));
@@ -1078,6 +1570,7 @@ mod tests {
 
     #[test]
     fn mesures_de_sante() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\" gain 4 dist 0.5");
         run(&mut e, 1.0);
         assert!(sh.take_limiter_db() > 1.0, "le limiteur travaille sur un set trop fort");
@@ -1089,6 +1582,7 @@ mod tests {
 
     #[test]
     fn correction_de_phase() {
+        let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
         run(&mut e, 1.0);
         // L'horloge maître est 10 ms en avance : rattrapé en douceur.
@@ -1098,5 +1592,140 @@ mod tests {
         run(&mut e, 1.0);
         let expected = target + (1.0f64 * 48000.0 / 512.0).floor() * 512.0 / 48000.0 * 0.5;
         assert!((e.pos - expected).abs() < 0.001, "écart {}", e.pos - expected);
+    }
+
+    /// Morceau de test : un clic grave par temps à `bpm`, premier temps à `first` s.
+    fn clicks(bpm: f64, first: f64, secs: f64) -> Box<Player> {
+        let sr = 44100.0;
+        let n = (secs * sr) as usize;
+        let mut data = vec![0f32; n * 2];
+        let mut t = first;
+        while t < secs {
+            let i = (t * sr) as usize;
+            for k in 0..400.min(n - i) {
+                let x = (k as f32 * 0.01).sin() * (1.0 - k as f32 / 400.0);
+                data[(i + k) * 2] = x;
+                data[(i + k) * 2 + 1] = x;
+            }
+            t += 60.0 / bpm;
+        }
+        let audio = Arc::new(crate::media::Audio { data, sr: sr as f32 });
+        Box::new(Player::new(audio, bpm, first, first))
+    }
+
+    fn energy(e: &mut Engine, secs: f32) -> f64 {
+        let mut buf = vec![0f32; 1024];
+        let mut s = 0f64;
+        for _ in 0..(secs * 48000.0 / 512.0) as usize {
+            e.process(&mut buf);
+            s += buf.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+        }
+        s
+    }
+
+    #[test]
+    fn morceau_synchronise_avec_le_set() {
+        let _cpu = crate::heavy_test();
+        let (mut e, _) = engine("bpm 128\nkick \"bd*4\"");
+        e.handle(Cmd::LoadPlayer { deck: 1, player: clicks(124.0, 0.25, 60.0) });
+        assert_eq!(e.bpm, 128.0, "le set garde son tempo");
+        run(&mut e, 0.7);
+        e.handle(Cmd::Deck { deck: 1, op: DeckOp::Toggle });
+        assert!(e.players[1].as_ref().unwrap().start_at.is_some(), "attend le bon temps");
+        run(&mut e, 6.0);
+        let p = e.players[1].as_ref().unwrap();
+        assert!(p.playing);
+        let err = ((e.pos * 4.0 - p.beat()) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(err.abs() < 0.01, "en phase avec le set : {err}");
+        // Même place dans la mesure : le « 1 » du morceau tombe sur le « 1 » du set.
+        assert!(((e.pos * 4.0 - p.beat()).rem_euclid(4.0) - 0.0).abs() < 0.02 || ((e.pos * 4.0 - p.beat()).rem_euclid(4.0) - 4.0).abs() < 0.02);
+        assert!((p.tempo(e.bpm as f64) - 128.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn morceau_seul_mene_le_tempo() {
+        let _cpu = crate::heavy_test();
+        let shared = Arc::new(Shared::new());
+        let mut e = Engine::new(48000.0, shared.clone(), None, None);
+        e.handle(Cmd::LoadPlayer { deck: 0, player: clicks(126.0, 0.1, 30.0) });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Toggle });
+        assert!(e.players[0].as_ref().unwrap().playing, "seul : part tout de suite");
+        assert_eq!(e.bpm, 126.0);
+        run(&mut e, 3.0);
+        let p = e.players[0].as_ref().unwrap();
+        let err = ((e.pos * 4.0 - p.beat()) + 0.5).rem_euclid(1.0) - 0.5;
+        assert!(err.abs() < 0.005, "le maître s'est calé sur le morceau : {err}");
+        assert!(shared.deck(0).playing && shared.deck(0).sync && shared.deck(0).player);
+    }
+
+    #[test]
+    fn tranche_volume_eq_et_crossfader() {
+        let _cpu = crate::heavy_test();
+        let (mut e, _) = engine("bpm 120\nkick \"bd*4\"");
+        e.handle(Cmd::LoadPlayer { deck: 2, player: clicks(120.0, 0.0, 30.0) });
+        e.handle(Cmd::Deck { deck: 2, op: DeckOp::Sync(false) });
+        e.handle(Cmd::Deck { deck: 2, op: DeckOp::Toggle });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Vol(0.0) });
+        run(&mut e, 0.3);
+        let full = energy(&mut e, 2.0);
+        assert!(full > 1.0, "C (hors crossfader) s'entend");
+        e.handle(Cmd::Deck { deck: 2, op: DeckOp::Eq(0, 0.0) });
+        run(&mut e, 0.2);
+        let killed = energy(&mut e, 2.0);
+        assert!(killed < full * 0.2, "kill des basses : {killed} / {full}");
+        e.handle(Cmd::Deck { deck: 2, op: DeckOp::Eq(0, 1.0) });
+        // C passe côté B, crossfader tout à gauche (A, volume 0) : C se tait.
+        e.handle(Cmd::Deck { deck: 2, op: DeckOp::Assign(SIDE_B) });
+        e.handle(Cmd::Xfade { to: 0.0, bars: 0.0 });
+        run(&mut e, 0.2);
+        assert!(energy(&mut e, 1.0) < 1e-3, "côté B coupé par le crossfader");
+    }
+
+    #[test]
+    fn entree_audio_sur_un_deck() {
+        let _cpu = crate::heavy_test();
+        let (mut e, _) = engine("bpm 120\nkick \"~\"");
+        let (mut prod, cons) = rtrb::RingBuffer::<f32>::new(48000 * 4);
+        let (tap_p, mut tap_c) = rtrb::RingBuffer::<f32>::new(48000);
+        e.set_input(cons, Some(tap_p));
+        e.handle(Cmd::InputDeck(Some(3)));
+        let mut buf = vec![0f32; 1024];
+        let mut sum = 0f64;
+        for b in 0..40 {
+            for k in 0..512 {
+                let x = ((b * 512 + k) as f32 * 0.03).sin() * 0.5;
+                let _ = prod.push(x);
+                let _ = prod.push(x);
+            }
+            e.process(&mut buf);
+            sum += buf.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
+        }
+        assert!(sum > 10.0, "l'entrée sort par le deck D : {sum}");
+        let mut n = 0;
+        while tap_c.pop().is_ok() {
+            n += 1;
+        }
+        assert_eq!(n, 40 * 512 / TAP_DECIM as usize, "écoute décimée pour `follow`");
+        e.handle(Cmd::Eject(3));
+        assert_eq!(e.input_deck, None);
+    }
+
+    #[test]
+    fn phase_link_dans_la_mesure() {
+        let _cpu = crate::heavy_test();
+        let (mut e, _) = engine("bpm 120\nkick \"bd*4\"");
+        run(&mut e, 3.0); // mesure 2
+        let before = e.pos;
+        // La session Link est 1/2 temps devant nous (et compte ses temps autrement).
+        let audible = e.pos - e.shared.latency() * 120.0 / 240.0;
+        let beat = 1000.0 + (audible * 4.0).rem_euclid(4.0) + 0.5;
+        e.handle(Cmd::LinkActive(true));
+        e.handle(Cmd::LinkPhase { beat, at: Instant::now() });
+        let jumped = e.pos - before;
+        assert!((jumped - 0.125).abs() < 0.01, "saut d'un demi-temps dans la mesure, pas vers la mesure 250 : {jumped}");
+        // Le set ne change plus le tempo quand Link mène.
+        load(&mut e, 0, "bpm 90\nkick \"bd*4\"");
+        run(&mut e, 2.5);
+        assert_eq!(e.bpm, 120.0);
     }
 }

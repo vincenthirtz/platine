@@ -254,7 +254,7 @@
       ]
     },
     "map": {
-      "begin": "^(map)\\s+(cc|note)\\s+([0-9]+)\\s+(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge)\\b",
+      "begin": "^(map)\\s+(cc|note|bend)\\s+([0-9]+\\s+)?(?:ch\\s+[0-9]+\\s+)?(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge|scene|cue|vol|pitch|jog|cuepoint|sync|hot|loop|jump)\\b",
       "end": "$",
       "beginCaptures": {
         "1": {
