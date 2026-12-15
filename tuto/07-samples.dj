@@ -1,0 +1,20 @@
+// ═══ Leçon 7/8 : samples et boucles ═════════════════════════════════════
+// Tout .wav posé dans le dossier samples/ (à côté de ce fichier) devient un son.
+// Deux sont fournis : brk (une boucle de batterie d'une mesure) et stab (un accord).
+//
+//   stretch 1       la boucle dure 1 mesure, à TON tempo, sans changer de hauteur
+//   sample brk slice 8 + "0 1 2 3…"   découpe la boucle en 8 et rejoue les morceaux
+//   cut 1           une tranche coupe la précédente (pas de bouillie)
+
+bpm 128
+
+loop  "brk" stretch 1                         gain 0.8
+cuts  "0 1 [2 2] 3 . 4 <5 7> 6 7" sample brk slice 8 fit 1 cut 1   gain 0
+stab  "~ stab ~ ~ ~ ~ stab ~" speed <1 1.19>  gain 0.5 delay 0.3 verb 0.3
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Change le bpm (100, puis 140) : la boucle suit, sans devenir aiguë.
+// 2. Mets gain 0 à loop et gain 0.8 à cuts : tu entends le break redécoupé.
+// 3. Réarrange les tranches : "0 0 2 0 . 4 4 6 7", "7 6 5 4 . 3 2 1 0"…
+// 4. Remplace stretch par fit : la boucle accélère ET monte (effet vinyle).
+// 5. Pose tes propres .wav dans samples/, tape « reload ».

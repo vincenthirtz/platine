@@ -1,0 +1,31 @@
+// ─── Platine : set de départ ──────────────────────────────────────────
+// Modifie, sauvegarde (Ctrl+S) : le changement tombe sur la mesure suivante.
+// Une erreur ? Elle s'affiche dans la console et l'ancien code continue.
+// Astuce live : retire les « // » devant une piste pour la faire entrer.
+
+bpm 124
+swing 0.1          // décale les doubles-croches faibles (0 à 0.9)
+delaytime 0.75     // delay en temps : 0.75 = croche pointée
+delayfb 0.45
+
+kick  "bd*4"                              gain 1.1
+hats  "[~ hh]*4"                          gain 0.5 pan 0.2
+// clap "~ cp ~ cp"                       gain 0.7 verb 0.2
+// shak "sh*16?0.4"                       gain 0.3 pan -0.3
+
+// Basse acid : rythme euclidien (3 coups sur 8), filtre qui « parle »,
+// et sidechain sur le kick (elle se tasse à chaque coup).
+bass  saw "c2(3,8) <eb2 g1>(2,8,3)"
+      lpf 280 res 0.75 env 0.6 dec 0.18 legato 0.5
+      duck kick 0.8 gain 0.8
+
+// Nappe d'accords qui alterne toutes les 2 mesures, filtre qui s'ouvre sur 16 mesures.
+// pad supersaw "<[c4,eb4,g4] [ab3,c4,eb4] [bb3,d4,f4] [g3,bb3,d4]>" slow 2
+//      att 0.4 sus 0.8 rel 1.5 lpf sin 600 4000 16 verb 0.4 gain 0.35 duck kick 0.6
+
+// Mélodie en degrés de gamme : plus besoin de connaître les notes.
+// lead pluck "0 [2 4] <7 9> 4 ~ 2 <-1 11> ~" scale minor root c4
+//      delay 0.4 verb 0.2 gain 0.5 pan sin -0.6 0.6 4
+
+// Boucle de sample calée au tempo : brk.wav est dans samples/ (fourni par `platine new`).
+// loop "brk" stretch 1 gain 0.8

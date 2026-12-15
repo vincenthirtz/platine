@@ -1,0 +1,22 @@
+// Drum'n'bass, 174 bpm : break syncopé, sub qui roule, nappe en accords.
+// Les scènes se lancent en live : « scene intro », « scene drop », « scene break ».
+bpm 174
+delaytime 0.75
+delayfb 0.4
+
+kick  "bd ~ ~ ~ ~ ~ [~ bd] ~ ~ ~ bd ~ ~ ~ ~ ~"    gain 1.0
+snare "~ ~ ~ ~ sn ~ ~ ~ ~ ~ ~ ~ sn ~ ~ [~ sn?0.6]" gain 0.75 verb 0.15
+hats  "hh*16?0.15"                               gain rand 0.15 0.35 pan 0.3 cut 1
+ride  "~ rd ~ rd ~ rd ~ rd"                      gain 0.2 pan -0.3
+
+// Sub « reese » : deux dents de scie désaccordées, filtre qui respire sur 8 mesures.
+reese supersaw "<e1 e1 g1 [d1 a1]>"             detune 0.3 lpf sin 250 900 8 res 0.3
+      dist 0.25 duck kick 0.6 gain 0.6
+sub   sine "<e1 e1 g1 [d1 a1]>"                 duck kick 0.5 gain 0.7
+
+pad   saw "<e3'min7 c3'maj7 g2'maj7 d3'sus4>"  slow 2
+      att 0.6 sus 0.8 rel 2 lpf 1800 chorus 0.6 verb 0.5 gain 0.22 duck kick 0.4
+
+scene intro pad ride hats
+scene drop  kick snare hats ride reese sub pad
+scene break snare pad sub

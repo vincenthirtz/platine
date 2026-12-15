@@ -1,0 +1,22 @@
+// Deep house, 122 bpm.
+bpm 122
+swing 0.18
+delaytime 0.75
+delayfb 0.35
+
+kick  "bd*4"                                gain 1.0
+clap  "~ cp ~ cp"                           gain 0.55 verb 0.35
+hats  "[~ hh]*4"                            gain 0.4 cut 1
+open  "[~ oh]*2" every 4 degrade 0.5        gain 0.25 dec 0.6 cut 1
+shak  "sh*16"                               gain rand 0.1 0.3 pan 0.4
+rim   "~ rim(3,8) ~"                        gain 0.35 pan -0.4 delay 0.3
+
+bass  sine "<a1 a1 d2 e2>(5,8)"             dec 0.2 sus 0.4 rel 0.1 legato 0.6
+      dist 0.15 duck kick 0.75 gain 0.9
+
+keys  square "<[a3,c4,e4,g4] [d3,f3,a3,c4]>*2"
+      lpf 1400 res 0.3 att 0.01 dec 0.25 sus 0.3 rel 0.4 legato 0.3
+      delay 0.4 verb 0.35 gain 0.3 duck kick 0.5
+
+lead  pluck "~ 4 ~ [7 9] ~ 4 ~ 2" scale dorian root a4 every 3 rev
+      delay 0.45 verb 0.25 gain 0.35 pan sin -0.5 0.5 8

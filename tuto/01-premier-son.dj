@@ -1,0 +1,19 @@
+// ═══ Leçon 1/8 : ton premier son ════════════════════════════════════════
+// Platine joue ce fichier en boucle. Chaque fois que tu SAUVEGARDES (Ctrl+S),
+// le changement tombe au début de la mesure suivante. Une mesure = 4 temps.
+//
+// Une ligne = une piste :   nom  "motif"  réglages
+// Ici, la piste « kick » joue le son « bd » (grosse caisse) 4 fois par mesure.
+
+bpm 120
+
+kick "bd*4"
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Remplace bd*4 par bd*2, sauvegarde, écoute. Puis bd*8.
+// 2. Écris "bd bd ~ bd" : le « ~ » est un silence. Les 4 éléments se
+//    partagent la mesure à parts égales.
+// 3. Change le tempo : bpm 128.
+// 4. Fais une faute exprès (bdd) : l'erreur s'affiche, le son continue.
+//
+// Quand tu es prêt, tape « suivant » dans Platine (ou F1 pour l'aide).

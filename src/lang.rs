@@ -1,0 +1,1220 @@
+//! Langage des sets `.dj`.
+//!
+//! ```text
+//! bpm 126                         // réglages globaux
+//! kick  "bd*4"         gain 1.1   // piste de batterie
+//! bass  saw "c2(3,8)"  lpf 400 env 0.6 duck kick 0.8
+//!       res 0.7                   // une ligne indentée continue la piste
+//! ```
+
+use std::fmt;
+use std::sync::Arc;
+
+use crate::dsp::hash01;
+use crate::pattern::{self, Event, Node};
+use crate::samples::SampleBank;
+use crate::voice::{Drum, Wave};
+
+pub const MAX_TRACKS: usize = 32;
+const MASTER_KEYS: [&str; 6] = ["bpm", "swing", "quant", "delaytime", "delayfb", "master"];
+pub const PARAM_NAMES: &str = "gain pan lpf res hpf att dec sus rel env legato speed fit stretch begin end cut crush coarse chorus phaser delay verb oct trans detune ratio index dist";
+const TRACK_KEYS: &str = "fast slow rev every degrade duck scale root sample slice arp";
+
+#[derive(Debug)]
+pub struct LangError {
+    pub line: usize,
+    pub msg: String,
+}
+
+impl fmt::Display for LangError {
+    fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
+        write!(f, "ligne {} : {}", self.line, self.msg)
+    }
+}
+
+fn err<T>(line: usize, msg: impl Into<String>) -> Result<T, LangError> {
+    Err(LangError { line, msg: msg.into() })
+}
+
+/// Ce que contient une feuille de motif une fois compilée.
+#[derive(Clone, Copy, Debug)]
+pub enum Value {
+    Drum(Drum),
+    Sample(u32),
+    /// Hauteur MIDI (60 = do central).
+    Note(f32),
+    /// Tranche `slice` sur `of` d'un sample.
+    Slice { sample: u32, slice: u16, of: u16 },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TrackKind {
+    Drums,
+    Synth(Wave),
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum Shape {
+    Sin,
+    Tri,
+    Saw,
+    Sqr,
+}
+
+/// Valeur d'un paramètre, éventuellement animée dans le temps.
+#[derive(Clone, Debug)]
+pub enum Param {
+    Const(f32),
+    /// `<a b c>` : une valeur par cycle.
+    Seq(Vec<f32>),
+    /// `sin 200 2000 8` : oscille entre min et max sur N mesures.
+    Lfo { shape: Shape, min: f32, max: f32, bars: f32 },
+    /// `rand 0.2 0.8` : tirage à chaque note.
+    Rand { min: f32, max: f32 },
+}
+
+impl Param {
+    /// `pos` = position en cycles (mesures) depuis le début.
+    pub fn at(&self, pos: f64) -> f32 {
+        match self {
+            Param::Const(v) => *v,
+            Param::Seq(v) => v[(pos.floor() as i64).rem_euclid(v.len() as i64) as usize],
+            Param::Lfo { shape, min, max, bars } => {
+                let ph = (pos / *bars as f64).rem_euclid(1.0) as f32;
+                let u = match shape {
+                    Shape::Sin => 0.5 - 0.5 * (ph * std::f32::consts::TAU).cos(),
+                    Shape::Tri => 1.0 - (2.0 * ph - 1.0).abs(),
+                    Shape::Saw => ph,
+                    Shape::Sqr => {
+                        if ph < 0.5 { 0.0 } else { 1.0 }
+                    }
+                };
+                min + (max - min) * u
+            }
+            Param::Rand { min, max } => min + (max - min) * hash01(pos.to_bits()),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Params {
+    pub gain: Param,
+    pub pan: Param,
+    pub lpf: Param,
+    pub res: Param,
+    pub hpf: Param,
+    pub att: Param,
+    pub dec: Param,
+    pub sus: Param,
+    pub rel: Param,
+    pub env: Param,
+    pub legato: Param,
+    pub speed: Param,
+    pub delay: Param,
+    pub verb: Param,
+    pub oct: Param,
+    pub trans: Param,
+    pub detune: Param,
+    pub ratio: Param,
+    pub index: Param,
+    pub dist: Param,
+    pub fit: Param,
+    pub stretch: Param,
+    pub cut: Param,
+    pub begin: Param,
+    pub end: Param,
+    pub crush: Param,
+    pub coarse: Param,
+    /// Effets de piste (0 = sans) : appliqués sur le son de toute la piste.
+    pub chorus: Param,
+    pub phaser: Param,
+}
+
+impl Params {
+    fn defaults(kind: TrackKind) -> Self {
+        let drums = kind == TrackKind::Drums;
+        let c = Param::Const;
+        Params {
+            gain: c(1.0),
+            pan: c(0.0),
+            lpf: c(20000.0),
+            res: c(0.0),
+            hpf: c(0.0),
+            att: c(if drums { 0.001 } else { 0.005 }),
+            dec: c(if drums { 1.0 } else { 0.15 }),
+            sus: c(if drums { 1.0 } else { 0.6 }),
+            rel: c(if drums { 0.05 } else { 0.15 }),
+            env: c(0.0),
+            legato: c(1.0),
+            speed: c(1.0),
+            delay: c(0.0),
+            verb: c(0.0),
+            oct: c(0.0),
+            trans: c(0.0),
+            detune: c(0.5),
+            ratio: c(2.0),
+            index: c(3.0),
+            dist: c(0.0),
+            fit: c(0.0),
+            stretch: c(0.0),
+            cut: c(0.0),
+            begin: c(0.0),
+            end: c(1.0),
+            crush: c(0.0),
+            coarse: c(0.0),
+            chorus: c(0.0),
+            phaser: c(0.0),
+        }
+    }
+
+    fn slot(&mut self, k: &str) -> Option<&mut Param> {
+        Some(match k {
+            "gain" | "vol" => &mut self.gain,
+            "pan" => &mut self.pan,
+            "lpf" | "cutoff" => &mut self.lpf,
+            "res" | "q" => &mut self.res,
+            "hpf" => &mut self.hpf,
+            "att" | "attack" => &mut self.att,
+            "dec" | "decay" => &mut self.dec,
+            "sus" | "sustain" => &mut self.sus,
+            "rel" | "release" => &mut self.rel,
+            "env" => &mut self.env,
+            "legato" => &mut self.legato,
+            "speed" | "tune" => &mut self.speed,
+            "delay" => &mut self.delay,
+            "verb" | "reverb" | "room" => &mut self.verb,
+            "oct" => &mut self.oct,
+            "trans" => &mut self.trans,
+            "detune" => &mut self.detune,
+            "ratio" => &mut self.ratio,
+            "index" => &mut self.index,
+            "dist" | "drive" => &mut self.dist,
+            "fit" => &mut self.fit,
+            "stretch" => &mut self.stretch,
+            "cut" | "choke" => &mut self.cut,
+            "begin" => &mut self.begin,
+            "end" => &mut self.end,
+            "crush" | "bits" => &mut self.crush,
+            "coarse" => &mut self.coarse,
+            "chorus" => &mut self.chorus,
+            "phaser" => &mut self.phaser,
+            _ => return None,
+        })
+    }
+}
+
+/// Source MIDI d'une affectation de contrôleur.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MidiSrc {
+    Cc(u8),
+    Note(u8),
+}
+
+/// Ce que déclenche un bouton / potentiomètre du contrôleur.
+#[derive(Clone, Debug, PartialEq)]
+pub enum MapAction {
+    // Potentiomètres (CC, valeur continue)
+    Filter,
+    Fader(String),
+    Eq(usize),
+    Bpm(f32, f32),
+    Xfade,
+    // Boutons (notes)
+    Mute(String),
+    Solo(String),
+    Kill(usize),
+    Tap,
+    Back,
+    Play,
+    Nudge(f32),
+    Scene(String),
+    Cue(String),
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct Mapping {
+    pub src: MidiSrc,
+    pub action: MapAction,
+}
+
+#[derive(Clone)]
+pub struct Track {
+    pub name: String,
+    pub hash: u64,
+    pub kind: TrackKind,
+    pub pattern: Node<Value>,
+    /// `every N op` : motif alternatif joué un cycle sur N.
+    pub every: Option<(u32, Node<Value>)>,
+    pub params: Params,
+    /// (indice de la piste source, profondeur) pour le sidechain.
+    pub duck: Option<(usize, f32)>,
+    pub muted: bool,
+    /// Fader de live (0..1), appliqué en continu sur le son de la piste.
+    pub fader: f32,
+    /// Arpégiateur : les notes jouées ensemble sont égrenées sur leur pas.
+    pub arp: Option<Arp>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Arp {
+    Up,
+    Down,
+    /// Monte, puis descend au pas suivant.
+    UpDown,
+    Random,
+}
+
+impl Arp {
+    const NAMES: &'static str = "up down updown random";
+    fn from_name(s: &str) -> Option<Arp> {
+        Some(match s {
+            "up" => Arp::Up,
+            "down" => Arp::Down,
+            "updown" | "pingpong" => Arp::UpDown,
+            "random" | "rand" => Arp::Random,
+            _ => return None,
+        })
+    }
+}
+
+impl Track {
+    pub fn query(&self, cyc: i64, out: &mut Vec<Event<Value>>) {
+        let node = match &self.every {
+            Some((n, alt)) if cyc.rem_euclid(*n as i64) == 0 => alt,
+            _ => &self.pattern,
+        };
+        let start = out.len();
+        node.query(cyc, 0.0, 1.0, out);
+        if let Some(mode) = self.arp {
+            arpeggiate(&mut out[start..], mode, cyc);
+        }
+    }
+}
+
+/// Égrène les notes qui commencent ensemble (un accord) sur la durée de leur pas.
+/// Travaille sur place, sans allouer (appelé par le thread audio).
+fn arpeggiate(evs: &mut [Event<Value>], mode: Arp, cyc: i64) {
+    let pitch = |e: &Event<Value>| match e.v {
+        Value::Note(n) => n,
+        _ => 0.0,
+    };
+    evs.sort_unstable_by(|a, b| a.t.total_cmp(&b.t).then(pitch(a).total_cmp(&pitch(b))));
+    let mut i = 0;
+    let mut group = 0u64;
+    while i < evs.len() {
+        let mut j = i + 1;
+        while j < evs.len() && (evs[j].t - evs[i].t).abs() < 1e-9 {
+            j += 1;
+        }
+        let g = &mut evs[i..j];
+        let n = g.len();
+        if n > 1 {
+            let down = match mode {
+                Arp::Down => true,
+                Arp::UpDown => (cyc as u64).wrapping_add(group) % 2 == 1,
+                _ => false,
+            };
+            if down {
+                g.reverse();
+            }
+            if mode == Arp::Random {
+                // Mélange reproductible (même mesure, même ordre).
+                for k in (1..n).rev() {
+                    let r = crate::dsp::hash01((cyc as u64).wrapping_mul(0x9E37_79B9).wrapping_add(group * 131 + k as u64));
+                    g.swap(k, ((r * (k + 1) as f32) as usize).min(k));
+                }
+            }
+            let (t0, dur) = (g[0].t, g[0].dur / n as f64);
+            for (k, e) in g.iter_mut().enumerate() {
+                e.t = t0 + k as f64 * dur;
+                e.dur = dur;
+            }
+        }
+        group += 1;
+        i = j;
+    }
+}
+
+/// Intervalles (demi-tons) des accords nommés : `c3'min7`.
+fn chord_intervals(name: &str) -> Option<&'static [i32]> {
+    Some(match name {
+        "maj" | "major" | "M" => &[0, 4, 7],
+        "min" | "minor" | "m" => &[0, 3, 7],
+        "dim" => &[0, 3, 6],
+        "aug" => &[0, 4, 8],
+        "sus2" => &[0, 2, 7],
+        "sus4" | "sus" => &[0, 5, 7],
+        "five" | "5" => &[0, 7],
+        "six" | "6" => &[0, 4, 7, 9],
+        "m6" | "min6" => &[0, 3, 7, 9],
+        "7" | "dom7" => &[0, 4, 7, 10],
+        "maj7" | "M7" => &[0, 4, 7, 11],
+        "min7" | "m7" => &[0, 3, 7, 10],
+        "dim7" => &[0, 3, 6, 9],
+        "m7b5" => &[0, 3, 6, 10],
+        "9" | "dom9" => &[0, 4, 7, 10, 14],
+        "maj9" => &[0, 4, 7, 11, 14],
+        "min9" | "m9" => &[0, 3, 7, 10, 14],
+        "add9" => &[0, 4, 7, 14],
+        "min11" | "m11" => &[0, 3, 7, 10, 14, 17],
+        _ => return None,
+    })
+}
+
+pub const CHORD_NAMES: &str = "maj min dim aug sus2 sus4 five six m6 7 maj7 min7 dim7 m7b5 9 maj9 min9 add9 min11";
+
+/// `c3'min7` → les notes de l'accord ; `c3'min7'1` → 1er renversement (la basse monte d'une octave).
+fn chord_notes(w: &str) -> Result<Option<Vec<f32>>, String> {
+    let mut parts = w.split('\'');
+    let root = parts.next().unwrap_or("");
+    let Some(kind) = parts.next() else { return Ok(None) };
+    let Some(root) = parse_note(root) else { return Err(format!("accord '{w}' : note de base invalide (ex. c3'min7)")) };
+    let Some(iv) = chord_intervals(kind) else {
+        return Err(format!("accord inconnu '{kind}' dans '{w}' (choix : {CHORD_NAMES}){}", did_you_mean(kind, CHORD_NAMES.split(' '))));
+    };
+    let mut notes: Vec<f32> = iv.iter().map(|i| root + *i as f32).collect();
+    if let Some(inv) = parts.next() {
+        let k: usize = inv.parse().map_err(|_| format!("accord '{w}' : renversement attendu en chiffre, ex. c3'min7'1"))?;
+        for _ in 0..k.min(notes.len() * 3) {
+            let low = notes.remove(0);
+            notes.push(low + 12.0);
+        }
+    }
+    if parts.next().is_some() {
+        return Err(format!("accord '{w}' : forme attendue note'accord'renversement"));
+    }
+    Ok(Some(notes))
+}
+
+pub struct Set {
+    pub bpm: f32,
+    pub swing: f32,
+    pub quant: u32,
+    /// En temps (noires).
+    pub delay_time: f32,
+    pub delay_fb: f32,
+    pub master: f32,
+    pub tracks: Vec<Track>,
+    pub bank: Arc<SampleBank>,
+    pub solo: Option<u64>,
+    /// Affectations du contrôleur MIDI (`map cc 21 filter`).
+    pub maps: Vec<Mapping>,
+    /// Remarques non bloquantes (« ligne 4 : … ») : le code joue quand même.
+    pub warnings: Vec<String>,
+    /// Scènes : `scene drop kick hats bass` → nom et pistes qui jouent.
+    pub scenes: Vec<(String, Vec<String>)>,
+}
+
+impl Set {
+    pub fn audible(&self, i: usize) -> bool {
+        let t = &self.tracks[i];
+        !t.muted && self.solo.is_none_or(|h| h == t.hash)
+    }
+}
+
+pub fn name_hash(s: &str) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in s.bytes() {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100_0000_01b3);
+    }
+    h
+}
+
+#[derive(Debug)]
+enum Tok {
+    Word(String),
+    Str { text: String, line: usize, col: usize },
+    Angle(String),
+}
+
+fn tokenize(raw: &str, ln: usize, out: &mut Vec<Tok>) -> Result<(), LangError> {
+    let cs: Vec<char> = raw.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        let c = cs[i];
+        if c.is_whitespace() {
+            i += 1;
+        } else if c == '/' && cs.get(i + 1) == Some(&'/') {
+            break;
+        } else if c == '"' || c == '<' {
+            let close = if c == '"' { '"' } else { '>' };
+            let st = i + 1;
+            let Some(len) = cs[st..].iter().position(|&x| x == close) else {
+                return err(ln, format!("'{close}' fermant manquant"));
+            };
+            let text: String = cs[st..st + len].iter().collect();
+            out.push(if c == '"' { Tok::Str { text, line: ln, col: st + 1 } } else { Tok::Angle(text) });
+            i = st + len + 1;
+        } else {
+            let st = i;
+            while i < cs.len() && !cs[i].is_whitespace() && cs[i] != '"' && cs[i] != '<' && !(cs[i] == '/' && cs.get(i + 1) == Some(&'/')) {
+                i += 1;
+            }
+            out.push(Tok::Word(cs[st..i].iter().collect()));
+        }
+    }
+    Ok(())
+}
+
+/// Compile un set complet. Ne touche à rien en cas d'erreur : l'ancien set continue de jouer.
+pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
+    let mut stmts: Vec<(usize, Vec<Tok>)> = Vec::new();
+    for (i, raw) in src.lines().enumerate() {
+        let mut toks = Vec::new();
+        tokenize(raw, i + 1, &mut toks)?;
+        if toks.is_empty() {
+            continue;
+        }
+        let indented = raw.starts_with(char::is_whitespace);
+        match stmts.last_mut() {
+            Some((_, prev)) if indented => prev.extend(toks),
+            _ => stmts.push((i + 1, toks)),
+        }
+    }
+
+    let mut set = Set {
+        bpm: 120.0,
+        swing: 0.0,
+        quant: 1,
+        delay_time: 0.75,
+        delay_fb: 0.4,
+        master: 1.0,
+        tracks: Vec::new(),
+        bank: bank.clone(),
+        solo: None,
+        maps: Vec::new(),
+        warnings: Vec::new(),
+        scenes: Vec::new(),
+    };
+    let mut scene_lines: Vec<usize> = Vec::new();
+    let mut ducks: Vec<(usize, String, f32, usize)> = Vec::new();
+    let mut map_lines: Vec<usize> = Vec::new();
+
+    for (ln, toks) in stmts {
+        let first = match &toks[0] {
+            Tok::Word(w) => w.to_lowercase(),
+            _ => return err(ln, "une ligne commence par un nom de piste ou un réglage (bpm, swing…)"),
+        };
+        if first == "scene" {
+            let mut i = 1;
+            let name = word_at(&toks, &mut i, ln, "scene")?;
+            let mut names = Vec::new();
+            while i < toks.len() {
+                names.push(word_at(&toks, &mut i, ln, "scene")?);
+            }
+            if set.scenes.iter().any(|(n, _)| *n == name) {
+                return err(ln, format!("la scène '{name}' est définie deux fois"));
+            }
+            if name == "all" {
+                return err(ln, "'all' est réservé : `scene all` remet toutes les pistes");
+            }
+            set.scenes.push((name, names));
+            scene_lines.push(ln);
+            continue;
+        }
+        if first == "map" {
+            set.maps.push(parse_map(&toks, ln)?);
+            map_lines.push(ln);
+            continue;
+        }
+        if MASTER_KEYS.contains(&first.as_str()) {
+            if toks.len() != 2 {
+                return err(ln, format!("'{first}' attend une seule valeur, ex. {first} 1"));
+            }
+            let v = num(&toks[1], ln, &first)?;
+            match first.as_str() {
+                "bpm" => {
+                    if !(20.0..=400.0).contains(&v) {
+                        return err(ln, "bpm doit être entre 20 et 400");
+                    }
+                    set.bpm = v;
+                }
+                "swing" => set.swing = v.clamp(0.0, 0.9),
+                "quant" => set.quant = (v.max(1.0)) as u32,
+                "delaytime" => set.delay_time = v.clamp(0.01, 8.0),
+                "delayfb" => set.delay_fb = v.clamp(0.0, 0.95),
+                _ => set.master = v.max(0.0),
+            }
+            let clamped = match first.as_str() {
+                "swing" => Some(set.swing),
+                "delayfb" => Some(set.delay_fb),
+                "delaytime" => Some(set.delay_time),
+                _ => None,
+            };
+            if let Some(c) = clamped.filter(|c| *c != v) {
+                set.warnings.push(format!("ligne {ln} : {first} {v} ramené à {c}"));
+            }
+            if first == "master" && v == 0.0 {
+                set.warnings.push(format!("ligne {ln} : master 0 — rien ne sort"));
+            }
+            continue;
+        }
+        let (track, duck) = match parse_track(&first, &toks, ln, &bank, &mut set.warnings) {
+            Ok(t) => t,
+            // « bmp 128 » : sans motif entre guillemets, c'est sûrement un réglage mal tapé.
+            Err(e) if toks.iter().all(|t| matches!(t, Tok::Word(_))) => match suggest(&first, MASTER_KEYS.iter().copied().chain(["map"])) {
+                Some(k) => return err(ln, format!("réglage inconnu '{first}' — tu voulais dire « {k} » ?")),
+                None => return Err(e),
+            },
+            Err(e) => return Err(e),
+        };
+        if set.tracks.iter().any(|t| t.name == track.name) {
+            return err(ln, format!("la piste '{}' est définie deux fois", track.name));
+        }
+        if set.tracks.len() >= MAX_TRACKS {
+            return err(ln, format!("{MAX_TRACKS} pistes maximum"));
+        }
+        if let Some((src, amt)) = duck {
+            ducks.push((set.tracks.len(), src, amt, ln));
+        }
+        set.tracks.push(track);
+    }
+
+    for (ti, src, amt, ln) in ducks {
+        let Some(si) = set.tracks.iter().position(|t| t.name == src) else {
+            let names: Vec<&str> = set.tracks.iter().map(|t| t.name.as_str()).collect();
+            return err(ln, format!("duck : piste '{src}' introuvable{}", did_you_mean(&src, names)));
+        };
+        if si != ti {
+            set.tracks[ti].duck = Some((si, amt.clamp(0.0, 1.0)));
+        } else {
+            set.warnings.push(format!("ligne {ln} : une piste ne peut pas se « duck » elle-même — ignoré"));
+        }
+    }
+    for ((name, names), ln) in set.scenes.iter().zip(scene_lines) {
+        for t in names {
+            if !set.tracks.iter().any(|x| &x.name == t) {
+                let all: Vec<&str> = set.tracks.iter().map(|t| t.name.as_str()).collect();
+                return err(ln, format!("scène '{name}' : piste '{t}' introuvable{}", did_you_mean(t, all)));
+            }
+        }
+    }
+    for (k, (m, ln)) in set.maps.iter().zip(&map_lines).enumerate() {
+        if set.maps[..k].iter().any(|o| o.src == m.src) {
+            let what = match m.src {
+                MidiSrc::Cc(n) => format!("cc {n}"),
+                MidiSrc::Note(n) => format!("note {n}"),
+            };
+            set.warnings.push(format!("ligne {ln} : {what} est affecté plusieurs fois (toutes les actions s'appliquent)"));
+        }
+    }
+    for (m, ln) in set.maps.iter().zip(map_lines.iter().copied()) {
+        if let MapAction::Scene(sc) = &m.action
+            && sc != "all"
+            && !set.scenes.iter().any(|(n, _)| n == sc)
+        {
+            let all: Vec<&str> = set.scenes.iter().map(|(n, _)| n.as_str()).collect();
+            return err(ln, format!("map : scène '{sc}' introuvable{}", did_you_mean(sc, all)));
+        }
+    }
+    for (m, ln) in set.maps.iter().zip(map_lines) {
+        if let MapAction::Fader(t) | MapAction::Mute(t) | MapAction::Solo(t) = &m.action
+            && !set.tracks.iter().any(|x| &x.name == t)
+        {
+            let names: Vec<&str> = set.tracks.iter().map(|t| t.name.as_str()).collect();
+            return err(ln, format!("map : piste '{t}' introuvable{}", did_you_mean(t, names)));
+        }
+    }
+    Ok(set)
+}
+
+const MAP_HELP: &str = "map cc N filter | fader PISTE | eq low|mid|high | bpm MIN MAX | xfade ; map note N mute PISTE | solo PISTE | kill low|mid|high | tap | back | play | nudge MS | scene NOM | cue a|b|PISTE|off";
+
+fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
+    let mut i = 1;
+    let kind = word_at(toks, &mut i, ln, "map")?;
+    let n = num_at(toks, &mut i, ln, "map")?;
+    if !(0.0..=127.0).contains(&n) || n.fract() != 0.0 {
+        return err(ln, "map : numéro MIDI entre 0 et 127");
+    }
+    let src = match kind.as_str() {
+        "cc" => MidiSrc::Cc(n as u8),
+        "note" => MidiSrc::Note(n as u8),
+        _ => return err(ln, format!("map : 'cc' ou 'note' attendu ({MAP_HELP})")),
+    };
+    let what = word_at(toks, &mut i, ln, "map")?;
+    let band = |i: &mut usize| -> Result<usize, LangError> {
+        match word_at(toks, i, ln, &what)?.as_str() {
+            "low" => Ok(0),
+            "mid" => Ok(1),
+            "high" => Ok(2),
+            b => err(ln, format!("map : bande '{b}' inconnue (low, mid, high)")),
+        }
+    };
+    let cc = matches!(src, MidiSrc::Cc(_));
+    let action = match (cc, what.as_str()) {
+        (true, "filter") => MapAction::Filter,
+        (true, "fader") => MapAction::Fader(word_at(toks, &mut i, ln, "fader")?),
+        (true, "eq") => MapAction::Eq(band(&mut i)?),
+        (true, "bpm") => {
+            let lo = num_at(toks, &mut i, ln, "bpm")?;
+            let hi = num_at(toks, &mut i, ln, "bpm")?;
+            MapAction::Bpm(lo.clamp(20.0, 400.0), hi.clamp(20.0, 400.0))
+        }
+        (true, "xfade") => MapAction::Xfade,
+        (false, "mute") => MapAction::Mute(word_at(toks, &mut i, ln, "mute")?),
+        (false, "solo") => MapAction::Solo(word_at(toks, &mut i, ln, "solo")?),
+        (false, "kill") => MapAction::Kill(band(&mut i)?),
+        (false, "tap") => MapAction::Tap,
+        (false, "back") => MapAction::Back,
+        (false, "play") => MapAction::Play,
+        (false, "nudge") => MapAction::Nudge(num_at(toks, &mut i, ln, "nudge")?),
+        (false, "scene") => MapAction::Scene(word_at(toks, &mut i, ln, "scene")?),
+        (false, "cue") => MapAction::Cue(word_at(toks, &mut i, ln, "cue")?),
+        (_, w) => {
+            let k = if cc { "un potentiomètre (cc)" } else { "un bouton (note)" };
+            return err(ln, format!("map : '{w}' ne s'affecte pas à {k} ({MAP_HELP})"));
+        }
+    };
+    if i < toks.len() {
+        return err(ln, "map : trop de valeurs");
+    }
+    Ok(Mapping { src, action })
+}
+
+#[derive(Clone, Copy)]
+enum Op {
+    Rev,
+    Fast(u32),
+    Slow(u32),
+    Mute,
+    Degrade(f32),
+}
+
+impl Op {
+    fn apply(self, n: Node<Value>) -> Node<Value> {
+        match self {
+            Op::Rev => Node::Rev(Box::new(n)),
+            Op::Fast(k) => Node::Fast(Box::new(n), k),
+            Op::Slow(k) => Node::Slow(Box::new(n), k),
+            Op::Mute => Node::Rest,
+            Op::Degrade(p) => Node::Degrade(Box::new(n), p, 0xD15C),
+        }
+    }
+}
+
+fn num(t: &Tok, ln: usize, what: &str) -> Result<f32, LangError> {
+    match t {
+        Tok::Word(w) => w.parse().or_else(|_| err(ln, format!("'{what}' : nombre attendu, trouvé '{w}'"))),
+        _ => err(ln, format!("'{what}' : nombre attendu")),
+    }
+}
+
+fn num_at(toks: &[Tok], i: &mut usize, ln: usize, what: &str) -> Result<f32, LangError> {
+    let Some(t) = toks.get(*i) else { return err(ln, format!("valeur manquante après '{what}'")) };
+    *i += 1;
+    num(t, ln, what)
+}
+
+fn int_at(toks: &[Tok], i: &mut usize, ln: usize, what: &str) -> Result<u32, LangError> {
+    let v = num_at(toks, i, ln, what)?;
+    if v < 1.0 || v.fract() != 0.0 {
+        return err(ln, format!("'{what}' attend un entier ≥ 1"));
+    }
+    Ok(v as u32)
+}
+
+fn word_at(toks: &[Tok], i: &mut usize, ln: usize, what: &str) -> Result<String, LangError> {
+    match toks.get(*i) {
+        Some(Tok::Word(w)) => {
+            *i += 1;
+            Ok(w.to_lowercase())
+        }
+        _ => err(ln, format!("mot attendu après '{what}'")),
+    }
+}
+
+fn parse_param(toks: &[Tok], i: &mut usize, ln: usize, key: &str) -> Result<Param, LangError> {
+    match toks.get(*i) {
+        Some(Tok::Angle(s)) => {
+            *i += 1;
+            let vals: Result<Vec<f32>, _> = s.split_whitespace().map(str::parse).collect();
+            match vals {
+                Ok(v) if !v.is_empty() => Ok(Param::Seq(v)),
+                _ => err(ln, format!("'{key}' : <…> doit contenir des nombres, ex. <200 800>")),
+            }
+        }
+        Some(Tok::Word(w)) => {
+            let shape = match w.as_str() {
+                "sin" => Some(Shape::Sin),
+                "tri" => Some(Shape::Tri),
+                "saw" => Some(Shape::Saw),
+                "sqr" => Some(Shape::Sqr),
+                _ => None,
+            };
+            if let Some(shape) = shape {
+                *i += 1;
+                let min = num_at(toks, i, ln, key)?;
+                let max = num_at(toks, i, ln, key)?;
+                let bars = match toks.get(*i) {
+                    Some(Tok::Word(b)) if b.parse::<f32>().is_ok() => {
+                        *i += 1;
+                        b.parse::<f32>().unwrap().max(0.01)
+                    }
+                    _ => 1.0,
+                };
+                Ok(Param::Lfo { shape, min, max, bars })
+            } else if w == "rand" {
+                *i += 1;
+                let min = num_at(toks, i, ln, key)?;
+                let max = num_at(toks, i, ln, key)?;
+                Ok(Param::Rand { min, max })
+            } else {
+                Ok(Param::Const(num_at(toks, i, ln, key)?))
+            }
+        }
+        _ => err(ln, format!("valeur attendue après '{key}'")),
+    }
+}
+
+fn parse_track(name: &str, toks: &[Tok], ln: usize, bank: &SampleBank, warns: &mut Vec<String>) -> Result<(Track, Option<(String, f32)>), LangError> {
+    let name = name.trim_end_matches(':').to_string();
+    if name.is_empty() || !name.chars().all(|c| c.is_alphanumeric() || c == '_' || c == '-') {
+        return err(ln, format!("nom de piste invalide '{name}' (lettres, chiffres, _ ou -)"));
+    }
+    let mut i = 1;
+    let mut kind = TrackKind::Drums;
+    if let Some(Tok::Word(w)) = toks.get(i) {
+        let w = w.to_lowercase();
+        if w == "synth" {
+            i += 1;
+            let wn = word_at(toks, &mut i, ln, "synth")?;
+            let Some(wave) = Wave::from_name(&wn) else {
+                return err(ln, format!("forme d'onde inconnue '{wn}' (choix : {}){}", Wave::NAMES, did_you_mean(&wn, Wave::NAMES.split(' '))));
+            };
+            kind = TrackKind::Synth(wave);
+        } else if let Some(wave) = Wave::from_name(&w) {
+            kind = TrackKind::Synth(wave);
+            i += 1;
+        }
+    }
+    let (pat_src, pline, pcol) = match toks.get(i) {
+        Some(Tok::Str { text, line, col }) => (text.clone(), *line, *col),
+        _ => {
+            return err(ln, format!("piste '{name}' : motif entre guillemets attendu, ex. {name} \"bd*4\""));
+        }
+    };
+    i += 1;
+
+    let mut params = Params::defaults(kind);
+    let (mut fast, mut slow, mut rev, mut degrade) = (1u32, 1u32, false, 0f32);
+    let mut every: Option<(u32, Op)> = None;
+    let mut duck = None;
+    let mut scale: Option<&'static [i32]> = None;
+    let mut root = 60.0;
+    let mut sample: Option<(String, Vec<u32>)> = None;
+    let mut slices = 1u32;
+    let mut arp = None;
+    // Paramètres écrits sur la ligne (pour les remarques non bloquantes).
+    let mut seen: Vec<String> = Vec::new();
+
+    while i < toks.len() {
+        let key = match &toks[i] {
+            Tok::Word(w) => w.to_lowercase(),
+            _ => return err(ln, format!("piste '{name}' : nom de paramètre attendu (un seul motif par piste)")),
+        };
+        i += 1;
+        match key.as_str() {
+            "fast" => fast = int_at(toks, &mut i, ln, "fast")?,
+            "slow" => slow = int_at(toks, &mut i, ln, "slow")?,
+            "rev" => rev = true,
+            "degrade" => degrade = num_at(toks, &mut i, ln, "degrade")?.clamp(0.0, 1.0),
+            "every" => {
+                let n = int_at(toks, &mut i, ln, "every")?;
+                let op = match word_at(toks, &mut i, ln, "every N")?.as_str() {
+                    "rev" => Op::Rev,
+                    "fast" => Op::Fast(int_at(toks, &mut i, ln, "fast")?),
+                    "slow" => Op::Slow(int_at(toks, &mut i, ln, "slow")?),
+                    "mute" => Op::Mute,
+                    "degrade" => Op::Degrade(num_at(toks, &mut i, ln, "degrade")?.clamp(0.0, 1.0)),
+                    o => return err(ln, format!("every : opération inconnue '{o}' (rev, fast N, slow N, mute, degrade P){}", did_you_mean(o, ["rev", "fast", "slow", "mute", "degrade"]))),
+                };
+                every = Some((n, op));
+            }
+            "duck" => {
+                let src = word_at(toks, &mut i, ln, "duck")?;
+                let amt = match toks.get(i) {
+                    Some(Tok::Word(w)) if w.parse::<f32>().is_ok() => {
+                        i += 1;
+                        w.parse().unwrap()
+                    }
+                    _ => 0.7,
+                };
+                duck = Some((src, amt));
+            }
+            "sample" => {
+                let s = word_at(toks, &mut i, ln, "sample")?;
+                let Some(ids) = bank.names.get(&s) else {
+                    let known = bank.describe();
+                    let hint = did_you_mean(&s, bank.names.keys().map(String::as_str));
+                    return err(ln, format!("sample inconnu '{s}' ({}){hint}", if known.is_empty() { "le dossier samples/ est vide".to_string() } else { format!("disponibles : {known}") }));
+                };
+                sample = Some((s, ids.clone()));
+            }
+            "arp" => {
+                let m = word_at(toks, &mut i, ln, "arp")?;
+                arp = Some(Arp::from_name(&m).ok_or_else(|| LangError {
+                    line: ln,
+                    msg: format!("arp : mode inconnu '{m}' (choix : {}){}", Arp::NAMES, did_you_mean(&m, Arp::NAMES.split(' '))),
+                })?);
+            }
+            "slice" => {
+                slices = int_at(toks, &mut i, ln, "slice")?;
+                if slices > 1024 {
+                    return err(ln, "slice : 1024 tranches maximum");
+                }
+            }
+            "scale" => {
+                let s = word_at(toks, &mut i, ln, "scale")?;
+                scale = Some(scale_by_name(&s).ok_or_else(|| LangError {
+                    line: ln,
+                    msg: format!("gamme inconnue '{s}' ({SCALE_NAMES}){}", did_you_mean(&s, SCALE_NAMES.split(' '))),
+                })?);
+            }
+            "root" => {
+                let w = word_at(toks, &mut i, ln, "root")?;
+                root = parse_note(&w).or_else(|| w.parse().ok()).ok_or_else(|| LangError { line: ln, msg: format!("root : note invalide '{w}'") })?;
+            }
+            k => {
+                let Some(slot) = params.slot(k) else {
+                    let hint = did_you_mean(k, PARAM_NAMES.split(' ').chain(TRACK_KEYS.split(' ')).chain(["every", "synth"]));
+                    if hint.is_empty() {
+                        return err(ln, format!("paramètre inconnu '{k}' (possibles : {PARAM_NAMES} {TRACK_KEYS})"));
+                    }
+                    return err(ln, format!("paramètre inconnu '{k}'{hint}"));
+                };
+                seen.push(k.to_string());
+                *slot = parse_param(toks, &mut i, ln, k)?;
+            }
+        }
+    }
+
+    let raw = pattern::parse(&pat_src).map_err(|e| LangError {
+        line: pline,
+        msg: format!("motif de '{name}', colonne {} : {}", pcol + e.col - 1, e.msg),
+    })?;
+    if slices > 1 && sample.is_none() {
+        return err(ln, format!("piste '{name}' : 'slice' va avec 'sample', ex. sample brk slice 8"));
+    }
+    if sample.is_some() && kind != TrackKind::Drums {
+        return err(ln, format!("piste '{name}' : 'sample' ne s'utilise pas sur une piste de synthé"));
+    }
+    let mut leaf = |w: &String| -> Result<Vec<Value>, String> {
+        match (&sample, kind) {
+            (Some((sname, ids)), _) => {
+                let n: i64 = w.parse().map_err(|_| format!("avec 'sample {sname}', le motif contient des numéros de tranche ou de variante (trouvé '{w}')"))?;
+                Ok(vec![if slices > 1 {
+                    Value::Slice { sample: ids[0], slice: n.rem_euclid(slices as i64) as u16, of: slices as u16 }
+                } else {
+                    Value::Sample(ids[n.rem_euclid(ids.len() as i64) as usize])
+                }])
+            }
+            (None, TrackKind::Drums) => {
+                if w.contains('\'') {
+                    return Err(format!("accord '{w}' sur une piste de batterie : ajoute une forme d'onde (ex. pad saw \"{w}\")"));
+                }
+                drum_value(w, bank).map(|v| vec![v])
+            }
+            (None, TrackKind::Synth(_)) => match chord_notes(w)? {
+                Some(notes) => Ok(notes.into_iter().map(Value::Note).collect()),
+                None => note_value(w, scale, root).map(|v| vec![v]),
+            },
+        }
+    };
+    let mut base = raw.try_map_multi(&mut leaf).map_err(|m| LangError { line: pline, msg: format!("piste '{name}' : {m}") })?;
+    if fast > 1 {
+        base = Node::Fast(Box::new(base), fast);
+    }
+    if slow > 1 {
+        base = Node::Slow(Box::new(base), slow);
+    }
+    if rev {
+        base = Node::Rev(Box::new(base));
+    }
+    if degrade > 0.0 {
+        base = Node::Degrade(Box::new(base), degrade, 0xDE6);
+    }
+    let every = every.map(|(n, op)| (n, op.apply(base.clone())));
+    let hash = name_hash(&name);
+    let track = Track { name, hash, kind, pattern: base, every, params, duck: None, muted: false, fader: 1.0, arp };
+    if arp.is_some() && !matches!(kind, TrackKind::Synth(_)) {
+        warns.push(format!("ligne {ln} : 'arp' égrène des accords : il sert sur une piste de synthé"));
+    }
+    let has = |k: &str| seen.iter().any(|s| s == k);
+    if matches!(kind, TrackKind::Synth(_)) {
+        for k in ["fit", "stretch", "begin", "end"].into_iter().filter(|k| has(k)) {
+            warns.push(format!("ligne {ln} : '{k}' n'agit que sur les samples, pas sur une piste de synthé"));
+        }
+    }
+    if has("fit") && has("stretch") {
+        warns.push(format!("ligne {ln} : 'fit' et 'stretch' ensemble — stretch l'emporte"));
+    }
+    // Motif qui ne produit jamais rien (tout en silences ou probabilités nulles).
+    let mut evs = Vec::new();
+    if (0..16).all(|c| {
+        evs.clear();
+        track.query(c, &mut evs);
+        evs.is_empty()
+    }) {
+        warns.push(format!("ligne {ln} : la piste '{}' ne joue aucune note sur 16 mesures", track.name));
+    }
+    Ok((track, duck))
+}
+
+fn drum_value(w: &str, bank: &SampleBank) -> Result<Value, String> {
+    let (name, var) = match w.split_once(':') {
+        Some((n, v)) => (n, v.parse::<usize>().map_err(|_| format!("variante invalide dans '{w}'"))?),
+        None => (w, 0),
+    };
+    let name = name.to_lowercase();
+    if let Some(ids) = bank.names.get(&name) {
+        return Ok(Value::Sample(ids[var % ids.len()]));
+    }
+    if let Some(d) = Drum::from_name(&name) {
+        return Ok(Value::Drum(d));
+    }
+    let hint = did_you_mean(&name, Drum::NAMES.split(' ').chain(["kick", "snare", "clap", "hat", "crash", "shaker"]).chain(bank.names.keys().map(String::as_str)));
+    if !hint.is_empty() {
+        return Err(format!("son inconnu '{w}'{hint}"));
+    }
+    Err(format!("son inconnu '{w}' (intégrés : {} — ou un .wav dans samples/)", Drum::NAMES))
+}
+
+fn note_value(w: &str, scale: Option<&[i32]>, root: f32) -> Result<Value, String> {
+    if let Some(m) = parse_note(w) {
+        return Ok(Value::Note(m));
+    }
+    if let Ok(n) = w.parse::<f32>() {
+        return Ok(Value::Note(match scale {
+            Some(sc) => {
+                let d = n.round() as i64;
+                let len = sc.len() as i64;
+                root + sc[d.rem_euclid(len) as usize] as f32 + 12.0 * d.div_euclid(len) as f32
+            }
+            None => n,
+        }));
+    }
+    Err(format!("note inconnue '{w}' (ex. c3, eb2, f#4, 60, ou un degré si 'scale' est défini)"))
+}
+
+/// `c4` = 60. Dièse `#` ou `s`, bémol `b`. Octave 4 par défaut.
+pub fn parse_note(w: &str) -> Option<f32> {
+    let b = w.as_bytes();
+    let pc = match b.first()?.to_ascii_lowercase() {
+        b'c' => 0,
+        b'd' => 2,
+        b'e' => 4,
+        b'f' => 5,
+        b'g' => 7,
+        b'a' => 9,
+        b'b' => 11,
+        _ => return None,
+    };
+    let mut i = 1;
+    let mut acc = 0;
+    while i < b.len() {
+        match b[i] {
+            b'#' | b's' => acc += 1,
+            b'b' => acc -= 1,
+            _ => break,
+        }
+        i += 1;
+    }
+    let rest = &w[i..];
+    let oct: i32 = if rest.is_empty() { 4 } else { rest.parse().ok()? };
+    Some((12 * (oct + 1) + pc + acc) as f32)
+}
+
+const SCALE_NAMES: &str = "major minor dorian phrygian lydian mixolydian harmonic pentamin pentamaj blues chromatic";
+
+/// Distance d'édition (insertion, suppression, substitution, inversion de deux lettres voisines).
+fn distance(a: &str, b: &str) -> usize {
+    let (a, b): (Vec<char>, Vec<char>) = (a.chars().collect(), b.chars().collect());
+    let mut d = vec![vec![0usize; b.len() + 1]; a.len() + 1];
+    for (i, row) in d.iter_mut().enumerate() {
+        row[0] = i;
+    }
+    for (j, cell) in d[0].iter_mut().enumerate() {
+        *cell = j;
+    }
+    for i in 1..=a.len() {
+        for j in 1..=b.len() {
+            let cost = usize::from(a[i - 1] != b[j - 1]);
+            d[i][j] = (d[i - 1][j] + 1).min(d[i][j - 1] + 1).min(d[i - 1][j - 1] + cost);
+            if i > 1 && j > 1 && a[i - 1] == b[j - 2] && a[i - 2] == b[j - 1] {
+                d[i][j] = d[i][j].min(d[i - 2][j - 2] + 1);
+            }
+        }
+    }
+    d[a.len()][b.len()]
+}
+
+/// Le candidat le plus proche d'une faute de frappe, s'il est assez proche.
+pub fn suggest<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> Option<&'a str> {
+    let w = word.to_lowercase();
+    let max = match w.chars().count() {
+        0..=2 => 1,
+        3..=5 => 2,
+        _ => 3,
+    };
+    let scored: Vec<(usize, &str)> = candidates.into_iter().map(|c| (distance(&w, c), c)).collect();
+    if scored.iter().any(|(d, _)| *d == 0) {
+        return None; // le mot existe : ce n'est pas une faute de frappe
+    }
+    scored.into_iter().filter(|(d, _)| *d <= max).min_by_key(|(d, _)| *d).map(|(_, c)| c)
+}
+
+/// « — tu voulais dire « x » ? » ou rien.
+pub fn did_you_mean<'a>(word: &str, candidates: impl IntoIterator<Item = &'a str>) -> String {
+    suggest(word, candidates).map(|c| format!(" — tu voulais dire « {c} » ?")).unwrap_or_default()
+}
+
+fn scale_by_name(s: &str) -> Option<&'static [i32]> {
+    Some(match s {
+        "major" | "maj" | "ionian" => &[0, 2, 4, 5, 7, 9, 11],
+        "minor" | "min" | "aeolian" => &[0, 2, 3, 5, 7, 8, 10],
+        "dorian" => &[0, 2, 3, 5, 7, 9, 10],
+        "phrygian" => &[0, 1, 3, 5, 7, 8, 10],
+        "lydian" => &[0, 2, 4, 6, 7, 9, 11],
+        "mixolydian" => &[0, 2, 4, 5, 7, 9, 10],
+        "harmonic" => &[0, 2, 3, 5, 7, 8, 11],
+        "pentamin" => &[0, 3, 5, 7, 10],
+        "pentamaj" => &[0, 2, 4, 7, 9],
+        "blues" => &[0, 3, 5, 6, 7, 10],
+        "chromatic" => &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11],
+        _ => return None,
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn p(src: &str) -> Result<Set, LangError> {
+        parse(src, Arc::new(SampleBank::default()))
+    }
+
+    #[test]
+    fn notes() {
+        assert_eq!(parse_note("c4"), Some(60.0));
+        assert_eq!(parse_note("a4"), Some(69.0));
+        assert_eq!(parse_note("eb2"), Some(39.0));
+        assert_eq!(parse_note("f#3"), Some(54.0));
+        assert_eq!(parse_note("b3"), Some(59.0));
+        assert_eq!(parse_note("bb3"), Some(58.0));
+        assert_eq!(parse_note("x"), None);
+    }
+
+    #[test]
+    fn set_complet() {
+        let s = p("bpm 128\nkick \"bd*4\" gain 1.1\nbass saw \"c2 ~ eb2\" lpf sin 200 2000 8\n  duck kick 0.8 // commentaire\n").unwrap();
+        assert_eq!(s.bpm, 128.0);
+        assert_eq!(s.tracks.len(), 2);
+        assert_eq!(s.tracks[1].duck.map(|d| d.0), Some(0));
+        assert_eq!(s.tracks[1].kind, TrackKind::Synth(Wave::Saw));
+    }
+
+    #[test]
+    fn erreurs_lisibles() {
+        let e = p("kick \"bd*4\"\nhats \"hh [hh\"").err().unwrap();
+        assert_eq!(e.line, 2);
+        assert!(p("kick \"zz\"").is_err());
+        assert!(p("kick \"bd\" foo 1").is_err());
+        assert!(p("bass saw \"c2\" duck nope").is_err());
+    }
+
+    fn chord_events(src: &str, cyc: i64) -> Vec<(f64, f32)> {
+        let set = p(src).unwrap();
+        let mut out = Vec::new();
+        set.tracks[0].query(cyc, &mut out);
+        let mut v: Vec<(f64, f32)> = out.iter().map(|e| (e.t, if let Value::Note(n) = e.v { n } else { -1.0 })).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0).then(a.1.total_cmp(&b.1)));
+        v
+    }
+
+    #[test]
+    fn accords_nommes() {
+        assert_eq!(chord_events("pad saw \"c3'min7\"", 0), [(0.0, 48.0), (0.0, 51.0), (0.0, 55.0), (0.0, 58.0)]);
+        assert_eq!(chord_events("pad saw \"c3'maj'1\"", 0), [(0.0, 52.0), (0.0, 55.0), (0.0, 60.0)], "1er renversement");
+        assert_eq!(chord_events("pad saw \"<c3'maj a2'min>\"", 1), [(0.0, 45.0), (0.0, 48.0), (0.0, 52.0)]);
+        let e = p("pad saw \"c3'mni7\"").err().unwrap().msg;
+        assert!(e.contains("« min7 »"), "{e}");
+        assert!(p("k \"c3'maj\"").err().unwrap().msg.contains("forme d'onde"));
+    }
+
+    #[test]
+    fn arpegiateur() {
+        let third = 1.0 / 3.0;
+        let up = chord_events("a pluck \"c3'maj\" arp up", 0);
+        assert_eq!(up.iter().map(|x| x.1).collect::<Vec<_>>(), [48.0, 52.0, 55.0]);
+        assert!((up[1].0 - third).abs() < 1e-9 && (up[2].0 - 2.0 * third).abs() < 1e-9);
+        let down = chord_events("a pluck \"c3'maj\" arp down", 0);
+        assert_eq!(down[0].1, 55.0, "descend : la plus haute d'abord");
+        // updown : monte une mesure, descend la suivante.
+        assert_eq!(chord_events("a pluck \"c3'maj\" arp updown", 0)[0].1, 48.0);
+        assert_eq!(chord_events("a pluck \"c3'maj\" arp updown", 1)[0].1, 55.0);
+        // Deux accords par mesure : chacun s'égrène dans son demi-temps.
+        let two = chord_events("a pluck \"c3'maj f3'maj\" arp up", 0);
+        assert_eq!(two.len(), 6);
+        assert!((two[3].0 - 0.5).abs() < 1e-9 && two[3].1 == 53.0);
+        // Le hasard est reproductible.
+        assert_eq!(chord_events("a pluck \"c3'min7\" arp random", 3), chord_events("a pluck \"c3'min7\" arp random", 3));
+        assert!(p("a pluck \"c3\" arp sideways").err().unwrap().msg.contains("mode inconnu"));
+    }
+
+    #[test]
+    fn scenes() {
+        let set = p("kick \"bd*4\"\nhats \"hh*8\"\nbass saw \"c2\"\nscene intro kick hats\nscene drop kick hats bass\nmap note 40 scene drop").unwrap();
+        assert_eq!(set.scenes[0], ("intro".to_string(), vec!["kick".to_string(), "hats".to_string()]));
+        assert_eq!(set.scenes.len(), 2);
+        let e = p("kick \"bd\"\nscene intro kik").err().unwrap();
+        assert!(e.msg.contains("« kick »") && e.line == 2, "{e:?}");
+        assert!(p("kick \"bd\"\nscene a kick\nmap note 1 scene b").is_err());
+        assert!(p("kick \"bd\"\nscene all kick").is_err());
+    }
+
+    #[test]
+    fn suggestions() {
+        let msg = |src: &str| p(src).err().unwrap().msg;
+        assert!(msg("kick \"bd kcik\"").contains("« kick »"), "{}", msg("kick \"bd kcik\""));
+        assert!(msg("kick \"bd\" gian 0.5").contains("« gain »"));
+        assert!(msg("bass sqaure \"c2\"").contains("« square »") || msg("bass sqaure \"c2\"").contains("motif"));
+        assert!(msg("bass synth sqaure \"c2\"").contains("« square »"));
+        assert!(msg("bmp 128").contains("« bpm »"));
+        assert!(msg("lead saw \"0 2\" scale minro").contains("« minor »"));
+        assert!(msg("kick \"bd\"\nbass saw \"c2\" duck kik").contains("« kick »"));
+        assert!(!msg("kick \"bd\" zzzzzz 1").contains("tu voulais"), "rien de proche : pas de suggestion");
+        assert_eq!(suggest("hh", ["hh", "oh"]), None, "un mot exact n'est pas une faute");
+        assert_eq!(distance("kcik", "kick"), 1, "inversion = 1");
+    }
+
+    #[test]
+    fn remarques_non_bloquantes() {
+        let set = p("swing 2\nmaster 0\nkick \"~ ~\"\nbass saw \"c2\" fit 1 duck bass\nmap cc 1 filter\nmap cc 1 eq low").unwrap();
+        let w = set.warnings.join("\n");
+        for needle in ["swing 2 ramené à 0.9", "master 0", "'kick' ne joue aucune note", "'fit' n'agit que sur les samples", "elle-même", "cc 1 est affecté plusieurs fois"] {
+            assert!(w.contains(needle), "manque « {needle} » dans :\n{w}");
+        }
+        assert!(p("kick \"bd*4\"").unwrap().warnings.is_empty());
+    }
+
+    #[test]
+    fn affectations_midi() {
+        let s = p("kick \"bd\"\nmap cc 21 filter\nmap cc 22 fader kick\nmap note 36 kill low\nmap cc 7 bpm 100 140").unwrap();
+        assert_eq!(s.maps.len(), 4);
+        assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), action: MapAction::Fader("kick".into()) });
+        assert!(p("map cc 21 tap").is_err(), "tap est un bouton");
+        assert!(p("map note 36 mute personne").is_err(), "piste inconnue");
+        assert!(p("map cc 200 filter").is_err());
+    }
+
+    #[test]
+    fn gamme() {
+        let s = p("x saw \"0 2 7\" scale minor root c3").unwrap();
+        let mut ev = Vec::new();
+        s.tracks[0].query(0, &mut ev);
+        let notes: Vec<f32> = ev.iter().map(|e| if let Value::Note(n) = e.v { n } else { 0.0 }).collect();
+        assert_eq!(notes, vec![48.0, 51.0, 60.0]);
+    }
+}

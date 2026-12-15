@@ -1,0 +1,168 @@
+{
+  "Nouveau set": {
+    "prefix": "set",
+    "body": [
+      "bpm ${1:124}",
+      "swing ${2:0.1}",
+      "delaytime 0.75",
+      "delayfb 0.45",
+      "",
+      "kick  \"bd*4\"        gain 1.1",
+      "hats  \"[~ hh]*4\"    gain 0.5",
+      "$0"
+    ],
+    "description": "Squelette de set : tempo, kick, charley"
+  },
+  "Piste de batterie": {
+    "prefix": "perc",
+    "body": [
+      "${1:nom}  \"${2:bd*4}\"  gain ${3:1}$0"
+    ],
+    "description": "Piste de batterie / samples"
+  },
+  "Basse acid": {
+    "prefix": "acid",
+    "body": [
+      "${1:acid}  saw \"${2:c2(5,16) [eb2 c3](3,8,2)}\"",
+      "      lpf ${3:tri 150 1500 8} res 0.85 env 0.7 dec 0.12 legato 0.4",
+      "      dist 0.3 duck kick 0.7 gain 0.55$0"
+    ],
+    "description": "Basse acid avec filtre qui parle et sidechain"
+  },
+  "Nappe d'accords": {
+    "prefix": "pad",
+    "body": [
+      "${1:pad}  supersaw \"<[c4,eb4,g4] [ab3,c4,eb4]>\" slow 2",
+      "      att 0.4 sus 0.8 rel 1.5 lpf sin 600 4000 16 verb 0.4 gain 0.35 duck kick 0.6$0"
+    ],
+    "description": "Nappe supersaw qui s'ouvre lentement"
+  },
+  "Mélodie en gamme": {
+    "prefix": "lead",
+    "body": [
+      "${1:lead}  pluck \"${2:0 [2 4] <7 9> 4}\" scale ${3|minor,major,dorian,phrygian,pentamin,blues|} root ${4:c4}",
+      "      delay 0.4 verb 0.2 gain 0.5$0"
+    ],
+    "description": "Mélodie en degrés de gamme"
+  },
+  "Boucle calée au tempo": {
+    "prefix": "loop",
+    "body": [
+      "${1:loop}  \"${2:brk}\" slow ${3:2} stretch ${3:2}  gain ${4:0.8}$0"
+    ],
+    "description": "Sample de boucle étiré sur N mesures (hauteur conservée)"
+  },
+  "Break découpé": {
+    "prefix": "slice",
+    "body": [
+      "${1:break}  \"${2:0 1 2 3 4 5 6 7}\" sample ${3:brk} slice ${4:8} fit ${5:1} cut 1  gain ${6:0.8}$0"
+    ],
+    "description": "Sample découpé en tranches rejouées dans le désordre, calé au tempo"
+  },
+  "Contrôleur MIDI": {
+    "prefix": "map",
+    "body": [
+      "map cc ${1:21} filter",
+      "map cc ${2:22} eq low",
+      "map cc ${3:23} xfade",
+      "map note ${4:36} mute ${5:kick}",
+      "map note ${6:37} tap$0"
+    ],
+    "description": "Affectations d'un contrôleur MIDI (platine live --midi-ctl …)"
+  },
+  "Accords arpégés": {
+    "prefix": "arp",
+    "body": [
+      "${1:arp}  pluck \"<${2:c3'min7 ab2'maj7 eb3'maj bb2'7}>\" arp ${3|up,down,updown,random|}",
+      "      chorus 0.4 delay 0.3 verb 0.2 gain 0.5$0"
+    ],
+    "description": "Suite d'accords nommés, égrenés par l'arpégiateur"
+  },
+  "Scènes": {
+    "prefix": "scene",
+    "body": [
+      "scene ${1:intro} ${2:kick hats}",
+      "scene ${3:drop} ${4:kick hats bass}$0"
+    ],
+    "description": "Scènes : `scene drop` en live bascule à la mesure suivante"
+  },
+  "Motif : Four-on-the-floor (house, techno)": {
+    "prefix": "m-four",
+    "body": [
+      "kick  \"bd*4\"",
+      "clap  \"~ cp ~ cp\"   gain 0.6",
+      "hats  \"[~ hh]*4\"    gain 0.4",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Four-on-the-floor (house, techno)"
+  },
+  "Motif : Breakbeat (funk, big beat)": {
+    "prefix": "m-break",
+    "body": [
+      "kick  \"bd ~ ~ bd . ~ ~ bd ~ . ~ bd ~ ~ . ~ ~ ~ ~\"",
+      "snare \"~ ~ ~ ~ . sn ~ ~ ~ . ~ ~ ~ sn . sn ~ ~ ~\"  gain 0.8",
+      "hats  \"hh*8\"  gain 0.35",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Breakbeat (funk, big beat)"
+  },
+  "Motif : 2-step / UK garage": {
+    "prefix": "m-2step",
+    "body": [
+      "kick  \"bd ~ ~ ~ . ~ ~ ~ ~ . ~ ~ bd ~ . ~ ~ ~ ~\"",
+      "snare \"~ ~ ~ ~ . sn ~ ~ ~ . ~ ~ ~ ~ . sn ~ ~ ~\"  gain 0.7",
+      "hats  \"[~ hh]*4 . hh?*4\"  gain 0.35",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : 2-step / UK garage"
+  },
+  "Motif : Dembow (reggaeton)": {
+    "prefix": "m-dembow",
+    "body": [
+      "kick  \"bd*4\"",
+      "snare \"~ ~ ~ sn ~ ~ sn ~ . ~ ~ ~ sn ~ ~ sn ~\"  gain 0.7",
+      "hats  \"hh*8\"  gain 0.3",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Dembow (reggaeton)"
+  },
+  "Motif : Trap : 808 et charleys en rafales (140 bpm)": {
+    "prefix": "m-trap",
+    "body": [
+      "808   \"808 ~ ~ ~ ~ ~ ~ 808 ~ ~ 808 ~ ~ ~ ~ ~\"  dec 1.2 cut 2",
+      "clap  \"~ ~ ~ ~ ~ ~ ~ ~ cp ~ ~ ~ ~ ~ ~ ~\"  gain 0.7",
+      "hats  \"hh*8 . hh*8 . [hh hh hh]*2 hh*4 . hh*16\"  gain 0.3",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Trap : 808 et charleys en rafales (140 bpm)"
+  },
+  "Motif : Drum'n'bass (174 bpm)": {
+    "prefix": "m-dnb",
+    "body": [
+      "kick  \"bd ~ ~ ~ ~ ~ [~ bd] ~ ~ ~ bd ~ ~ ~ ~ ~\"",
+      "snare \"~ ~ ~ ~ sn ~ ~ ~ ~ ~ ~ ~ sn ~ ~ ~\"  gain 0.75",
+      "hats  \"hh*16?0.15\"  gain 0.3",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Drum'n'bass (174 bpm)"
+  },
+  "Motif : Clave son 3-2 (afro-cubain)": {
+    "prefix": "m-clave",
+    "body": [
+      "clave \"cl ~ ~ cl ~ ~ cl ~ . ~ ~ cl ~ cl ~ ~ ~\"  gain 0.5",
+      "conga \"~ lt ~ [mt mt] ~ lt ~ ht\"  gain 0.4",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Clave son 3-2 (afro-cubain)"
+  },
+  "Motif : Bossa nova": {
+    "prefix": "m-bossa",
+    "body": [
+      "kick  \"bd ~ ~ bd bd ~ ~ bd\"  gain 0.7",
+      "rim   \"rim ~ ~ rim ~ ~ rim ~ . ~ ~ rim ~ ~ rim ~ ~\"  gain 0.4",
+      "shak  \"sh*8\"  gain 0.2",
+      "$0"
+    ],
+    "description": "Bibliothèque de motifs : Bossa nova"
+  }
+}

@@ -1,0 +1,369 @@
+//! Platine — DJ live coding en Rust.
+
+mod dsp;
+mod engine;
+mod lang;
+mod live;
+mod midi;
+mod pattern;
+mod samples;
+mod tui;
+mod voice;
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use engine::{Cmd, Engine, Shared};
+use samples::SampleBank;
+
+/// Sets de départ pour `platine new --style …` (le premier est celui par défaut).
+const STYLES: [(&str, &str); 6] = [
+    ("demarrage", include_str!("../sets/demarrage.dj")),
+    ("techno", include_str!("../sets/techno.dj")),
+    ("house", include_str!("../sets/house.dj")),
+    ("dnb", include_str!("../sets/dnb.dj")),
+    ("hiphop", include_str!("../sets/hiphop.dj")),
+    ("ambient", include_str!("../sets/ambient.dj")),
+];
+
+/// Samples de démo (fabriqués avec Platine, libres de droits), déposés par `new` et `tuto`.
+const DEMO_SAMPLES: [(&str, &[u8]); 2] = [("brk.wav", include_bytes!("../sets/samples/brk.wav")), ("stab.wav", include_bytes!("../sets/samples/stab.wav"))];
+
+/// Leçons du tutoriel (`platine tuto`).
+const LESSONS: [(&str, &str); 8] = [
+    ("01-premier-son.dj", include_str!("../tuto/01-premier-son.dj")),
+    ("02-batterie.dj", include_str!("../tuto/02-batterie.dj")),
+    ("03-rythmes.dj", include_str!("../tuto/03-rythmes.dj")),
+    ("04-basse.dj", include_str!("../tuto/04-basse.dj")),
+    ("05-accords.dj", include_str!("../tuto/05-accords.dj")),
+    ("06-sons-et-effets.dj", include_str!("../tuto/06-sons-et-effets.dj")),
+    ("07-samples.dj", include_str!("../tuto/07-samples.dj")),
+    ("08-en-live.dj", include_str!("../tuto/08-en-live.dj")),
+];
+
+/// Dépose les samples de démo dans `dir/samples/` (sans écraser ceux qui existent).
+fn write_demo_samples(dir: &Path) -> Result<Vec<&'static str>, String> {
+    let sdir = dir.join("samples");
+    std::fs::create_dir_all(&sdir).map_err(|e| format!("{} : {e}", sdir.display()))?;
+    let mut added = Vec::new();
+    for (name, bytes) in DEMO_SAMPLES {
+        let p = sdir.join(name);
+        if !p.exists() {
+            std::fs::write(&p, bytes).map_err(|e| format!("{} : {e}", p.display()))?;
+            added.push(name.trim_end_matches(".wav"));
+        }
+    }
+    Ok(added)
+}
+
+fn cmd_tuto(args: &[String]) -> Result<(), String> {
+    let dir = args.first().filter(|a| !a.starts_with('-')).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("platine-tuto"));
+    std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+    // Les leçons déjà présentes ne sont pas écrasées : tes essais sont gardés.
+    for (name, src) in LESSONS {
+        let p = dir.join(name);
+        if !p.exists() {
+            std::fs::write(&p, src).map_err(|e| format!("{} : {e}", p.display()))?;
+        }
+    }
+    write_demo_samples(&dir)?;
+    let first = dir.join(LESSONS[0].0);
+    println!("Tutoriel : {} (8 leçons)", dir.display());
+    println!("Ouvre {} dans ton éditeur ; dans Platine, tape « suivant » pour passer à la leçon d'après.\n", first.display());
+    if args.iter().any(|a| a == "--no-play") {
+        return Ok(());
+    }
+    cmd_live(&[first.to_string_lossy().into_owned()].into_iter().chain(args.iter().skip_while(|a| !a.starts_with('-')).cloned()).collect::<Vec<_>>())
+}
+
+const USAGE: &str = "\
+Platine — DJ live coding
+
+  platine tuto [dossier]                tutoriel en 8 leçons (crée les fichiers et lance la 1re)
+  platine new <set.dj> [--style S]      crée un set de départ (styles : demarrage, techno, house, dnb, hiphop, ambient)
+  platine live <set.dj> [b.dj] [options] joue le set (et un 2e sur le deck B), rechargés à chaque sauvegarde
+      --rec <sortie.wav>                enregistre tout ce qui sort
+      --device <n>                      choisit la sortie audio (voir `devices`)
+      --midi-out <port>                 envoie l'horloge MIDI (Platine maître)
+      --midi-in <port>                  suit une horloge MIDI externe (Platine esclave)
+      --midi-offset <ms>                décale l'horloge sortante (+ = plus tard)
+      --midi-ctl <port>                 contrôleur MIDI (affectations « map » du set)
+      --cue <sortie>                    casque de pré-écoute (commande `cue`, voir `devices`)
+      --plain                           console texte au lieu de l'interface
+  platine render <set.dj> [-o x.wav] [--bars 16]   rendu hors-ligne en WAV
+      --stems                           + une piste par fichier (dossier <nom>-pistes/)
+      --normalize                       crête à -1 dBFS (même gain pour toutes les pistes)
+  platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
+  platine devices                       liste les sorties audio
+  platine midi                          liste les ports MIDI (numéro ou morceau de nom)
+
+Raccourci : `platine set.dj` = `platine live set.dj`";
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let res = match args.first().map(String::as_str) {
+        None | Some("help" | "-h" | "--help") => {
+            println!("{USAGE}");
+            Ok(())
+        }
+        Some("new") => cmd_new(&args[1..]),
+        Some("live") => cmd_live(&args[1..]),
+        Some("render") => cmd_render(&args[1..]),
+        Some("check") => cmd_check(&args[1..]),
+        Some("tuto" | "tutoriel") => cmd_tuto(&args[1..]),
+        Some("devices") => live::list_devices(),
+        Some("midi") => midi::list(),
+        Some(p) if p.ends_with(".dj") => cmd_live(&args),
+        Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
+    };
+    if let Err(e) = res {
+        eprintln!("erreur : {e}");
+        std::process::exit(1);
+    }
+}
+
+fn file_arg(args: &[String]) -> Result<PathBuf, String> {
+    args.first().filter(|a| !a.starts_with('-')).map(PathBuf::from).ok_or_else(|| "fichier .dj attendu".to_string())
+}
+
+fn opt(args: &[String], names: &[&str]) -> Option<String> {
+    args.iter().position(|a| names.contains(&a.as_str())).and_then(|i| args.get(i + 1)).cloned()
+}
+
+fn cmd_new(args: &[String]) -> Result<(), String> {
+    let path = file_arg(args)?;
+    let style = opt(args, &["--style", "-s"]).unwrap_or_else(|| STYLES[0].0.to_string());
+    let Some((_, template)) = STYLES.iter().find(|(n, _)| *n == style) else {
+        let names: Vec<&str> = STYLES.iter().map(|(n, _)| *n).collect();
+        return Err(format!("style inconnu '{style}' (choix : {}){}", names.join(", "), lang::did_you_mean(&style, names.iter().copied())));
+    };
+    if path.exists() {
+        return Err(format!("{} existe déjà", path.display()));
+    }
+    std::fs::write(&path, template).map_err(|e| e.to_string())?;
+    let added = write_demo_samples(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    println!("Créé : {} (style {style})", path.display());
+    if !added.is_empty() {
+        println!("Samples de démo dans samples/ : {}", added.join(", "));
+    }
+    println!("Lance-le avec : platine live {}", path.display());
+    Ok(())
+}
+
+fn cmd_live(args: &[String]) -> Result<(), String> {
+    let path = file_arg(args)?;
+    let device = match opt(args, &["--device"]) {
+        Some(d) => Some(d.parse::<usize>().map_err(|_| "--device attend un numéro".to_string())?),
+        None => None,
+    };
+    let midi_offset = match opt(args, &["--midi-offset"]) {
+        Some(d) => d.parse::<f64>().map_err(|_| "--midi-offset attend des millisecondes".to_string())?,
+        None => 0.0,
+    };
+    // Deuxième fichier .dj facultatif : chargé sur le deck B.
+    let path_b = args.get(1).filter(|a| a.ends_with(".dj")).map(PathBuf::from);
+    live::run(
+        &path,
+        path_b.as_deref(),
+        live::LiveOpts {
+            rec: opt(args, &["--rec"]).map(PathBuf::from),
+            device,
+            midi_in: opt(args, &["--midi-in"]),
+            midi_out: opt(args, &["--midi-out"]),
+            midi_ctl: opt(args, &["--midi-ctl"]),
+            cue: opt(args, &["--cue"]),
+            midi_offset,
+            plain: args.iter().any(|a| a == "--plain"),
+        },
+    )
+}
+
+fn load_set(path: &Path) -> Result<lang::Set, String> {
+    let src = std::fs::read_to_string(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    let dir = path.parent().unwrap_or(Path::new(".")).join("samples");
+    let (bank, warns) = SampleBank::load(&dir);
+    for w in warns {
+        eprintln!("  ! sample ignoré : {w}");
+    }
+    let set = lang::parse(&src, Arc::new(bank)).map_err(|e| e.to_string())?;
+    for w in &set.warnings {
+        eprintln!("  ⚠ {w}");
+    }
+    Ok(set)
+}
+
+fn cmd_check(args: &[String]) -> Result<(), String> {
+    let path = file_arg(args)?;
+    if !args.iter().any(|a| a == "--json") {
+        let set = load_set(&path)?;
+        let names: Vec<&str> = set.tracks.iter().map(|t| t.name.as_str()).collect();
+        println!("✓ OK — {} bpm, {} piste(s) : {}", set.bpm, names.len(), names.join(" "));
+        return Ok(());
+    }
+    // Mode éditeur : le texte peut venir de l'entrée standard (fichier pas encore sauvegardé) ;
+    // les samples sont cherchés à côté du chemin donné. Réponse en JSON, toujours sur stdout.
+    let src = if args.iter().any(|a| a == "--stdin") {
+        let mut s = String::new();
+        std::io::Read::read_to_string(&mut std::io::stdin(), &mut s).map_err(|e| e.to_string())?;
+        s
+    } else {
+        std::fs::read_to_string(&path).map_err(|e| format!("{} : {e}", path.display()))?
+    };
+    let (bank, _) = SampleBank::load(&path.parent().unwrap_or(Path::new(".")).join("samples"));
+    let samples: Vec<String> = {
+        let mut v: Vec<String> = bank.names.keys().cloned().collect();
+        v.sort();
+        v
+    };
+    let mut errors = Vec::new();
+    let mut warnings = Vec::new();
+    let mut tracks = Vec::new();
+    match lang::parse(&src, Arc::new(bank)) {
+        Ok(set) => {
+            for w in &set.warnings {
+                let (line, msg) = split_line(w);
+                warnings.push(format!("{{\"line\":{line},\"msg\":{}}}", json_str(msg)));
+            }
+            tracks = set.tracks.iter().map(|t| json_str(&t.name)).collect();
+        }
+        Err(e) => {
+            let col = e.msg.split("colonne ").nth(1).and_then(|r| r.split(|c: char| !c.is_ascii_digit()).next()).and_then(|n| n.parse::<usize>().ok());
+            let col = col.map_or("null".to_string(), |c| c.to_string());
+            errors.push(format!("{{\"line\":{},\"col\":{col},\"msg\":{}}}", e.line, json_str(&e.msg)));
+        }
+    }
+    let samples: Vec<String> = samples.iter().map(|s| json_str(s)).collect();
+    println!(
+        "{{\"errors\":[{}],\"warnings\":[{}],\"tracks\":[{}],\"samples\":[{}]}}",
+        errors.join(","),
+        warnings.join(","),
+        tracks.join(","),
+        samples.join(",")
+    );
+    Ok(())
+}
+
+/// « ligne 4 : msg » → (4, « msg »).
+fn split_line(w: &str) -> (usize, &str) {
+    w.strip_prefix("ligne ")
+        .and_then(|r| r.split_once(" : "))
+        .and_then(|(n, m)| n.parse().ok().map(|n| (n, m)))
+        .unwrap_or((1, w))
+}
+
+fn json_str(s: &str) -> String {
+    let mut o = String::with_capacity(s.len() + 2);
+    o.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => o.push_str("\\\""),
+            '\\' => o.push_str("\\\\"),
+            '\n' => o.push_str("\\n"),
+            '\r' => o.push_str("\\r"),
+            '\t' => o.push_str("\\t"),
+            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c => o.push(c),
+        }
+    }
+    o.push('"');
+    o
+}
+
+fn cmd_render(args: &[String]) -> Result<(), String> {
+    let path = file_arg(args)?;
+    let out = opt(args, &["-o", "--out"]).map(PathBuf::from).unwrap_or_else(|| path.with_extension("wav"));
+    let bars: f32 = opt(args, &["--bars"]).map(|b| b.parse().map_err(|_| "--bars attend un nombre")).transpose()?.unwrap_or(16.0);
+    let normalize = args.iter().any(|a| a == "--normalize");
+    let stems = args.iter().any(|a| a == "--stems");
+    let set = load_set(&path)?;
+    let sr = 48000u32;
+    let bpm = set.bpm;
+    let names: Vec<String> = set.tracks.iter().map(|t| t.name.clone()).collect();
+    let src = std::fs::read_to_string(&path).map_err(|e| e.to_string())?;
+    let bank = set.bank.clone();
+
+    let mix = render_set(set, bars, sr);
+    // Pistes séparées : même set, les autres pistes au fader 0. Le sidechain (duck)
+    // reste actif, comme dans le mix ; chaque piste garde sa part de delay et de reverb.
+    let mut stem_bufs = Vec::new();
+    if stems {
+        for (i, _) in names.iter().enumerate() {
+            let mut set = lang::parse(&src, bank.clone()).map_err(|e| e.to_string())?;
+            for (j, t) in set.tracks.iter_mut().enumerate() {
+                if j != i {
+                    t.fader = 0.0;
+                }
+            }
+            stem_bufs.push(render_set(set, bars, sr));
+        }
+    }
+    // Normalisation : crête à -1 dBFS. Un seul gain pour le mix et les pistes : l'équilibre est gardé.
+    let peak_of = |b: &[f32]| b.iter().fold(0f32, |m, x| m.max(x.abs()));
+    let gain = if normalize {
+        let p = stem_bufs.iter().map(|b| peak_of(b)).fold(peak_of(&mix), f32::max);
+        if p > 1e-6 { 0.891 / p } else { 1.0 }
+    } else {
+        1.0
+    };
+    let secs = mix.len() as f32 / 2.0 / sr as f32;
+    let stats = write_wav(&out, &mix, sr, gain)?;
+    println!("✓ {} — {bars} mesures à {bpm} bpm ({secs:.1} s) · {stats}", out.display());
+    if normalize {
+        println!("  normalisé : {:+.1} dB", 20.0 * gain.log10());
+    }
+    if stems {
+        let stem_name = out.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "rendu".into());
+        let dir = out.with_file_name(format!("{stem_name}-pistes"));
+        std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
+        for (i, (name, buf)) in names.iter().zip(&stem_bufs).enumerate() {
+            let f = dir.join(format!("{:02}-{name}.wav", i + 1));
+            let stats = write_wav(&f, buf, sr, gain)?;
+            println!("  · {} — {stats}", f.display());
+        }
+    }
+    Ok(())
+}
+
+/// Joue le set hors-ligne : `bars` mesures puis 2 s pour laisser s'éteindre reverb et delay.
+fn render_set(set: lang::Set, bars: f32, sr: u32) -> Vec<f32> {
+    let bpm = set.bpm;
+    let mut engine = Engine::new(sr as f32, Arc::new(Shared::new()), None, None);
+    engine.handle(Cmd::Load { deck: 0, set: Box::new(set) });
+    let play_frames = (bars as f64 * 240.0 / bpm as f64 * sr as f64) as usize;
+    let total = play_frames + sr as usize * 2;
+    let mut out = vec![0f32; total * 2];
+    let mut done = 0;
+    while done < total {
+        if done >= play_frames && done < play_frames + 512 {
+            engine.handle(Cmd::Play(false));
+        }
+        let frames = 512.min(total - done);
+        engine.process(&mut out[done * 2..(done + frames) * 2]);
+        done += frames;
+    }
+    out
+}
+
+/// Écrit un WAV 16 bits stéréo et renvoie un résumé (crête, RMS, saturations).
+fn write_wav(path: &Path, buf: &[f32], sr: u32, gain: f32) -> Result<String, String> {
+    let spec = hound::WavSpec { channels: 2, sample_rate: sr, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+    let mut w = hound::WavWriter::create(path, spec).map_err(|e| format!("{} : {e}", path.display()))?;
+    let (mut peak, mut sum2, mut clipped) = (0f32, 0f64, 0usize);
+    for &x in buf {
+        let x = x * gain;
+        peak = peak.max(x.abs());
+        sum2 += (x * x) as f64;
+        if x.abs() >= 0.999 {
+            clipped += 1;
+        }
+        w.write_sample((x.clamp(-1.0, 1.0) * 32767.0) as i16).map_err(|e| e.to_string())?;
+    }
+    w.finalize().map_err(|e| e.to_string())?;
+    let rms = (sum2 / buf.len().max(1) as f64).sqrt() as f32;
+    Ok(format!(
+        "crête {:.1} dBFS · RMS {:.1} dBFS{}",
+        20.0 * peak.max(1e-9).log10(),
+        20.0 * rms.max(1e-9).log10(),
+        if clipped > 0 { format!(" · {clipped} échantillons saturés") } else { String::new() }
+    ))
+}

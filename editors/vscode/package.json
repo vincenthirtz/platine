@@ -1,0 +1,63 @@
+{
+  "name": "platine-dj",
+  "displayName": "Platine — sets .dj",
+  "description": "Coloration, erreurs en direct, complétion, aide au survol et snippets pour les sets de DJ live coding Platine (.dj)",
+  "version": "0.3.0",
+  "publisher": "platine-local",
+  "engines": {
+    "vscode": "^1.80.0"
+  },
+  "categories": [
+    "Programming Languages",
+    "Snippets",
+    "Linters"
+  ],
+  "contributes": {
+    "languages": [
+      {
+        "id": "platine",
+        "aliases": [
+          "Platine",
+          "dj"
+        ],
+        "extensions": [
+          ".dj"
+        ],
+        "configuration": "./language-configuration.json"
+      }
+    ],
+    "grammars": [
+      {
+        "language": "platine",
+        "scopeName": "source.platine",
+        "path": "./syntaxes/platine.tmLanguage.json"
+      }
+    ],
+    "snippets": [
+      {
+        "language": "platine",
+        "path": "./snippets/platine.json"
+      }
+    ],
+    "configurationDefaults": {
+      "[platine]": {
+        "editor.wordBasedSuggestions": "off",
+        "files.autoSave": "off"
+      }
+    },
+    "configuration": {
+      "title": "Platine",
+      "properties": {
+        "platine.path": {
+          "type": "string",
+          "default": "platine",
+          "description": "Commande Platine utilisée pour vérifier les sets (chemin de platine.exe si elle n'est pas dans le PATH)."
+        }
+      }
+    }
+  },
+  "main": "./extension.js",
+  "activationEvents": [
+    "onLanguage:platine"
+  ]
+}

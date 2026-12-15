@@ -1,0 +1,19 @@
+// ═══ Leçon 2/8 : une vraie batterie ═════════════════════════════════════
+// Plusieurs lignes = plusieurs pistes qui jouent ensemble.
+// Sons intégrés : bd sn cp hh oh cy sh rim lt mt ht cb 808 rd cl
+//
+// Les crochets [ ] découpent UN pas en plusieurs : "[~ hh]" = un silence puis
+// un charley dans le même temps → le charley tombe « entre » les kicks.
+
+bpm 122
+
+kick "bd*4"
+clap "~ cp ~ cp"                 gain 0.7
+hats "[~ hh]*4"                  gain 0.5
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Ajoute un shaker :   shak "sh*16" gain 0.3
+// 2. Essaie "[hh hh hh]*4" (triolets) ou "hh*16" pour les charleys.
+// 3. Baisse ou monte le volume d'une piste avec gain (1 = normal).
+// 4. Place-les dans l'espace : pan -0.5 (gauche) … pan 0.5 (droite).
+// 5. Dans Platine : Alt+2 coupe le clap, Alt+2 le remet.

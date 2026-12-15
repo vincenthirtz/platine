@@ -1,0 +1,22 @@
+// ═══ Leçon 5/8 : gammes, accords, arpèges ═══════════════════════════════
+// Avec « scale minor », les nombres deviennent des degrés de la gamme :
+// 0 = la note de base, 2 = la tierce… pas de fausse note possible.
+// Accords nommés : c3'min7 (do mineur 7), f3'maj, g3'7… et c3'min7'1 = renversé.
+// « arp up » égrène les notes d'un accord au lieu de les jouer ensemble.
+
+bpm 118
+
+kick  "bd*4"                                 gain 0.9
+hats  "[~ hh]*4"                             gain 0.35
+chords supersaw "<a2'min7 f2'maj7 c3'maj g2'7>" slow 2
+      att 0.3 sus 0.8 rel 1 lpf 2000 verb 0.4 gain 0.3 duck kick 0.5
+arp   pluck "<a3'min7 f3'maj7 c4'maj g3'7>*2" arp up
+      delay 0.3 gain 0.4
+lead  pluck "0 ~ 2 [4 5] ~ 4 2 ~" scale minor root a4
+      delay 0.4 verb 0.2 gain 0.35
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Change « arp up » en « arp down », puis « arp updown », puis « arp random ».
+// 2. Écris ta mélodie avec des degrés : "0 2 4 7" … "7 4 2 0".
+// 3. Change la gamme : scale dorian, scale blues, scale pentamin.
+// 4. Invente ta suite d'accords : <d3'min9 g2'7 c3'maj7 a2'min7>

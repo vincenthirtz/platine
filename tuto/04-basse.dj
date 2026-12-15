@@ -1,0 +1,23 @@
+// ═══ Leçon 4/8 : une basse qui groove ═══════════════════════════════════
+// Une forme d'onde après le nom = un synthé qui joue des NOTES :
+//   sine tri saw square supersaw pluck fm
+// Les notes s'écrivent c2, eb2 (mi bémol), f#2 (fa dièse). Le chiffre = l'octave.
+//
+// lpf = filtre (les aigus au-dessus sont coupés), res = résonance,
+// env = le filtre s'ouvre à chaque note : c'est le son « acid ».
+// duck kick 0.8 = la basse se tasse à chaque kick (le « pompage »).
+
+bpm 124
+
+kick  "bd*4"
+hats  "[~ hh]*4"                   gain 0.4
+bass  saw "c2(3,8) <eb2 g1>(2,8,3)"
+      lpf 300 res 0.7 env 0.6 dec 0.18 legato 0.5
+      duck kick 0.8 gain 0.8
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Monte lpf à 1200, puis redescends à 200. Écoute la différence.
+// 2. Mets res 0.9 : le filtre « siffle ».
+// 3. Enlève « duck kick 0.8 » : la basse ne pompe plus.
+// 4. Change saw en square, puis en fm.
+// 5. Dans Platine : ← et → tournent le filtre DJ sur tout le mix.

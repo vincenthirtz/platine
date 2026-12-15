@@ -1,0 +1,31 @@
+// ═══ Leçon 8/8 : jouer en live ══════════════════════════════════════════
+// Les scènes regroupent des pistes. En live, tape « scene drop » : à la
+// mesure suivante, seules les pistes de la scène jouent. « scene all » remet tout.
+//
+// Commandes de live (tape-les dans Platine) :
+//   scene intro / scene drop / scene break     sections du morceau
+//   filter -0.6  (ou ← →)                       filtre DJ
+//   kill low  (ou F6)                           coupe les basses (F7 médiums, F8 aigus)
+//   bpm 132 8                                   monte le tempo sur 8 mesures
+//   back                                        revient à la version précédente du fichier
+//   tap (F3)                                    tape le tempo en rythme
+//   load b autre.dj / xf b 16                   second deck et fondu enchaîné
+
+bpm 126
+
+kick  "bd*4"                              gain 1
+clap  "~ cp ~ cp"                         gain 0.6 verb 0.2
+hats  "[~ hh]*4"                          gain 0.4 cut 1
+open  "[~ ~ ~ oh]*2"                      gain 0.25 cut 1
+bass  saw "<a1 a1 c2 g1>(5,8)" lpf 400 res 0.6 env 0.5 dec 0.15 duck kick 0.7 gain 0.7
+pad   supersaw "<a2'min7 f2'maj7>" slow 2 att 0.4 sus 0.8 rel 1 chorus 0.5 verb 0.4 gain 0.25 duck kick 0.5
+
+scene intro pad hats
+scene build pad hats clap bass
+scene drop  kick clap hats open bass pad
+scene break pad open
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// Joue un mini-set : scene intro → (8 mesures) scene build → filter -0.7,
+// puis scene drop en remettant le filtre à 0 (Échap) au même moment. Bravo !
+// Ensuite : « platine new monset.dj --style techno » pour partir d'un vrai set.

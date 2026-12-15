@@ -1,0 +1,21 @@
+// Ambient / downtempo, 84 bpm : on laisse respirer. Peu de notes, beaucoup d'espace.
+bpm 84
+delaytime 0.75
+delayfb 0.6
+
+// Accords tenus deux mesures, qui s'ouvrent et se referment lentement.
+pad   supersaw "<d3'min9 bb2'maj7 f3'add9 c3'sus4>" slow 2
+      att 1.5 sus 0.9 rel 3 lpf sin 500 2500 16 chorus 0.7 verb 0.7 gain 0.3
+
+// Arpège clairsemé : « degrade » enlève des notes au hasard, toujours les mêmes à chaque passage.
+arp   pluck "<d4'min7 bb3'maj7 f4'maj c4'sus4>*2" arp updown degrade 0.35
+      delay 0.6 verb 0.5 phaser 0.3 pan sin -0.7 0.7 6 gain 0.35
+
+bell  fm "~ ~ <a5 f5> ~ ~ ~ <d6 c6>? ~" ratio 3.5 index 2 dec 1.5
+      delay 0.5 verb 0.6 gain 0.2
+
+kick  "bd ~ ~ ~ ~ ~ bd? ~"                      gain 0.6 lpf 900
+rim   "~ ~ rim ~ ~ ~ rim ~"                     gain 0.2 verb 0.4 pan -0.3
+shak  "sh*8?0.3"                                gain rand 0.05 0.15 pan 0.5
+
+bass  sine "<d2 bb1 f1 c2>" legato 0.9 att 0.05 rel 0.8 gain 0.55

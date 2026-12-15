@@ -1,0 +1,20 @@
+// Hip-hop / trap, 140 bpm en demi-tempo : 808 longue et accordée, charleys en rafales.
+bpm 140
+swing 0.08
+delaytime 0.5
+delayfb 0.3
+
+// La 808 joue des notes : « speed » l'accorde (1 = sol grave, 1.335 = do, 0.89 = fa).
+808   "808 ~ ~ ~ ~ ~ ~ 808 ~ ~ 808 ~ ~ ~ ~ ~"   speed <1 1 1.335 0.89> dec 1.2 gain 0.9 cut 2
+snare "~ ~ ~ ~ ~ ~ ~ ~ cp ~ ~ ~ ~ ~ ~ ~"        gain 0.7 verb 0.25
+// Charleys : doubles-croches, avec des triolets et des rafales de temps en temps.
+hats  "hh*8 . hh*8 . [hh hh hh]*2 hh*4 . hh*16" gain rand 0.2 0.4 pan 0.25 cut 1
+open  "~ ~ ~ oh ~ ~ ~ ~" every 2 rev             gain 0.25 cut 1
+
+keys  square "<a3'min7 f3'maj7 c4'maj g3'7>"   slow 2 lpf 1600 att 0.02 sus 0.5 rel 0.6
+      chorus 0.5 crush 10 verb 0.3 gain 0.25 duck 808 0.5
+lead  pluck "~ 4 ~ 2 . ~ 0 [2 4] ~" scale minor root a4 every 4 degrade 0.5
+      delay 0.4 verb 0.2 gain 0.35
+
+scene intro keys lead hats
+scene drop  808 snare hats open keys lead

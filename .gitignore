@@ -1,0 +1,10 @@
+/target
+/out
+# Tes sets perso et ta copie du tutoriel
+/mes-sets
+*.wav
+# Samples de démo, embarqués dans le programme
+!sets/samples/*.wav
+!samples/**/*.wav
+*.vsix
+node_modules/

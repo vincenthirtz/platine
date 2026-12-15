@@ -1,0 +1,22 @@
+// ═══ Leçon 6/8 : sculpter le son ════════════════════════════════════════
+// Effets : delay (écho), verb (réverbération), chorus (épaissit), phaser (tourne),
+//          dist (sature), crush (sonorité 8 bits), coarse (lo-fi).
+// Toute valeur peut BOUGER :
+//   gain <0.3 0.8>          une valeur par mesure
+//   lpf sin 300 3000 16     va et vient de 300 à 3000 Hz en 16 mesures
+//   gain rand 0.2 0.6       une valeur au hasard à chaque note
+
+bpm 120
+
+kick  "bd*4"                               gain 0.9
+hats  "hh*8"                               gain rand 0.15 0.4 pan sin -0.6 0.6 4
+pad   supersaw "<d3'min9 bb2'maj7>" slow 2
+      att 0.5 sus 0.8 rel 1.5 lpf sin 500 3000 16 chorus 0.6 verb 0.5 gain 0.3 duck kick 0.5
+bleep square "~ 7 ~ [9 7] ~ 4 ~ 2" scale minor root d5
+      crush 6 delay 0.5 gain 0.25
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Mets « phaser 0.8 » sur le pad, puis retire le chorus.
+// 2. Sur bleep, essaie crush 4, puis coarse 8, puis rien.
+// 3. Remplace « lpf sin 500 3000 16 » par « lpf saw 300 4000 4 ».
+// 4. Ajoute « dist 0.4 » au kick.

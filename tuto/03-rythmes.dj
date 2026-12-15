@@ -1,0 +1,21 @@
+// ═══ Leçon 3/8 : des rythmes qui vivent ═════════════════════════════════
+//   <a b>      alterne : a à la 1re mesure, b à la 2e…
+//   bd(3,8)    euclidien : 3 coups répartis au mieux sur 8 pas (rythmes du monde)
+//   hh?        aléatoire : joue une fois sur deux (toujours le même tirage)
+//   a _ _ b    « _ » prolonge le pas précédent
+//   a b . c d e  « . » sépare des groupes : [a b] [c d e]
+
+bpm 124
+
+kick  "bd*4"
+perc  "rim(3,8)"                   gain 0.5 pan 0.3
+clap  "~ cp ~ <cp [cp cp]>"        gain 0.6
+hats  "hh*16?"                     gain 0.35
+toms  "~ ~ ~ <~ [lt mt ht ht]>"    gain 0.5
+
+// ─── À toi ───────────────────────────────────────────────────────────────
+// 1. Change rim(3,8) en rim(5,8), puis rim(5,16).
+// 2. Ajoute « every 4 fast 2 » au bout de la ligne des toms.
+// 3. Essaie la polymétrie :   poly "{cb rim lt}%4" gain 0.4
+//    (3 sons sur une grille de 4 : le motif glisse d'une mesure à l'autre)
+// 4. Essaie le hasard :   alea "[bd*2 | bd(3,8)]"  (un des deux à chaque mesure)

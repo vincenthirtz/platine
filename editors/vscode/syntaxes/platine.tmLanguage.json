@@ -1,0 +1,313 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Platine",
+  "scopeName": "source.platine",
+  "patterns": [
+    {
+      "include": "#comment"
+    },
+    {
+      "include": "#map"
+    },
+    {
+      "include": "#scene"
+    },
+    {
+      "include": "#master"
+    },
+    {
+      "include": "#track-head"
+    },
+    {
+      "include": "#pattern"
+    },
+    {
+      "include": "#seq"
+    },
+    {
+      "include": "#body"
+    }
+  ],
+  "repository": {
+    "comment": {
+      "name": "comment.line.double-slash.platine",
+      "match": "//.*$"
+    },
+    "master": {
+      "match": "^(bpm|swing|quant|delaytime|delayfb|master)\\b",
+      "name": "keyword.control.master.platine"
+    },
+    "track-head": {
+      "match": "^([A-Za-z0-9_-]+:?)(?:\\s+(synth))?(?:\\s+(sine|sin|tri|saw|square|sqr|pulse|supersaw|pluck|fm)\\b)?(?=\\s+\")",
+      "captures": {
+        "1": {
+          "name": "entity.name.function.track.platine"
+        },
+        "2": {
+          "name": "storage.modifier.platine"
+        },
+        "3": {
+          "name": "storage.type.wave.platine"
+        }
+      }
+    },
+    "body": {
+      "patterns": [
+        {
+          "match": "\\b(sample)\\s+([A-Za-z_][A-Za-z0-9_-]*)",
+          "captures": {
+            "1": {
+              "name": "keyword.other.transform.platine"
+            },
+            "2": {
+              "name": "variable.other.sample.platine"
+            }
+          }
+        },
+        {
+          "match": "\\b(sin|tri|saw|sqr|rand)\\b(?=\\s+-?[0-9.])",
+          "name": "support.function.lfo.platine"
+        },
+        {
+          "match": "\\b(fast|slow|rev|every|degrade|duck|scale|root|mute|sample|slice|arp)\\b",
+          "name": "keyword.other.transform.platine"
+        },
+        {
+          "match": "\\b(gain|vol|pan|lpf|cutoff|res|q|hpf|att|attack|dec|decay|sus|sustain|rel|release|env|legato|speed|tune|fit|stretch|begin|end|cut|choke|crush|bits|coarse|chorus|phaser|delay|verb|reverb|room|oct|trans|detune|ratio|index|dist|drive)\\b",
+          "name": "variable.parameter.platine"
+        },
+        {
+          "match": "\\b(major|maj|ionian|minor|min|aeolian|dorian|phrygian|lydian|mixolydian|harmonic|pentamin|pentamaj|blues|chromatic)\\b",
+          "name": "constant.language.scale.platine"
+        },
+        {
+          "match": "-?\\b[0-9]+(\\.[0-9]+)?\\b|-?\\.[0-9]+\\b",
+          "name": "constant.numeric.platine"
+        },
+        {
+          "match": "\\b[a-gA-G](#|s|b)?-?[0-9]\\b",
+          "name": "constant.other.note.platine"
+        },
+        {
+          "match": "\\b(up|down|updown|pingpong|random)\\b",
+          "name": "constant.language.arp.platine"
+        }
+      ]
+    },
+    "seq": {
+      "begin": "<",
+      "end": ">",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.seq.platine"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.seq.platine"
+        }
+      },
+      "patterns": [
+        {
+          "match": "-?[0-9.]+",
+          "name": "constant.numeric.platine"
+        }
+      ]
+    },
+    "pattern": {
+      "name": "string.quoted.double.pattern.platine",
+      "begin": "\"",
+      "end": "\"",
+      "beginCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.begin.platine"
+        }
+      },
+      "endCaptures": {
+        "0": {
+          "name": "punctuation.definition.string.end.platine"
+        }
+      },
+      "patterns": [
+        {
+          "match": "~",
+          "name": "constant.language.rest.platine"
+        },
+        {
+          "match": "(?<=\\s|^|\")_(?=\\s|$|\")",
+          "name": "keyword.operator.elongate.platine"
+        },
+        {
+          "match": "(?<=\\s|\")\\.(?=\\s|\")",
+          "name": "punctuation.separator.group.platine"
+        },
+        {
+          "match": "(-?[0-9]+)(\\.\\.)(-?[0-9]+)",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.platine"
+            },
+            "2": {
+              "name": "keyword.operator.range.platine"
+            },
+            "3": {
+              "name": "constant.numeric.platine"
+            }
+          }
+        },
+        {
+          "match": "(%)([0-9]+)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.polymeter.platine"
+            },
+            "2": {
+              "name": "constant.numeric.platine"
+            }
+          }
+        },
+        {
+          "match": "[{}]",
+          "name": "punctuation.section.polymeter.platine"
+        },
+        {
+          "match": "\\|",
+          "name": "keyword.operator.choice.platine"
+        },
+        {
+          "match": "\\((\\s*[0-9]+\\s*,\\s*[0-9]+(?:\\s*,\\s*[0-9]+)?\\s*)\\)",
+          "name": "keyword.operator.euclid.platine",
+          "captures": {
+            "1": {
+              "name": "constant.numeric.euclid.platine"
+            }
+          }
+        },
+        {
+          "match": "([*/@])([0-9.]+)",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.platine"
+            },
+            "2": {
+              "name": "constant.numeric.platine"
+            }
+          }
+        },
+        {
+          "match": "(\\?)([0-9.]+)?",
+          "captures": {
+            "1": {
+              "name": "keyword.operator.random.platine"
+            },
+            "2": {
+              "name": "constant.numeric.platine"
+            }
+          }
+        },
+        {
+          "match": "!([0-9]+)?",
+          "name": "keyword.operator.repeat.platine"
+        },
+        {
+          "match": "[\\[\\]]",
+          "name": "punctuation.section.group.platine"
+        },
+        {
+          "match": "[<>]",
+          "name": "punctuation.definition.seq.platine"
+        },
+        {
+          "match": ",",
+          "name": "punctuation.separator.stack.platine"
+        },
+        {
+          "match": "\\b([a-gA-G](?:#|s|b)?-?[0-9]?)('[A-Za-z0-9]+)('[0-9]+)?",
+          "captures": {
+            "1": {
+              "name": "constant.other.note.platine"
+            },
+            "2": {
+              "name": "constant.other.chord.platine"
+            },
+            "3": {
+              "name": "constant.numeric.inversion.platine"
+            }
+          }
+        },
+        {
+          "match": "\\b(bd|kick|sn|snare|cp|clap|hh|hat|oh|cy|crash|sh|shaker|rim|rs|lt|mt|ht|cb|cowbell|808|bd808|sub|rd|ride|cl|claves)\\b",
+          "name": "support.constant.drum.platine"
+        },
+        {
+          "match": "\\b[a-gA-G](#|s|b)?-?[0-9]?\\b",
+          "name": "constant.other.note.platine"
+        },
+        {
+          "match": "-?\\b[0-9]+(\\.[0-9]+)?\\b",
+          "name": "constant.numeric.platine"
+        },
+        {
+          "match": "[A-Za-z_][A-Za-z0-9_-]*(:[0-9]+)?",
+          "name": "variable.other.sample.platine"
+        }
+      ]
+    },
+    "map": {
+      "begin": "^(map)\\s+(cc|note)\\s+([0-9]+)\\s+(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge)\\b",
+      "end": "$",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.map.platine"
+        },
+        "2": {
+          "name": "storage.type.midi.platine"
+        },
+        "3": {
+          "name": "constant.numeric.platine"
+        },
+        "4": {
+          "name": "support.function.action.platine"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "match": "\\b(low|mid|high)\\b",
+          "name": "constant.language.band.platine"
+        },
+        {
+          "match": "-?\\b[0-9]+(\\.[0-9]+)?\\b",
+          "name": "constant.numeric.platine"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_-]*\\b",
+          "name": "entity.name.function.track.platine"
+        }
+      ]
+    },
+    "scene": {
+      "begin": "^(scene)\\s+([A-Za-z0-9_-]+)",
+      "end": "$",
+      "beginCaptures": {
+        "1": {
+          "name": "keyword.control.scene.platine"
+        },
+        "2": {
+          "name": "entity.name.section.scene.platine"
+        }
+      },
+      "patterns": [
+        {
+          "include": "#comment"
+        },
+        {
+          "match": "\\b[A-Za-z_][A-Za-z0-9_-]*\\b",
+          "name": "entity.name.function.track.platine"
+        }
+      ]
+    }
+  }
+}

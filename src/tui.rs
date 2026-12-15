@@ -1,0 +1,526 @@
+//! Interface plein écran du mode live (ratatui) : position, tempo, vumètres
+//! par piste, filtre DJ, journal et ligne de commande.
+
+use std::collections::VecDeque;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::layout::{Constraint, Layout, Rect};
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::{Line, Span};
+use ratatui::widgets::{Block, BorderType, Paragraph};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::engine::{Cmd, Shared};
+use crate::engine::{CueTarget, SLOTS};
+use crate::lang::name_hash;
+use crate::lang::MAX_TRACKS;
+use crate::live::deck_letter;
+use crate::live::{Control, HELP, exec, say};
+
+const ACCENT: Color = Color::Rgb(255, 176, 0);
+const DIM: Color = Color::Rgb(110, 110, 120);
+const FLOOR_DB: f32 = -48.0;
+
+struct Ui {
+    input: String,
+    history: Vec<String>,
+    hist: Option<usize>,
+    log: VecDeque<String>,
+    meters: [f32; SLOTS],
+    master: (f32, f32),
+    hits: [u32; SLOTS],
+    flash: [Option<Instant>; SLOTS],
+    cpu: f32,
+    limiter: f32,
+}
+
+pub fn run(ctl: &Arc<Mutex<Control>>, tx: &Sender<Cmd>, shared: &Arc<Shared>, log_rx: Receiver<String>) -> io::Result<()> {
+    let mut term = ratatui::init(); // installe aussi un hook qui restaure le terminal en cas de panique
+    let res = ui_loop(&mut term, ctl, tx, shared, log_rx);
+    ratatui::restore();
+    res
+}
+
+fn ui_loop(term: &mut DefaultTerminal, ctl: &Arc<Mutex<Control>>, tx: &Sender<Cmd>, shared: &Arc<Shared>, log_rx: Receiver<String>) -> io::Result<()> {
+    let mut ui = Ui {
+        input: String::new(),
+        history: Vec::new(),
+        hist: None,
+        log: VecDeque::new(),
+        meters: [0.0; SLOTS],
+        master: (0.0, 0.0),
+        hits: [0; SLOTS],
+        flash: [None; SLOTS],
+        cpu: 0.0,
+        limiter: 0.0,
+    };
+    say("Modifie le fichier et sauvegarde : le changement tombe sur la mesure suivante. F1 = aide.");
+    loop {
+        while let Ok(m) = log_rx.try_recv() {
+            for l in m.lines() {
+                ui.log.push_back(l.to_string());
+            }
+        }
+        while ui.log.len() > 500 {
+            ui.log.pop_front();
+        }
+        // Vumètres : crête depuis la dernière image, retombée progressive.
+        for i in 0..SLOTS {
+            ui.meters[i] = shared.take_track_peak(i).max(ui.meters[i] * 0.8);
+            let h = shared.track_hits[i].load(Ordering::Relaxed);
+            if h != ui.hits[i] {
+                ui.hits[i] = h;
+                ui.flash[i] = Some(Instant::now());
+            }
+        }
+        let (l, r) = shared.take_peaks();
+        ui.master = (l.max(ui.master.0 * 0.8), r.max(ui.master.1 * 0.8));
+        // Charge et limiteur : crête tenue puis retombée douce, lisible à l'œil.
+        ui.cpu = shared.take_cpu().max(ui.cpu * 0.95);
+        ui.limiter = shared.take_limiter_db().max(ui.limiter * 0.9);
+
+        term.draw(|f| draw(f, &ui, &ctl.lock().unwrap(), shared))?;
+
+        if event::poll(Duration::from_millis(33))?
+            && let Event::Key(k) = event::read()?
+            && k.kind == KeyEventKind::Press
+            && on_key(k, &mut ui, ctl, tx, shared)
+        {
+            return Ok(());
+        }
+    }
+}
+
+/// Renvoie `true` pour quitter.
+fn on_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    match k.code {
+        KeyCode::Char('c' | 'q') if ctrl => return true,
+        KeyCode::Char(d @ '1'..='9') if alt => {
+            let mut c = ctl.lock().unwrap();
+            let i = d as usize - '1' as usize;
+            if let Some(name) = c.tracks.get(i).map(|t| t.name.clone()) {
+                let on = !c.mutes.contains(&name);
+                c.set_mute(&name, on);
+            }
+        }
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            ui.input.push(ch);
+            ui.hist = None;
+        }
+        KeyCode::Backspace => {
+            ui.input.pop();
+        }
+        KeyCode::Enter => {
+            let line = std::mem::take(&mut ui.input);
+            ui.hist = None;
+            if !line.trim().is_empty() {
+                say(format!("> {line}"));
+                if ui.history.last() != Some(&line) {
+                    ui.history.push(line.clone());
+                }
+                if exec(&line, ctl, tx, shared) {
+                    return true;
+                }
+            }
+        }
+        KeyCode::Esc => {
+            if ui.input.is_empty() {
+                ctl.lock().unwrap().set_filter(0.0);
+            } else {
+                ui.input.clear();
+            }
+        }
+        KeyCode::PageUp | KeyCode::PageDown => {
+            let mut c = ctl.lock().unwrap();
+            let x = ((c.xf + if k.code == KeyCode::PageUp { -0.1 } else { 0.1 }) * 10.0).round() / 10.0;
+            c.set_xf(x, 0.0);
+        }
+        KeyCode::Home => ctl.lock().unwrap().set_xf(0.0, 0.0),
+        KeyCode::End => ctl.lock().unwrap().set_xf(1.0, 0.0),
+        KeyCode::Left | KeyCode::Right => {
+            let mut c = ctl.lock().unwrap();
+            let step = if k.code == KeyCode::Left { -0.05 } else { 0.05 };
+            let f = ((c.filter + step) * 20.0).round() / 20.0;
+            c.set_filter(f);
+        }
+        KeyCode::Up | KeyCode::Down if !ui.history.is_empty() => {
+            let n = ui.history.len();
+            let i = match (ui.hist, k.code) {
+                (None, KeyCode::Up) => Some(n - 1),
+                (Some(i), KeyCode::Up) => Some(i.saturating_sub(1)),
+                (Some(i), KeyCode::Down) if i + 1 < n => Some(i + 1),
+                _ => None,
+            };
+            ui.hist = i;
+            ui.input = i.map(|i| ui.history[i].clone()).unwrap_or_default();
+        }
+        KeyCode::F(1) => say(format!("{HELP}\n{KEYS}")),
+        KeyCode::F(2) => {
+            let _ = tx.send(Cmd::Play(!shared.playing.load(Ordering::Relaxed)));
+        }
+        KeyCode::F(3) => ctl.lock().unwrap().tap(shared),
+        KeyCode::F(9) => ctl.lock().unwrap().nudge(-5.0, shared),
+        KeyCode::F(10) => ctl.lock().unwrap().nudge(5.0, shared),
+        KeyCode::F(n @ 6..=8) => ctl.lock().unwrap().toggle_kill(n as usize - 6),
+        KeyCode::F(5) => {
+            exec("reload", ctl, tx, shared);
+        }
+        _ => {}
+    }
+    false
+}
+
+const KEYS: &str = "\
+Raccourcis : Alt+1…9 mute/démute la piste N · ←/→ filtre DJ · Échap filtre à 0 (ou efface la saisie)
+             PgPréc/PgSuiv crossfader ∓0.1 · Début/Fin tout A / tout B
+             F3 tap tempo · F9/F10 nudge -/+5 ms · F6/F7/F8 kill basses/médiums/aigus · ↑/↓ historique · F2 play/stop · F5 recharger · Ctrl+C quitter";
+
+fn draw(f: &mut Frame, ui: &Ui, c: &Control, shared: &Shared) {
+    let n = c.tracks.len().max(1) as u16 + u16::from(c.dual());
+    let [head, tracks, log, input, foot] = Layout::vertical([
+        Constraint::Length(4),
+        Constraint::Length(n + 4),
+        Constraint::Min(3),
+        Constraint::Length(3),
+        Constraint::Length(1),
+    ])
+    .areas(f.area());
+    draw_header(f, head, ui, c, shared);
+    draw_tracks(f, tracks, ui, c, shared.pos_now());
+
+    let block = panel(" journal ");
+    let inner = block.inner(log);
+    let visible = inner.height as usize;
+    let lines: Vec<Line> = ui
+        .log
+        .iter()
+        .skip(ui.log.len().saturating_sub(visible))
+        .map(|l| {
+            let color = if l.contains('✗') {
+                Color::LightRed
+            } else if l.contains('✓') || l.contains('▶') {
+                Color::LightGreen
+            } else if l.starts_with('>') {
+                ACCENT
+            } else {
+                Color::Gray
+            };
+            Line::styled(l.clone(), Style::new().fg(color))
+        })
+        .collect();
+    f.render_widget(Paragraph::new(lines).block(block), log);
+
+    let prompt = Line::from(vec![Span::styled("> ", Style::new().fg(ACCENT)), Span::raw(ui.input.as_str()), Span::styled("█", Style::new().fg(DIM))]);
+    f.render_widget(Paragraph::new(prompt).block(panel(" commande ")), input);
+    f.render_widget(
+        Paragraph::new(Line::styled(
+            " Entrée · Alt+1-9 mute · ←/→ filtre · F3 tap · F9/F10 nudge · F6-F8 kill B/M/A · F1 aide · F2 play/stop · F5 recharger · Ctrl+C quitter",
+            Style::new().fg(DIM),
+        )),
+        foot,
+    );
+}
+
+fn panel(title: &str) -> Block<'_> {
+    Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(DIM)).title(Span::styled(title, Style::new().fg(Color::White)))
+}
+
+fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared) {
+    let playing = shared.playing.load(Ordering::Relaxed);
+    let running = shared.running.load(Ordering::Relaxed);
+    let pos = shared.pos_now();
+    let (bar, beat) = (pos.floor() as i64 + 1, (pos.fract() * 4.0).floor() as usize);
+    let mut l1 = vec![
+        Span::styled(if playing { " ▶ " } else { " ■ " }, Style::new().fg(if playing { Color::LightGreen } else { Color::LightRed }).add_modifier(Modifier::BOLD)),
+        Span::styled(format!("mesure {bar:>4}  "), Style::new().fg(Color::White).add_modifier(Modifier::BOLD)),
+    ];
+    for b in 0..4 {
+        let on = running && b == beat;
+        l1.push(Span::styled(if on { "■ " } else { "□ " }, Style::new().fg(if on { ACCENT } else { DIM })));
+    }
+    l1.push(Span::styled(format!("   {:6.1} bpm", shared.bpm()), Style::new().fg(Color::White).add_modifier(Modifier::BOLD)));
+    if c.external {
+        l1.push(Span::styled(" (MIDI)", Style::new().fg(DIM)));
+    }
+    l1.push(Span::styled("    filtre ", Style::new().fg(DIM)));
+    l1.extend(filter_knob(c.filter));
+    l1.push(Span::styled("    EQ ", Style::new().fg(DIM)));
+    for (b, label) in ["B", "M", "A"].iter().enumerate() {
+        let g = c.eq[b];
+        let (txt, color) = if g < 0.01 {
+            (format!("{label}✕ "), Color::LightRed)
+        } else if (g - 1.0).abs() < 0.01 {
+            (format!("{label}  "), DIM)
+        } else {
+            (format!("{label}{:.0}% ", g * 100.0), ACCENT)
+        };
+        l1.push(Span::styled(txt, Style::new().fg(color).add_modifier(Modifier::BOLD)));
+    }
+    let version = match c.current() {
+        Some(d) if !d.history.is_empty() => format!("v{}/{}  ·  ", d.cursor + 1, d.history.len()),
+        _ => String::new(),
+    };
+    let mut l2 = Vec::new();
+    if c.dual() {
+        // Crossfader : position réelle (suit les fondus automatiques).
+        let xf = shared.xf();
+        const W: usize = 17;
+        let knob = (xf * (W - 1) as f32).round() as usize;
+        let rail: String = (0..W).map(|i| if i == knob { '●' } else if i == W / 2 { '┼' } else { '─' }).collect();
+        l2.push(Span::styled(" A ", Style::new().fg(if xf < 0.5 { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)));
+        l2.push(Span::styled(rail, Style::new().fg(Color::White)));
+        l2.push(Span::styled(" B ", Style::new().fg(if xf > 0.5 { ACCENT } else { DIM }).add_modifier(Modifier::BOLD)));
+        l2.push(Span::styled(" · ", Style::new().fg(DIM)));
+    }
+    // Santé du moteur : charge audio (rouge = risque de craquements), voix, limiteur.
+    let cpu_color = if ui.cpu > 0.7 { Color::LightRed } else if ui.cpu > 0.4 { Color::Yellow } else { DIM };
+    l2.push(Span::styled(format!(" CPU {:>3.0}%", ui.cpu * 100.0), Style::new().fg(cpu_color)));
+    l2.push(Span::styled(format!(" · {} voix", shared.voices.load(Ordering::Relaxed)), Style::new().fg(DIM)));
+    if ui.limiter > 0.1 {
+        let lim_color = if ui.limiter > 6.0 { Color::LightRed } else { Color::Yellow };
+        l2.push(Span::styled(format!(" · limiteur -{:.1} dB", ui.limiter), Style::new().fg(lim_color)));
+    }
+    if let Some(sc) = &c.scene {
+        l2.push(Span::styled(format!(" · scène {sc}"), Style::new().fg(ACCENT)));
+    }
+    match c.cue {
+        CueTarget::Off => {}
+        CueTarget::Deck(d) => l2.push(Span::styled(format!(" · casque {}", deck_letter(d)), Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD))),
+        CueTarget::Track(h) => {
+            let n = c.tracks.iter().find(|t| name_hash(&t.name) == h).map(|t| t.name.as_str()).unwrap_or("?");
+            l2.push(Span::styled(format!(" · casque {n}"), Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
+        }
+    }
+    l2.push(Span::styled(format!("  ·  {version}{}", c.info.join("  ·  ")), Style::new().fg(DIM)));
+    let l2 = Line::from(l2);
+    let files: Vec<String> = c
+        .decks
+        .iter()
+        .enumerate()
+        .filter_map(|(i, d)| d.as_ref().map(|d| if c.dual() { format!("{} {}", deck_letter(i), d.file_name) } else { d.file_name.clone() }))
+        .collect();
+    let title = format!(" PLATINE — {} ", files.join(" · "));
+    let block = Block::bordered().border_type(BorderType::Rounded).border_style(Style::new().fg(ACCENT)).title(Span::styled(title, Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+    f.render_widget(Paragraph::new(vec![Line::from(l1), l2]).block(block), area);
+}
+
+fn filter_knob(x: f32) -> Vec<Span<'static>> {
+    const W: i32 = 21;
+    let knob = ((x + 1.0) / 2.0 * (W - 1) as f32).round() as i32;
+    let mut s = String::new();
+    for i in 0..W {
+        s.push(if i == knob { '●' } else if i == W / 2 { '┼' } else { '─' });
+    }
+    let label = if x.abs() < 0.01 {
+        " neutre".to_string()
+    } else if x < 0.0 {
+        format!(" passe-bas {:.2}", x)
+    } else {
+        format!(" passe-haut +{:.2}", x)
+    };
+    let color = if x.abs() < 0.01 { DIM } else { ACCENT };
+    vec![Span::styled(s, Style::new().fg(color)), Span::styled(label, Style::new().fg(color))]
+}
+
+fn meter(level: f32, width: usize) -> Vec<Span<'static>> {
+    let db = if level > 0.0 { 20.0 * level.log10() } else { FLOOR_DB };
+    let frac = ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0);
+    let cells = (frac * width as f32).round() as usize;
+    let mut spans = Vec::with_capacity(4);
+    let seg = |from: usize, to: usize, color: Color| -> Option<Span<'static>> {
+        let a = from.min(cells);
+        let b = to.min(cells);
+        (b > a).then(|| Span::styled("█".repeat(b - a), Style::new().fg(color)))
+    };
+    let (g, y) = (width * 7 / 10, width * 9 / 10);
+    spans.extend(seg(0, g, Color::Green));
+    spans.extend(seg(g, y, Color::Yellow));
+    spans.extend(seg(y, width, Color::Red));
+    spans.push(Span::styled("·".repeat(width - cells.min(width)), Style::new().fg(Color::Rgb(50, 50, 58))));
+    spans.push(Span::styled(if db > FLOOR_DB { format!(" {db:5.1} dB") } else { "     -∞".to_string() }, Style::new().fg(DIM)));
+    spans
+}
+
+/// Grille de la mesure en cours : 16 cases (doubles-croches), groupées par temps.
+/// `■` = une note commence dans la case ; la tête de lecture est surlignée.
+fn grid(track: &crate::lang::Track, pos: f64, silent: bool) -> Vec<Span<'static>> {
+    let mut evs = Vec::new();
+    track.query(pos.floor() as i64, &mut evs);
+    let mut cells = [false; 16];
+    for e in &evs {
+        if (0.0..1.0).contains(&e.t) {
+            cells[((e.t * 16.0 + 1e-6) as usize).min(15)] = true;
+        }
+    }
+    let head = ((pos.fract() * 16.0) as usize).min(15);
+    let mut out = Vec::with_capacity(20);
+    for (i, on) in cells.iter().enumerate() {
+        if i > 0 && i % 4 == 0 {
+            out.push(Span::raw(" "));
+        }
+        let color = if silent { DIM } else if *on { Color::White } else { Color::Rgb(70, 70, 80) };
+        let mut st = Style::new().fg(color);
+        if i == head {
+            st = st.bg(Color::Rgb(60, 50, 20)).fg(if *on && !silent { ACCENT } else { color });
+        }
+        out.push(Span::styled(if *on { "■" } else { "·" }, st));
+    }
+    out.push(Span::raw("  "));
+    out
+}
+
+const GRID_W: usize = 21;
+
+fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, pos: f64) {
+    let block = panel(" pistes ");
+    let inner = block.inner(area);
+    // La grille n'apparaît que si la fenêtre est assez large pour garder des vumètres lisibles.
+    let show_grid = inner.width as usize >= 42 + GRID_W + 20;
+    let width = (inner.width as usize).saturating_sub(42 + if show_grid { GRID_W } else { 0 }).max(8);
+    let mut lines = Vec::new();
+    for (i, t) in c.tracks.iter().enumerate().take(SLOTS) {
+        if c.dual() && t.slot == MAX_TRACKS {
+            let name = c.decks[1].as_ref().map(|d| d.file_name.as_str()).unwrap_or("");
+            lines.push(Line::styled(format!("  ── deck B · {name} ──"), Style::new().fg(DIM)));
+        }
+        let s = t.slot;
+        let muted = c.mutes.contains(&t.name);
+        let soloed = c.solo.as_ref() == Some(&t.name);
+        let silent = muted || (c.solo.is_some() && !soloed);
+        let hit = ui.flash[s].is_some_and(|t| t.elapsed() < Duration::from_millis(110));
+        let name_style = if silent { Style::new().fg(DIM).add_modifier(Modifier::CROSSED_OUT) } else { Style::new().fg(Color::White).add_modifier(Modifier::BOLD) };
+        let key = if i < 9 { format!("{} ", i + 1) } else { "  ".into() };
+        let mut spans = vec![
+            Span::styled(key, Style::new().fg(DIM)),
+            Span::styled(format!("{:<12.12}", t.name), name_style),
+            Span::styled(format!("{:<9}", t.kind), Style::new().fg(DIM)),
+            Span::styled(if hit { "● " } else { "○ " }, Style::new().fg(if hit && !silent { ACCENT } else { DIM })),
+        ];
+        if show_grid {
+            match &t.track {
+                Some(tr) => spans.extend(grid(tr, pos, silent)),
+                None => spans.push(Span::raw(" ".repeat(GRID_W))),
+            }
+        }
+        spans.extend(meter(if silent { 0.0 } else { ui.meters[s] }, width));
+        if let Some(g) = c.faders.get(&t.name).filter(|g| **g < 0.995) {
+            spans.push(Span::styled(format!("  fader {:.0}%", g * 100.0), Style::new().fg(ACCENT)));
+        }
+        let cued = match c.cue {
+            CueTarget::Deck(d) => t.slot / MAX_TRACKS == d,
+            CueTarget::Track(h) => name_hash(&t.name) == h,
+            CueTarget::Off => false,
+        };
+        if cued {
+            spans.push(Span::styled("  CASQUE", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
+        }
+        if muted {
+            spans.push(Span::styled("  MUTE", Style::new().fg(Color::LightRed).add_modifier(Modifier::BOLD)));
+        } else if soloed {
+            spans.push(Span::styled("  SOLO", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+        }
+        lines.push(Line::from(spans));
+    }
+    if c.tracks.is_empty() {
+        lines.push(Line::styled("  (aucune piste : le code contient peut-être une erreur, voir le journal)", Style::new().fg(DIM)));
+    }
+    lines.push(Line::raw(""));
+    let half = (width.saturating_sub(10) / 2).max(4);
+    let mut m = vec![Span::styled("  master    L ", Style::new().fg(Color::White).add_modifier(Modifier::BOLD))];
+    m.extend(meter(ui.master.0, half));
+    m.push(Span::styled("   R ", Style::new().fg(Color::White).add_modifier(Modifier::BOLD)));
+    m.extend(meter(ui.master.1, half));
+    lines.push(Line::from(m));
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::backend::TestBackend;
+
+    fn render(w: u16, h: u16) -> String {
+        render_with(w, h, false)
+    }
+
+    fn render_with(w: u16, h: u16, dual: bool) -> String {
+        let mut c = crate::live::test_control(&[("kick", "perc"), ("hats", "perc"), ("bass", "saw")]);
+        if dual {
+            crate::live::test_add_deck_b(&mut c, &[("kick", "perc"), ("lead", "pluck")]);
+            c.cue = CueTarget::Deck(1);
+            c.scene = Some("drop".into());
+        }
+        let shared = Shared::new();
+        let mut ui = test_ui();
+        ui.meters[0] = 0.9;
+        ui.meters[2] = 0.1;
+        let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
+        term.draw(|f| draw(f, &ui, &c, &shared)).unwrap();
+        let buf = term.backend().buffer().clone();
+        (0..h).map(|y| (0..w).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect()
+    }
+
+    fn test_ui() -> Ui {
+        Ui {
+            input: "mute ba".into(),
+            history: vec![],
+            hist: None,
+            log: VecDeque::from(vec!["  ✓ 3 piste(s) prêtes".to_string(), "  ✗ ligne 4 : erreur".to_string()]),
+            meters: [0.0; SLOTS],
+            master: (0.5, 0.25),
+            hits: [0; SLOTS],
+            flash: [None; SLOTS],
+            cpu: 0.42,
+            limiter: 2.5,
+        }
+    }
+
+    #[test]
+    fn affichage_complet() {
+        let s = render(120, 24);
+        println!("{s}");
+        for needle in ["PLATINE — set.dj", "kick", "MUTE", "passe-bas", "master", "> mute ba", "erreur", "B✕", "CPU  42%", "limiteur -2.5 dB"] {
+            assert!(s.contains(needle), "manque « {needle} »");
+        }
+    }
+
+    #[test]
+    fn deux_decks() {
+        let s = render_with(120, 28, true);
+        println!("{s}");
+        for needle in ["A set.dj · B suite.dj", "deck B · suite.dj", "b.kick", "b.lead", " A ", "●", "master", "casque B", "scène drop", "CASQUE"] {
+            assert!(s.contains(needle), "manque « {needle} »");
+        }
+    }
+
+    #[test]
+    fn grille_des_motifs() {
+        let mut c = crate::live::test_control(&[("kick", "perc"), ("hats", "perc")]);
+        let set = crate::lang::parse("kick \"bd*4\"\nhats \"~ hh ~ hh\"", std::sync::Arc::new(crate::samples::SampleBank::default())).unwrap();
+        for (t, tr) in c.tracks.iter_mut().zip(set.tracks) {
+            t.track = Some(std::sync::Arc::new(tr));
+        }
+        let ui = test_ui();
+        let mut term = ratatui::Terminal::new(TestBackend::new(140, 20)).unwrap();
+        term.draw(|f| draw(f, &ui, &c, &Shared::new())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let s: String = (0..20).map(|y| (0..140).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        println!("{s}");
+        assert!(s.contains("■··· ■··· ■··· ■···"), "kick sur les 4 temps");
+        assert!(s.contains("···· ■··· ···· ■···"), "hats sur 2 et 4");
+    }
+
+    #[test]
+    fn fenetre_etroite_sans_panique() {
+        render_with(60, 12, true);
+        render(60, 12);
+        render(20, 6);
+    }
+}
