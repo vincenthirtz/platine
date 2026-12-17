@@ -192,6 +192,9 @@ struct DeckSnap {
     cue_on: bool,
 }
 
+/// Clavier armé : deck, piste, et l'enregistrement en cours (mesures, notes).
+type KeysPill = (usize, String, Option<(u32, usize)>);
+
 struct Snap {
     decks: Vec<DeckSnap>,
     xf: f32,
@@ -219,6 +222,8 @@ struct Snap {
     code: Vec<crate::vj::CodeDeck>,
     /// Mashup en cours (voix, instru).
     mashup: Option<(usize, usize)>,
+    /// Clavier armé : deck, piste, et l'enregistrement (mesures, notes).
+    keys: Option<KeysPill>,
     /// Pads du sampler : nom du son (None : vide), en boucle ?
     pads: Vec<Option<(String, bool)>>,
     pads_on: u32,
@@ -392,6 +397,8 @@ enum PadMode {
     Loop,
     Roll,
     Fx,
+    /// Les sections du morceau : un edit DJ (intro ×2, break coupé…).
+    Edit,
 }
 
 impl PadMode {
@@ -401,6 +408,7 @@ impl PadMode {
             PadMode::Loop => "loop",
             PadMode::Roll => "roll",
             PadMode::Fx => "fx",
+            PadMode::Edit => "edit",
         }
     }
     fn from_key(s: &str) -> PadMode {
@@ -408,6 +416,7 @@ impl PadMode {
             "loop" => PadMode::Loop,
             "roll" => PadMode::Roll,
             "fx" => PadMode::Fx,
+            "edit" => PadMode::Edit,
             _ => PadMode::Hot,
         }
     }
@@ -532,6 +541,8 @@ struct Gui {
     code_solo: Option<String>,
     /// Longueur des captures et transcriptions (mesures).
     capture_bars: u32,
+    /// Edit en préparation, par deck : le morceau, et pour chaque section 0 (coupée), 1 ou 2 fois.
+    edits: [(PathBuf, Vec<u8>); DECKS],
     steps_src: [Option<(PathBuf, String, Instant)>; DECKS],
     /// Planificateur : fenêtre ouverte, durée (minutes), courbe, liste source.
     plan_open: bool,
@@ -618,6 +629,7 @@ impl Gui {
             code_wheel: 0.0,
             code_solo: None,
             capture_bars: 4,
+            edits: Default::default(),
             steps_src: Default::default(),
             plan_open: false,
             plan_minutes: 120.0,
@@ -783,6 +795,7 @@ impl Gui {
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
             mashup: c.mashup,
+            keys: c.keys.as_ref().map(|k| (k.deck, k.track.clone(), k.rec.as_ref().map(|r| (r.take.bars, r.take.notes())))),
             loop_size: c.loop_size,
             code: if c.screen || self.code_live.iter().any(|x| *x) {
                 (0..DECKS)
@@ -1988,7 +2001,7 @@ impl Gui {
                     Content::Track(t) => self.track_deck(ui, d, t, ds, s, acts),
                     Content::Set { name, versions, cursor, tracks, path, scenes, error } => {
                         let editing = self.editor.as_ref().is_some_and(|e| e.deck == d);
-                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d]), acts) {
+                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d]), s.keys.as_ref().filter(|k| k.0 == d).map(|k| (k.1.as_str(), k.2)), acts) {
                             Some(SetOpen::Code) if editing => self.editor = None,
                             Some(SetOpen::Code) => self.open_editor(d, path, name),
                             Some(SetOpen::Steps) => self.steps_open[d] = !self.steps_open[d],
@@ -2759,12 +2772,17 @@ impl Gui {
     }
 
     fn pads(&mut self, ui: &mut Ui, d: usize, t: &TrackSnap, ds: &DeckSnap, acts: &mut Acts) {
+        let secs = t.parts.as_deref().map(crate::edit::sections).unwrap_or_default();
+        if self.edits[d].0 != t.path || self.edits[d].1.len() != secs.len() {
+            self.edits[d] = (t.path.clone(), vec![1; secs.len()]);
+        }
         ui.horizontal(|ui| {
             for (m, label) in [
                 (PadMode::Hot, "HOT CUE"),
                 (PadMode::Loop, "LOOP"),
                 (PadMode::Roll, "ROLL"),
                 (PadMode::Fx, "FX"),
+                (PadMode::Edit, "EDIT"),
             ] {
                 if ui.add(pill(label, self.pads[d] == m, DECK[d])).clicked() {
                     self.pads[d] = m;
@@ -2790,6 +2808,34 @@ impl Gui {
                         } else {
                             DIM
                         }));
+                    }
+                    PadMode::Edit => {
+                        let amounts = self.edits[d].1.clone();
+                        let words: Vec<String> = amounts
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, k)| **k != 1)
+                            .flat_map(|(i, k)| [format!("{}", i + 1), if *k == 0 { "0".to_string() } else { format!("x{k}") }])
+                            .collect();
+                        let changed = !words.is_empty();
+                        if ui
+                            .add_enabled(changed, pill("CRÉER", changed, GREEN))
+                            .on_hover_text("Rend l'edit (en fond) en FLAC dans « Edits Platine », avec la même grille ; chargé sur ce deck s'il ne joue pas, sinon sur un deck libre")
+                            .clicked()
+                        {
+                            acts.op(move |c, sh| c.edit_track(d, &words.iter().map(String::as_str).collect::<Vec<_>>(), sh));
+                            self.edits[d].1.fill(1);
+                        }
+                        if ui.add(pill("COURT", false, DIM)).on_hover_text("Edit court : intro, breaks et outro ramenés à 8 mesures").clicked() {
+                            acts.op(move |c, sh| c.edit_track(d, &["court"], sh));
+                        }
+                        if ui.add(pill("LONG", false, DIM)).on_hover_text("Edit long (extended) : intro et outro doublées, pour mixer plus longtemps").clicked() {
+                            acts.op(move |c, sh| c.edit_track(d, &["long"], sh));
+                        }
+                        let total: u32 = secs.iter().map(|s| s.bars).sum();
+                        let bars: u32 = secs.iter().zip(&amounts).map(|(s, k)| s.bars * *k as u32).sum();
+                        let txt = if changed { format!("{total} → {bars} mes.") } else { format!("{total} mes.") };
+                        ui.label(RichText::new(txt).small().color(if changed { GREEN } else { DIM }));
                     }
                     PadMode::Fx => {
                         let mut amt = ds.fx.2;
@@ -2879,6 +2925,38 @@ impl Gui {
                                 acts.op(move |c, sh| c.roll(d, b, sh));
                             }
                         }
+                        PadMode::Edit => match secs.get(i) {
+                            Some(s) => {
+                                use crate::structure::Part;
+                                let k = self.edits[d].1[i];
+                                let color = match s.part {
+                                    Part::Intro | Part::Outro => TEAL,
+                                    Part::Main => BLUE,
+                                    Part::Break => VIOLET,
+                                    Part::Drop => ORANGE,
+                                };
+                                let what = match k {
+                                    0 => "✕ coupé".to_string(),
+                                    k => format!("×{k}"),
+                                };
+                                let label = format!("{}  {} · {what}\nm.{}–{} ({})", i + 1, s.part.label(), s.bar + 1, s.bar + s.bars, s.bars);
+                                let r = pad_button(ui, pad, &label, if k == 0 { RED } else { color }, k == 2);
+                                if r.clicked() {
+                                    self.edits[d].1[i] = match k {
+                                        1 => 2,
+                                        2 => 0,
+                                        _ => 1,
+                                    };
+                                } else if r.secondary_clicked() {
+                                    self.edits[d].1[i] = 1;
+                                }
+                                r.on_hover_text("Clic : ×1 → ×2 → coupée · clic droit : ×1 · puis CRÉER");
+                            }
+                            None => {
+                                let more = if i == 7 && secs.len() > 8 { format!("+{} (`edit {}`)", secs.len() - 7, deck_letter(d).to_ascii_lowercase()) } else { String::new() };
+                                pad_button(ui, pad, &more, PAD_OFF, false);
+                            }
+                        },
                         PadMode::Fx => {
                             let fx = ds.fx.0;
                             let (label, on, color) = match i {
@@ -4866,6 +4944,7 @@ fn set_deck(
     (scenes, current): (&[String], Option<&str>),
     error: Option<&str>,
     (editing, stepping, live): (bool, bool, bool),
+    keys: Option<(&str, Option<(u32, usize)>)>,
     acts: &mut Acts,
 ) -> Option<SetOpen> {
     let mut open = None;
@@ -4907,6 +4986,27 @@ fn set_deck(
             .clicked()
         {
             open = Some(SetOpen::Live);
+        }
+        // Clavier MIDI : arme la piste `lead` (créée au besoin), puis enregistre une boucle.
+        let l = deck_letter(d).to_ascii_lowercase();
+        let (label, color) = match keys {
+            Some((_, Some((b, n)))) => (format!("● REC {b}m · {n}"), RED),
+            Some((t, None)) => (format!("♫ {t}"), BLUE),
+            None => ("♫ CLAVIER".to_string(), BLUE),
+        };
+        let r = ui.add(pill(&label, keys.is_some(), color)).on_hover_text(match keys {
+            None => "Ton clavier MIDI joue ce set : clic pour armer la piste `lead` (créée au besoin, `clavier a basse saw` pour une autre)",
+            Some((_, None)) => "Clic : enregistre une boucle de 4 mesures (écrite dans le set à chaque tour) · clic droit : clavier off",
+            Some(_) => "Clic : fin de l'enregistrement · `clavier efface` : oublie la prise · clic droit : clavier off",
+        });
+        if r.clicked() {
+            acts.cmd(match keys {
+                None => format!("clavier {l} lead"),
+                Some((_, None)) => "clavier rec 4".to_string(),
+                Some(_) => "clavier rec off".to_string(),
+            });
+        } else if r.secondary_clicked() {
+            acts.cmd("clavier off");
         }
     });
     if let Some(e) = error {
@@ -5332,7 +5432,7 @@ mod tests {
         for t in [Tab::Tracks, Tab::Spotify, Tab::Achats, Tab::Requests, Tab::Sampler] {
             assert!(Tab::from_key(t.key()) == t);
         }
-        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx] {
+        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx, PadMode::Edit] {
             assert!(PadMode::from_key(m.key()) == m);
         }
         assert!(Tab::from_key("n'importe quoi") == Tab::Tracks);

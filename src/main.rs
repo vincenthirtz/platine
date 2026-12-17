@@ -3,8 +3,10 @@
 mod achats;
 mod analysis;
 mod bilan;
+mod clavier;
 mod demandes;
 mod dsp;
+mod edit;
 mod engine;
 mod gui;
 mod key;
@@ -13,6 +15,7 @@ mod library;
 mod link;
 mod live;
 mod media;
+mod mixcode;
 mod midi;
 mod now;
 mod pattern;
@@ -224,6 +227,65 @@ fn cmd_stems(args: &[String]) -> Result<(), String> {
 
 /// `platine transcris morceau.flac [--mesure 33] [--mesures 4] [--dossier sets]` : la batterie et la
 /// basse d'une phrase (par défaut le début du premier drop) écrites en set .dj.
+fn cmd_edit(args: &[String]) -> Result<(), String> {
+    let usage = "usage : platine edit <fichier> [long|court|intro x2|break 0|3 16|1-16 17-96…] [--dossier <dossier>]  (sans rien : ses sections)";
+    let (mut file, mut words, mut dir, mut it) = (None, Vec::new(), None, args.iter());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--dossier" | "--out" => dir = Some(PathBuf::from(it.next().ok_or(usage)?)),
+            _ if file.is_none() => file = Some(PathBuf::from(a)),
+            _ => words.push(a.as_str()),
+        }
+    }
+    let file = file.ok_or(usage)?;
+    let file = std::fs::canonicalize(&file).map_err(|_| format!("fichier introuvable : {}", file.display()))?;
+    let (audio, meta, _) = media::open(&file)?;
+    let parts = structure::analyse(&media::wave(&audio), &meta, audio.secs());
+    let secs = edit::sections(&parts);
+    let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    if words.is_empty() {
+        println!("« {name} » — {:.1} bpm, {} mesures :", meta.bpm, parts.bars);
+        for l in edit::listing(&secs) {
+            println!("  {l}");
+        }
+        println!("\n{usage}");
+        return Ok(());
+    }
+    let plan = edit::plan(&words, &parts)?;
+    let what: String = remix::file_safe(&plan.what.replace('×', "x")).chars().take(40).collect();
+    let dir = dir.or_else(|| library::default_root().map(|r| r.join("Edits Platine"))).unwrap_or_else(|| PathBuf::from("."));
+    let out = dir.join(format!("{} (edit {what}).flac", remix::file_safe(&name)));
+    let len = edit::write(&audio, &meta, &plan, parts.bars, &out)?;
+    println!("{} : {} mesures au lieu de {} ({:.0} s au lieu de {:.0} s)", plan.what, plan.bars(), parts.bars, len, audio.secs());
+    println!("→ {}", out.display());
+    Ok(())
+}
+
+fn cmd_script(args: &[String]) -> Result<(), String> {
+    let usage = "usage : platine script <fichier.mix> [-o sortie.wav] [--sr 48000]";
+    let (mut file, mut out, mut sr, mut it) = (None, None, 48_000u32, args.iter());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "-o" | "--out" => out = Some(PathBuf::from(it.next().ok_or(usage)?)),
+            "--sr" => sr = it.next().and_then(|x| x.parse().ok()).filter(|x| (8000..=192_000).contains(x)).ok_or(usage)?,
+            _ if file.is_none() => file = Some(PathBuf::from(a)),
+            _ => return Err(usage.into()),
+        }
+    }
+    let file = file.ok_or(usage)?;
+    let src = std::fs::read_to_string(&file).map_err(|e| format!("{} : {e}", file.display()))?;
+    let out = out.unwrap_or_else(|| file.with_extension("rendu.wav"));
+    eprintln!("rendu de {} ({sr} Hz, WAV 24 bits)…", file.display());
+    let r = mixcode::render(&src, &out, sr, |p| eprint!("\r  {:3.0} %", p * 100.0))?;
+    eprintln!("\r  100 %");
+    for m in &r.missing {
+        eprintln!("  ⚠ {m}");
+    }
+    println!("{} geste(s), {:.0} s, crête {:.1} dB", r.steps, r.secs, r.peak_db);
+    println!("→ {}", out.display());
+    Ok(())
+}
+
 fn cmd_transcribe(args: &[String]) -> Result<(), String> {
     let usage = "usage : platine transcris <fichier> [--mesure N] [--mesures 4] [--dossier <dossier>]";
     let (mut file, mut bar, mut bars, mut dir, mut it) = (None, None, 4u32, None, args.iter());
@@ -255,7 +317,7 @@ fn cmd_transcribe(args: &[String]) -> Result<(), String> {
             (b / bars * bars) as f64 * 4.0
         }
     };
-    let t = remix::transcribe(&meta, &st, audio.sr, start, bars, meta.tonality());
+    let t = remix::transcribe(&meta, &audio, &st, start, bars, meta.tonality());
     let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let first_bar = (start / 4.0).round() as i64 + 1;
     let src = remix::to_dj(&t, &remix::DjInfo { name: &name, deck: 'A', first_bar, bpm: meta.bpm, rot: 0 });
@@ -348,7 +410,9 @@ Platine — DJ live coding
   platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
   platine analyse <dossier> [--force]  pré-analyse tes morceaux (tempo, tonalité, gain) : rien à attendre en soirée
   platine stems <fichier> [--wav <dossier>]  sépare un morceau en voix, batterie, basse, mélodie (gardé pour le live) ; --wav les écrit en WAV
-  platine transcris <fichier> [--mesure N] [--mesures 4] [--dossier D]  batterie et basse d'une phrase (le premier drop par défaut) écrites en set .dj
+  platine transcris <fichier> [--mesure N] [--mesures 4] [--dossier D]  batterie, basse, accords, mélodie et chant d'une phrase (le premier drop par défaut) écrits en set .dj
+  platine edit <fichier> [long|court|intro x2|break 0…] [--dossier D]  edit DJ en FLAC, même grille (sans rien : ses sections)
+  platine script <f.mix> [-o out.wav] [--sr 48000]  rejoue un mix écrit en code (`script on`, `rec on`) en WAV 24 bits
   platine devices                       liste les sorties et les entrées audio
   platine midi                          liste les ports MIDI (numéro ou morceau de nom)
   platine spotify login <client-id>     connecte Platine à ton compte Spotify (titres seulement, jamais le son)
@@ -379,6 +443,8 @@ fn main() {
         Some("spotify") => cmd_spotify(&args[1..]),
         Some("stems") => cmd_stems(&args[1..]),
         Some("transcris" | "transcribe") => cmd_transcribe(&args[1..]),
+        Some("edit") => cmd_edit(&args[1..]),
+        Some("script") => cmd_script(&args[1..]),
         Some(p) if p.ends_with(".dj") || media::is_media(Path::new(p)) => cmd_live(&args),
         Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
     };

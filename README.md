@@ -514,22 +514,57 @@ Les pads capturés sont gardés dans `%LOCALAPPDATA%\platine\pads\capture N.wav`
 
 Ce que fait Platine : SYNC sur les deux decks, KEYLOCK sur la voix, transposition de la voix (±2 demi-tons) vers la tonalité de l'instru quand ça sonne mieux, voix seule d'un côté, instru de l'autre. Si un seul deck joue, l'autre démarre sur sa prochaine phrase de 16 temps, et la voix est calée sur l'entrée du chant (première mesure où la voix est vraiment là). Le crossfader passe au centre.
 
-**Du morceau au code** : Platine écoute la batterie et la basse d'une phrase et les écrit en set `.dj`, que tu modifies ensuite en direct.
+**Du morceau au code** : Platine écoute la batterie, la basse, les accords, la mélodie et le chant d'une phrase et les écrit en set `.dj`, que tu modifies ensuite en direct.
 
 | | |
 |---|---|
 | **→ CODE** sous les stems d'un deck, ou `transcris a` | la phrase de 4 mesures en cours (`transcris a 8` : 8 mesures) devient « *morceau* (transcrit).dj », chargé sur un deck libre et calé sur le morceau |
-| `stem a batterie off` · `stem a basse off` | le code prend le relais du groove d'origine ; la voix et la mélodie continuent |
+| `stem a batterie off` · `basse` · `melodie` · `voix` | le code prend le relais de cette couche du morceau ; les autres continuent |
 
 ```powershell
 platine transcris "D:\Musique\morceau.flac"                       # le premier drop
 platine transcris "D:\Musique\morceau.flac" --mesure 33 --mesures 8 --dossier mes-sets
 ```
 
-Le fichier contient quatre pistes : `kick`, `clap`, `hats` et `bass` (une basse `saw` avec ses notes, ramenées dans la gamme du morceau). Un motif qui se répète est écrit une seule fois, sinon les mesures sont alternées avec `<[…] […]>`. Le set démarre aligné sur le morceau : la phrase transcrite tombe en même temps que celle qui joue.
+Le fichier contient jusqu'à sept pistes :
 
-- **C'est une esquisse, pas une partition** : la grosse caisse et la basse sont en général justes. Les lignes `clap` et `hats` ramassent aussi les autres percussions (congas, shaker, clave). Une note de basse peut tomber un pas trop tôt ou manquer. Le code est fait pour être retouché : clic sur un pas dans ◉ DIRECT.
-- La qualité dépend des stems (voir plus haut), et la transcription d'une phrase prend moins d'une seconde une fois les stems prêts.
+| Piste | Ce qu'elle joue |
+|---|---|
+| `kick`, `clap`, `hats` | la batterie, lue dans le stem batterie |
+| `bass` | une basse `saw` avec ses notes, ramenées dans la gamme du morceau |
+| `chords` | deux accords par mesure (majeur, mineur, 7, maj7, min7), nommés comme dans le langage : `<[a3'min f3'maj] [c3'maj g3'maj]>`, sur un `supersaw` doux |
+| `lead` | la ligne la plus aiguë de la mélodie (stem mélodie), en `square` |
+| `chant` | la ligne du chant (stem voix), en `tri`, notes tenues avec `_` |
+
+Un motif qui se répète est écrit une seule fois, sinon les mesures sont alternées avec `<[…] […]>`. Le set démarre aligné sur le morceau : la phrase transcrite tombe en même temps que celle qui joue. Une piste où rien n'est entendu reste en commentaire (`// lead : rien entendu`). Avec la touche KEY SYNC, la transcription suit la transposition du deck.
+
+- **C'est une esquisse, pas une partition** : la grosse caisse et la basse sont en général justes. Les lignes `clap` et `hats` ramassent aussi les autres percussions (congas, shaker, clave). Une note de basse peut tomber un pas trop tôt ou manquer.
+- **Accords** : la couleur générale est souvent juste (la fondamentale suit la basse), mais un accord suspendu ou enrichi devient l'accord simple le plus proche, et un pad peut être pris pour une septième.
+- **Mélodie et chant** : ils ne sont trouvés que sur une ligne claire (un lead qui se détache, une voix seule). Sur un mix dense, ou si la mélodie est faite d'accords, la piste reste vide plutôt que d'inventer des notes.
+- Le code est fait pour être retouché : clic sur un pas dans ◉ DIRECT. La qualité dépend des stems (voir plus haut), et la transcription d'une phrase prend moins d'une seconde une fois les stems prêts.
+
+### Edits de morceaux
+
+Un edit DJ refait la forme d'un morceau sans toucher au son : une intro deux fois plus longue pour mixer tranquille, un break coupé pour garder l'énergie, une version courte. Platine découpe le morceau en sections (celles de [la structure](#structure-des-morceaux)), les recolle sur la grille, et écrit un FLAC qui garde le même tempo, la même grille et la même tonalité (il se recharge sans réanalyse).
+
+| | |
+|---|---|
+| onglet **EDIT** des pads d'un deck | une case par section (intro, corps, break, drop, outro), avec ses mesures. Clic : ×1 → ×2 → coupée ; clic droit : remise à ×1. **CRÉER** écrit l'edit ; **LONG** et **COURT** en un clic |
+| `edit a` | les sections du morceau de A, numérotées |
+| `edit a long` | intro et outro doublées (plus de temps pour mixer) |
+| `edit a court` | version radio : intro, breaks et outro ramenés à 8 mesures au plus |
+| `edit a intro x2` · `edit a break 0` · `edit a break2 x2` | une section répétée (×2 à ×8), coupée (`0`, `coupe`, `sans`), par nom ou par numéro |
+| `edit a intro 8` · `edit a 3 16` | une section ramenée à 8 (ou 16) mesures |
+| `edit a 1-16 1-16 17-96` | les mesures dans l'ordre de ton choix |
+
+```powershell
+platine edit "D:\Musique\morceau.flac"                 # ses sections
+platine edit "D:\Musique\morceau.flac" long --dossier D:\Edits
+```
+
+L'edit va dans « Edits Platine » de ton dossier de musique (`--dossier` pour un autre), nommé « *morceau* (edit intro x2).flac », et se charge sur le deck qui l'a demandé s'il ne joue pas, sinon sur un deck libre. Les coupes tombent sur les temps, avec un fondu de 8 ms placé juste avant la coupe : le premier temps de la section suivante garde son attaque. Une intro ou un break raccourcis gardent leur fin (la montée vers le drop).
+
+- Les sections viennent de l'analyse de la structure : si elle s'est trompée (un morceau sans vraies ruptures), utilise les mesures (`edit a 1-16 …`).
 
 ### Effets rythmiques et pads
 
@@ -764,6 +799,24 @@ map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à 
 
 Platine envoie un Note On sur la note et le canal du bouton : vélocité 127 pour allumer, 0 pour éteindre. C'est la convention de la plupart des contrôleurs. Certains (pads multicolores, LED sur d'autres notes) en demandent une autre : ils resteront éteints. En quittant, Platine éteint tout.
 
+### Jouer au clavier MIDI
+
+Un clavier MIDI (ou les touches libres de ton contrôleur) joue une piste du set `.dj` en direct, avec le son de la piste. Ce que tu joues peut s'écrire dans le code, quantifié, comme une boucle de looper.
+
+| | |
+|---|---|
+| `clavier a lead` · `clavier a lead saw` | le clavier joue la piste `lead` du set de A ; elle est créée si elle n'existe pas (`pluck` par défaut, ou le synthé de ton choix). Une piste de batterie (`kick`) joue son son sur toutes les touches |
+| `clavier rec` · `clavier rec 8` | boucle de 4 (ou 8) mesures, à partir de la mesure suivante : à chaque tour, ce que tu as joué est écrit dans le motif de la piste, au 16e près |
+| `clavier rec off` | fin de l'enregistrement : la dernière prise reste dans le code |
+| `clavier efface` | annule la prise : le motif d'avant revient |
+| `clavier port 1` | choisit l'entrée MIDI quand plusieurs sont branchées (`clavier` les liste) |
+| `clavier off` | désarme le clavier |
+| pastille **♫ CLAVIER** d'un deck `.dj` | clic : arme la piste `lead` · reclic : `rec 4` · pendant l'enregistrement « ● REC 4m · N » : clic pour arrêter · clic droit : désarmer |
+
+Les notes tenues s'écrivent avec `_`, les accords avec `[c4,e4,g4]` ; une note qui déborde sur la mesure suivante y est renommée. La vélocité règle le volume de chaque note. Comme toute modification du set, la prise est dans l'historique (`back`).
+
+- Le clavier n'est pas un piano de concert : la latence est celle de la carte son (souvent 10 à 20 ms), et une note jouée juste avant le temps est rangée sur ce temps.
+
 ### Avec Rekordbox, Traktor, Serato, Ableton… (Ableton Link)
 
 ```powershell
@@ -849,6 +902,39 @@ Un chapitre commence quand le morceau s'entend dans la salle, avec les mêmes r�
 - **Source texte d'OBS** : le fichier `%LOCALAPPDATA%\platine\en-cours.txt` contient « ♪ Artiste - Titre ».
 
 La page ne fait que lire : elle ne peut rien commander. Avec `now lan`, n'importe qui sur le même réseau peut la voir ; garde `now on` (ce PC seul) sur un Wi-Fi public.
+
+### Le mix devient du code
+
+Pendant que tu mixes, Platine écrit la soirée dans un script `.mix` lisible : une ligne par geste, à la milliseconde (chargement, play, faders, EQ, filtres, effets, stems, transitions, pilote automatique, modifications des sets `.dj`, notes jouées au clavier). Après la soirée, tu corriges une ligne ratée (une EQ oubliée, une entrée trop tôt), tu en supprimes une, et Platine rejoue le script hors-ligne pour refaire le mix en WAV 24 bits, sans repasser la soirée.
+
+```text
+0:00.000  tempo 124 0
+0:00.000  charge a "D:\mix\Morceau.flac"  gain 1.12 keylock on
+0:00.000  a cue 31.25 play
+1:02.437  xf 0.5 8
+1:05.020  b eq 0 0
+1:30.512  code c "D:\mix\sets\monset.dj"
+          | bpm 124
+          | kick "bd*4"
+```
+
+| | |
+|---|---|
+| `rec on` | écrit aussi le script, à côté du WAV (« Set … .mix ») ; `rec off` le ferme |
+| `script on` · `script on D:\Sets\samedi.mix` | le script seul, sans enregistrer le son |
+| `script off` · `script` | ferme le script / montre ses derniers gestes |
+| `script rendu` · `script rendu D:\Sets\samedi.mix` | rejoue le dernier script (ou un autre) en « … .rendu.wav », en fond |
+
+```powershell
+platine script "D:\Sets\samedi.mix"                       # → samedi.rendu.wav
+platine script "D:\Sets\samedi.mix" -o mix.wav --sr 44100
+```
+
+Le script commence par l'état de la console au moment où il démarre (morceaux, positions, volumes, EQ, crossfader, pads) : pris en cours de soirée, il se rejoue quand même. Il est écrit toutes les 20 secondes, rien ne se perd si Platine s'arrête.
+
+- **Ce qui ne se rejoue pas** : l'entrée audio (platine vinyle, micro), Ableton Link et une horloge MIDI externe ne sont pas dans le script. Les pads rejouent leur son d'après sa source (fichier, boucle) : un pad capturé puis remplacé rejoue le dernier son.
+- Le rendu suit le moteur au bloc près (5 ms) : à l'oreille c'est le même mix, mais pas un fichier identique à l'enregistrement.
+- Il faut que les morceaux soient toujours au même endroit sur le disque ; un fichier manquant est signalé (« ⚠ ») et le reste du mix est rendu.
 
 ### Demandes du public
 
@@ -1090,7 +1176,10 @@ src/
   publier.rs  mix prêt à publier : silences coupés, sonie, limiteur à anticipation, dither, FLAC (flacenc)
   stems.rs    stems : HT-Demucs par ONNX Runtime (moteur téléchargé et vérifié au premier usage, chargé dynamiquement), file de préparation, cache FLAC
   vj.rs       visuels de l'écran public : palettes d'ambiance, tunnel, étoiles, flash de drop, code du set en action (pistes, pas joués, lignes modifiées)
-  remix.rs    remix : capture de boucles et mashup (rendu depuis le fichier et ses stems), transcription batterie et basse (bandes, attaques, YIN) écrite en set .dj
+  remix.rs    remix : capture de boucles et mashup (rendu depuis le fichier et ses stems), transcription batterie, basse, accords (chroma), mélodie et chant (YIN) écrite en set .dj
+  edit.rs     edits DJ : sections, plan (long, court, ×2, coupé, mesures), recollage sur la grille avec fondu avant la coupe, FLAC avec sa grille
+  clavier.rs  clavier MIDI : prises quantifiées, notes tenues et accords, motifs .dj
+  mixcode.rs  le mix devient du code : gestes ↔ texte, journal de la soirée (.mix), rendu hors-ligne dans le moteur
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL

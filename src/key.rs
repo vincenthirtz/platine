@@ -140,6 +140,35 @@ const MINOR: [f64; 12] = [6.33, 2.68, 3.52, 5.38, 2.60, 3.53, 2.54, 4.75, 3.98, 
 
 /// Tonalité d'un signal mono à `sr` Hz ; `None` si silence ou pas de contenu tonal.
 pub fn detect(mono: &[f32], sr: f32) -> Option<Key> {
+    let chroma = chroma(mono, sr)?;
+    let mean = chroma.iter().sum::<f64>() / 12.0;
+    let sd = (chroma.iter().map(|&c| (c - mean).powi(2)).sum::<f64>() / 12.0).sqrt();
+    if sd / mean < MIN_CV {
+        return None;
+    }
+
+    // Corrélation avec les 24 profils.
+    let mut scores: Vec<(f64, u8, bool)> = Vec::with_capacity(24);
+    for minor in [false, true] {
+        let prof = if minor { &MINOR } else { &MAJOR };
+        for t in 0..12u8 {
+            let rot: [f64; 12] = std::array::from_fn(|i| chroma[(usize::from(t) + i) % 12]);
+            scores.push((pearson(&rot, prof), t, minor));
+        }
+    }
+    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
+    let (r1, tonic, minor) = scores[0];
+    let r2 = scores[1].0;
+    if r1.is_nan() || r1 < MIN_R {
+        return None;
+    }
+    let confidence = (r1.clamp(0.0, 1.0) * ((r1 - r2) / 0.1).clamp(0.0, 1.0).sqrt()) as f32;
+    Some(Key { tonic, minor, confidence })
+}
+
+/// Chromagramme d'un signal mono (énergie des 12 classes de hauteur, C = 0), corrigé de
+/// l'accordage ; `None` si silence.
+pub fn chroma(mono: &[f32], sr: f32) -> Option<[f64; 12]> {
     let sr = f64::from(sr);
     if !(sr.is_finite() && sr >= 1000.0) {
         return None;
@@ -215,28 +244,7 @@ pub fn detect(mono: &[f32], sr: f32) -> Option<Key> {
     if !mean.is_finite() || mean <= 1e-12 {
         return None;
     }
-    let sd = (chroma.iter().map(|&c| (c - mean).powi(2)).sum::<f64>() / 12.0).sqrt();
-    if sd / mean < MIN_CV {
-        return None;
-    }
-
-    // Corrélation avec les 24 profils.
-    let mut scores: Vec<(f64, u8, bool)> = Vec::with_capacity(24);
-    for minor in [false, true] {
-        let prof = if minor { &MINOR } else { &MAJOR };
-        for t in 0..12u8 {
-            let rot: [f64; 12] = std::array::from_fn(|i| chroma[(usize::from(t) + i) % 12]);
-            scores.push((pearson(&rot, prof), t, minor));
-        }
-    }
-    scores.sort_by(|a, b| b.0.total_cmp(&a.0));
-    let (r1, tonic, minor) = scores[0];
-    let r2 = scores[1].0;
-    if r1.is_nan() || r1 < MIN_R {
-        return None;
-    }
-    let confidence = (r1.clamp(0.0, 1.0) * ((r1 - r2) / 0.1).clamp(0.0, 1.0).sqrt()) as f32;
-    Some(Key { tonic, minor, confidence })
+    Some(chroma)
 }
 
 /// Corrélation de Pearson entre deux vecteurs de 12 valeurs.

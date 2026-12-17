@@ -78,6 +78,9 @@ pub enum Cmd {
     PadLoad { n: usize, audio: Option<Arc<crate::media::Audio>>, bars: f32 },
     /// Déclenche un pad (le relance s'il joue déjà ; une boucle : la lance ou l'arrête).
     Pad(usize),
+    /// Clavier : la note `value` jouée tout de suite sur la piste `slot` (deck × MAX_TRACKS + piste),
+    /// tenue jusqu'au même message avec `value: None` (touche relâchée).
+    Live { slot: usize, key: u8, value: Option<Value>, vel: f32 },
     /// Sampler : enregistre le master (sans les pads) dans `buf` pendant `bars` mesures à partir de
     /// la prochaine, puis le rend par une notice. Le tampon est alloué par l'appelant.
     Capture { pad: usize, bars: f32, buf: Vec<f32> },
@@ -1105,6 +1108,26 @@ impl Engine {
             }
             Cmd::Pad(_) => {}
             Cmd::PadVol(v) => self.pad_vol = v.clamp(0.0, 2.0),
+            Cmd::Live { slot, key, value: Some(v), vel } => {
+                // Une note de synthé tient jusqu'au relâché ; un son de batterie joue sa durée.
+                let synth = matches!(v, Value::Note(_));
+                let before = self.age;
+                self.trigger(slot, Event { t: 0.0, dur: if synth { 64.0 } else { 0.25 }, v }, self.cur);
+                let age = self.age;
+                if age != before
+                    && let Some(voice) = self.voices.iter_mut().find(|x| x.active && x.age == age)
+                {
+                    voice.velocity(vel);
+                    if synth {
+                        voice.held = key as i16;
+                    }
+                }
+            }
+            Cmd::Live { slot, key, value: None, .. } => {
+                for v in self.voices.iter_mut().filter(|v| v.active && v.track == slot && v.held == key as i16) {
+                    v.release();
+                }
+            }
             Cmd::MasterFx { slot, on, amt, beats } => {
                 if let Some(u) = self.mfx.get_mut(slot) {
                     u.on = on;
@@ -2410,6 +2433,24 @@ mod tests {
         run(&mut e, 0.2);
         assert_eq!(shared.pads_on.load(SeqCst) & 4, 0, "arrêtée");
         assert_eq!(e.pad_pos[2], -1.0);
+    }
+
+    /// Clavier : une note tenue sonne tant que la touche est enfoncée, et s'éteint au relâché.
+    #[test]
+    fn note_tenue_au_clavier() {
+        let (mut e, _) = engine("bpm 120\nlead saw \"~\" att 0.005 sus 0.8 rel 0.05\n");
+        e.handle(Cmd::Play(true));
+        run(&mut e, 0.1);
+        assert!(energy(&mut e, 0.2) < 1e-6, "rien ne joue");
+        e.handle(Cmd::Live { slot: 0, key: 60, value: Some(Value::Note(60.0)), vel: 1.0 });
+        run(&mut e, 0.5);
+        let held = energy(&mut e, 0.5);
+        assert!(held > 1.0, "la note tient : {held}");
+        e.handle(Cmd::Live { slot: 0, key: 61, value: None, vel: 0.0 });
+        assert!(energy(&mut e, 0.5) > 0.5 * held, "une autre touche relâchée ne l'arrête pas");
+        e.handle(Cmd::Live { slot: 0, key: 60, value: None, vel: 0.0 });
+        run(&mut e, 0.2);
+        assert!(energy(&mut e, 0.3) < 1e-4, "relâchée : elle s'éteint");
     }
 
     #[test]

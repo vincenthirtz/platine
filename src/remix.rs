@@ -116,6 +116,24 @@ pub struct Transcript {
     pub hats: Vec<bool>,
     /// Basse : None = silence ; Some((note MIDI, nouvelle note)).
     pub bass: Vec<Option<(i32, bool)>>,
+    /// Mélodie principale, comme la basse.
+    pub lead: Vec<Option<(i32, bool)>>,
+    /// La voix, note par note (la mélodie chantée).
+    pub voice: Vec<Option<(i32, bool)>>,
+    /// Accords : un par demi-mesure (None : rien de net).
+    pub chords: Vec<Option<Chord>>,
+}
+
+impl Transcript {
+    /// Tout transposé de `semis` demi-tons (le deck joue transposé : on écrit ce qu'on entend).
+    pub fn transpose(&mut self, semis: i32) {
+        for n in self.bass.iter_mut().chain(self.lead.iter_mut()).chain(self.voice.iter_mut()).flatten() {
+            n.0 += semis;
+        }
+        for c in self.chords.iter_mut().flatten() {
+            c.root = (c.root + semis).rem_euclid(12);
+        }
+    }
 }
 
 /// Passe-bas à un pôle, appliqué `passes` fois.
@@ -253,7 +271,8 @@ fn snap_to_key(midi: f32, key: Option<Key>) -> i32 {
 }
 
 /// Transcrit la batterie et la basse de `bars` mesures à partir du temps `start` (grille du morceau).
-pub fn transcribe(meta: &Meta, stems: &Stems, sr: f32, start: f64, bars: u32, key: Option<Key>) -> Transcript {
+pub fn transcribe(meta: &Meta, audio: &Audio, stems: &Stems, start: f64, bars: u32, key: Option<Key>) -> Transcript {
+    let sr = audio.sr;
     let n = bars as usize * 16;
     let t0 = meta.secs_at(start) - 0.1;
     let t1 = meta.secs_at(start + bars as f64 * 4.0) + 0.2;
@@ -294,37 +313,117 @@ pub fn transcribe(meta: &Meta, stems: &Stems, sr: f32, start: f64, bars: u32, ke
     unleak(&mut sh2, &sm, &snare);
     let hats = pattern_hits(&sh2, b, 0.003);
 
-    // Basse : niveau par pas ; une note commence quand le son revient ou remonte nettement, et sa
-    // hauteur est mesurée par YIN de 40 ms après l'attaque (le kick qui bave s'est éteint) à 220 ms, sur un signal ramené à ~2,4 kHz :
-    // le « pompage » d'un sidechain sous le kick ne la fausse plus.
-    let bass_sig = mono(&stems.data[2]);
-    let dn = (sr / 2400.0).round().max(1.0) as usize;
+    // Basse et mélodie : des lignes de notes (voir `notes`). La mélodie est le reste du morceau
+    // (morceau − voix − batterie − basse), comme pour le lecteur.
+    let bass = notes(&mono(&stems.data[2]), sr, &at, n, &BASS, key);
+    let melody = melody_mono(audio, stems, t0, t1);
+    let lead = notes(&melody, sr, &at, n, &LEAD, key);
+    let voice = notes(&mono(&stems.data[0]), sr, &at, n, &VOICE, key);
+    // Accords : un par demi-mesure, sur la mélodie, la note de basse aidant à trouver la fondamentale.
+    let total = melody.len();
+    let seg = |h: usize| -> &[f32] {
+        let a = (at(h * 8).max(0) as usize).min(total);
+        let b = (at(h * 8 + 8).max(0) as usize).min(total);
+        &melody[a..b.max(a)]
+    };
+    let halves = bars as usize * 2;
+    let lv: Vec<f32> = (0..halves).map(|h| rms(seg(h), 0, seg(h).len() as isize)).collect();
+    let max_lv = lv.iter().copied().fold(0.0f32, f32::max);
+    let chords = (0..halves)
+        .map(|h| {
+            if lv[h] < (0.15 * max_lv).max(0.003) {
+                return None;
+            }
+            let root = most_common(bass[h * 8..h * 8 + 8].iter().flatten().map(|x| x.0.rem_euclid(12)));
+            chord_of(&crate::key::chroma(seg(h), sr)?, root, key)
+        })
+        .collect();
+    Transcript { bars, kick, snare, hats, bass, lead, voice, chords }
+}
+
+/// La note la plus fréquente.
+fn most_common(it: impl Iterator<Item = i32>) -> Option<i32> {
+    let mut c = [0usize; 12];
+    for x in it {
+        c[x.rem_euclid(12) as usize] += 1;
+    }
+    let (k, &m) = c.iter().enumerate().max_by_key(|(_, v)| **v)?;
+    (m > 0).then_some(k as i32)
+}
+
+/// La mélodie (morceau − voix − batterie − basse), en mono, de `t0` à `t1` secondes.
+fn melody_mono(audio: &Audio, stems: &Stems, t0: f64, t1: f64) -> Vec<f32> {
+    let n = audio.frames().min(stems.data[0].len() / 2);
+    let a = ((t0.max(0.0) * audio.sr as f64) as usize).min(n);
+    let b = ((t1.max(0.0) * audio.sr as f64) as usize).min(n);
+    (a..b)
+        .map(|f| {
+            let mut y = 0.0;
+            for c in [2 * f, 2 * f + 1] {
+                y += audio.data[c] - stems.data.iter().map(|s| s[c] as f32 / 32768.0).sum::<f32>();
+            }
+            y / 2.0
+        })
+        .collect()
+}
+
+/// Réglages d'une ligne de notes.
+struct Line {
+    /// Passe-bas avant tout (Hz) et fréquence de travail de YIN.
+    lp: f32,
+    work_sr: f32,
+    fmin: f32,
+    fmax: f32,
+    /// Notes MIDI ramenées dans cette plage (à l'octave près).
+    lo: i32,
+    hi: i32,
+    /// Début de la mesure de hauteur après l'attaque (le kick qui bave s'est éteint).
+    skip_ms: f32,
+    /// Apériodicité maximale : au-delà, ce n'est pas une note (un accord, un bruit).
+    max_ap: f32,
+    /// Une hauteur qui change sans que le son retombe commence une note (voix, lead liés) ; pas pour
+    /// la basse, dont la fin de note qui s'éteint donnerait de fausses notes.
+    split: bool,
+}
+
+const BASS: Line = Line { lp: 400.0, work_sr: 2400.0, fmin: 38.0, fmax: 320.0, lo: 24, hi: 55, skip_ms: 40.0, max_ap: 0.25, split: false };
+const LEAD: Line = Line { lp: 2500.0, work_sr: 8000.0, fmin: 140.0, fmax: 1200.0, lo: 55, hi: 84, skip_ms: 25.0, max_ap: 0.2, split: true };
+const VOICE: Line = Line { lp: 1500.0, work_sr: 6000.0, fmin: 80.0, fmax: 1000.0, lo: 55, hi: 84, skip_ms: 30.0, max_ap: 0.3, split: true };
+
+/// Une ligne de notes : niveau par pas ; une note commence quand le son revient ou remonte
+/// nettement, et sa hauteur est mesurée par YIN de `skip_ms` après l'attaque à 220 ms, sur un
+/// signal sous-échantillonné (le « pompage » d'un sidechain sous le kick ne la fausse plus).
+/// Une hauteur douteuse (accord, bruit) donne un silence.
+fn notes(sig: &[f32], sr: f32, at: &dyn Fn(usize) -> isize, n: usize, cfg: &Line, key: Option<Key>) -> Vec<Option<(i32, bool)>> {
+    let dn = (sr / cfg.work_sr).round().max(1.0) as usize;
     let srd = sr / dn as f32;
-    let low_b = lowpass(&bass_sig, sr, 400.0, 2);
-    let down: Vec<f32> = low_b.chunks(dn).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
+    let low = lowpass(sig, sr, cfg.lp, 2);
+    let down: Vec<f32> = low.chunks(dn).map(|c| c.iter().sum::<f32>() / c.len() as f32).collect();
     let step_len = at(1) - at(0);
-    let lv: Vec<f32> = (0..n).map(|i| rms(&low_b, at(i), at(i) + step_len)).collect();
-    let eb = envelope(&low_b, sr, 8.0);
+    let lv: Vec<f32> = (0..n).map(|i| rms(&low, at(i), at(i) + step_len)).collect();
+    let env = envelope(&low, sr, 8.0);
     let max_lv = lv.iter().copied().fold(0.0f32, f32::max);
     let active: Vec<bool> = lv.iter().map(|l| max_lv >= 0.003 && *l >= (0.12 * max_lv).max(0.003)).collect();
-    let onset: Vec<bool> = (0..n).map(|i| active[i] && (i == 0 || !active[i - 1] || strength(&eb, sr, at(i), 10.0) > 0.5 * lv[i])).collect();
+    let onset: Vec<bool> = (0..n).map(|i| active[i] && (i == 0 || !active[i - 1] || strength(&env, sr, at(i), 10.0) > 0.5 * lv[i])).collect();
     let ms = |m: f32| (m * sr / 1000.0) as isize;
-    // None : fenêtre trop courte ; Some(None) : hauteur douteuse (le kick qui bave, un bruit) → silence.
+    // None : fenêtre trop courte ; Some(None) : hauteur douteuse → silence.
     let pitch = |a: isize, b: isize| -> Option<Option<i32>> {
         let (a, b) = (a.max(0) as usize / dn, b.max(0) as usize / dn);
         let w = down.get(a..b.min(down.len()))?;
-        yin(w, srd, 38.0, 320.0).map(|(f, ap)| (ap < 0.25).then(|| {
-            let mut m = snap_to_key(69.0 + 12.0 * (f / 440.0).log2(), key);
-            while m > 55 {
-                m -= 12;
-            }
-            while m < 24 {
-                m += 12;
-            }
-            m
-        }))
+        yin(w, srd, cfg.fmin, cfg.fmax).map(|(f, ap)| {
+            (ap < cfg.max_ap).then(|| {
+                let mut m = snap_to_key(69.0 + 12.0 * (f / 440.0).log2(), key);
+                while m > cfg.hi {
+                    m -= 12;
+                }
+                while m < cfg.lo {
+                    m += 12;
+                }
+                m
+            })
+        })
     };
-    let mut bass = vec![None; n];
+    let mut out = vec![None; n];
     let (mut i, mut prev) = (0, None);
     while i < n {
         if !onset[i] {
@@ -335,18 +434,77 @@ pub fn transcribe(meta: &Meta, stems: &Stems, sr: f32, start: f64, bars: u32, ke
         while j < n && active[j] && !onset[j] {
             j += 1;
         }
-        let a = at(i) + ms(40.0);
+        let a = at(i) + ms(cfg.skip_ms);
         let b = at(j).min(at(i) + ms(220.0)).max(a + ms(60.0));
         if let Some(m) = pitch(a, b).unwrap_or(prev) {
-            bass[i] = Some((m, true));
-            for x in bass.iter_mut().take(j).skip(i + 1) {
-                *x = Some((m, false));
+            out[i] = Some((m, true));
+            // Dans une note tenue, une hauteur qui change sans que le son retombe (voix liée, glissé)
+            // commence une nouvelle note : nette, différente, et confirmée au pas suivant.
+            let ps: Vec<Option<i32>> = (i + 1..j).filter(|_| cfg.split).map(|k| pitch(at(k) + ms(cfg.skip_ms), at(k + 1).max(at(k) + ms(cfg.skip_ms + 60.0))).flatten()).collect();
+            let mut cur = m;
+            for (k, slot) in out.iter_mut().enumerate().take(j).skip(i + 1) {
+                let p = ps.get(k - i - 1).copied().flatten();
+                let new = p.is_some_and(|p| p != cur) && ps.get(k - i).is_none_or(|q| *q == p);
+                if new {
+                    cur = p.unwrap_or(cur);
+                }
+                *slot = Some((cur, new));
             }
-            prev = Some(m);
+            prev = Some(cur);
         }
         i = j;
     }
-    Transcript { bars, kick, snare, hats, bass }
+    out
+}
+
+/// Un accord entendu : fondamentale (0 = C) et type, écrit `a3'min`.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Chord {
+    pub root: i32,
+    pub kind: &'static str,
+}
+
+impl Chord {
+    pub fn name(&self) -> String {
+        format!("{}'{}", note_name(48 + self.root.rem_euclid(12)), self.kind)
+    }
+}
+
+/// Types d'accords cherchés (intervalles depuis la fondamentale) et handicap des accords à 4 sons,
+/// pour qu'un simple accord parfait ne devienne pas une septième à cause d'une harmonique.
+const CHORDS: [(&str, &[i32], f64); 5] = [("maj", &[0, 4, 7], 0.0), ("min", &[0, 3, 7], 0.0), ("7", &[0, 4, 7, 10], 0.05), ("maj7", &[0, 4, 7, 11], 0.05), ("min7", &[0, 3, 7, 10], 0.05)];
+
+/// L'accord qui ressemble le plus au chromagramme (cosinus avec son modèle), un peu aidé par la
+/// note de basse (souvent la fondamentale) et par la tonalité ; None si rien ne ressemble assez.
+fn chord_of(ch: &[f64; 12], bass: Option<i32>, key: Option<Key>) -> Option<Chord> {
+    let norm = ch.iter().map(|v| v * v).sum::<f64>().sqrt();
+    if norm <= 1e-12 {
+        return None;
+    }
+    let in_key = |pc: i32| {
+        key.is_none_or(|k| {
+            let scale: &[i32] = if k.minor { &[0, 2, 3, 5, 7, 8, 10] } else { &[0, 2, 4, 5, 7, 9, 11] };
+            scale.contains(&(pc - k.tonic as i32).rem_euclid(12))
+        })
+    };
+    let mut best: Option<(f64, f64, Chord)> = None;
+    for root in 0..12 {
+        for (kind, iv, penalty) in CHORDS {
+            let sum: f64 = iv.iter().map(|i| ch[((root + i) % 12) as usize]).sum();
+            let cos = sum / (norm * (iv.len() as f64).sqrt());
+            let mut score = cos - penalty;
+            if bass == Some(root) {
+                score += 0.15;
+            }
+            if iv.iter().all(|i| in_key(root + i)) {
+                score += 0.04;
+            }
+            if best.is_none_or(|b| score > b.0) {
+                best = Some((score, cos, Chord { root, kind }));
+            }
+        }
+    }
+    best.filter(|b| b.1 >= 0.6).map(|b| b.2)
 }
 
 /// Nom de note pour les motifs : `c2`, `eb2`… (c4 = 60).
@@ -356,14 +514,49 @@ pub fn note_name(m: i32) -> String {
 }
 
 /// Motif d'une piste sur plusieurs mesures : une mesure seule si elles sont pareilles, sinon
-/// `<[…] […]>` sur la plus courte période qui se répète.
-fn lane(steps: &[Option<String>], bars: usize) -> String {
-    let per: Vec<String> = (0..bars).map(|b| crate::steps::from_steps(&steps[b * 16..b * 16 + 16])).collect();
+/// `<[…] […]>` sur la plus courte période qui se répète. `bar` écrit une mesure de 16 pas.
+pub(crate) fn lane_with(steps: &[Option<String>], bars: usize, bar: fn(&[Option<String>]) -> String) -> String {
+    let per: Vec<String> = (0..bars).map(|b| bar(&steps[b * 16..b * 16 + 16])).collect();
     let p = (1..=bars).find(|p| bars.is_multiple_of(*p) && (0..bars).all(|i| per[i] == per[i % p])).unwrap_or(bars);
     if p == 1 {
         return per[0].clone();
     }
-    format!("<{}>", per[..p].iter().map(|s| format!("[{s}]")).collect::<Vec<_>>().join(" "))
+    let one = |s: &String| if s.contains(' ') { format!("[{s}]") } else { s.clone() };
+    format!("<{}>", per[..p].iter().map(one).collect::<Vec<_>>().join(" "))
+}
+
+/// Batterie : un coup ne dure pas, `bd ~ ~ ~` × 4 s'écrit `bd*4`.
+pub(crate) fn lane(steps: &[Option<String>], bars: usize) -> String {
+    lane_with(steps, bars, crate::steps::from_steps)
+}
+
+/// Une mesure de notes tenues (`_` = la note continue) sur la division la plus grosse où rien ne
+/// change entre deux points : `a3'min _ _ _ _ _ _ _ f3'maj _ …` s'écrit `a3'min f3'maj`.
+pub(crate) fn held_bar(s: &[Option<String>]) -> String {
+    let tok = |i: usize| s[i].as_deref().unwrap_or("~");
+    let n = [1, 2, 4, 8, 16]
+        .into_iter()
+        .find(|&n| {
+            let w = 16 / n;
+            (0..16).all(|i| {
+                let g = tok(i - i % w);
+                i % w == 0 || if g == "~" { tok(i) == "~" } else { tok(i) == "_" }
+            })
+        })
+        .unwrap_or(16);
+    (0..n).map(|k| tok(k * 16 / n)).collect::<Vec<_>>().join(" ")
+}
+
+/// Notes tenues : le nom au début de la note (et au début de chaque mesure), `_` ensuite.
+fn held(v: &[Option<String>], bars: usize) -> String {
+    let n = v.len();
+    let steps: Vec<Option<String>> = (0..n)
+        .map(|i| {
+            let prev = (i % 16 != 0).then(|| &v[i - 1]);
+            v[i].as_ref().map(|x| if prev.is_some_and(|p| p.as_ref() == Some(x)) { "_".to_string() } else { x.clone() })
+        })
+        .collect();
+    lane_with(&steps, bars, held_bar)
 }
 
 /// Ce qu'il faut savoir pour écrire le set.
@@ -380,23 +573,27 @@ pub struct DjInfo<'a> {
 /// Le set `.dj` qui rejoue la transcription, calé sur le morceau.
 pub fn to_dj(t: &Transcript, info: &DjInfo) -> String {
     let n = t.bars as usize * 16;
+    let bars = t.bars as usize;
     let rot = |i: usize| (i + info.rot) % n.max(1);
-    let drum = |v: &[bool], s: &str| -> Option<String> {
-        v.iter().any(|x| *x).then(|| lane(&(0..n).map(|i| v[rot(i)].then(|| s.to_string())).collect::<Vec<_>>(), t.bars as usize))
+    let drum = |v: &[bool], s: &str| -> Option<String> { v.iter().any(|x| *x).then(|| lane(&(0..n).map(|i| v[rot(i)].then(|| s.to_string())).collect::<Vec<_>>(), bars)) };
+    // Une ligne de notes : une note qui recommence (même hauteur) garde son nom, sinon `_`.
+    let line = |v: &[Option<(i32, bool)>]| -> Option<String> {
+        v.iter().any(Option::is_some).then(|| {
+            let steps: Vec<Option<String>> = (0..n)
+                .map(|i| {
+                    v[rot(i)].map(|(m, new)| if new || i % 16 == 0 || v[rot((i + n - 1) % n)].is_none() { note_name(m) } else { "_".to_string() })
+                })
+                .collect();
+            lane_with(&steps, bars, held_bar)
+        })
     };
-    let bass = t.bass.iter().any(Option::is_some).then(|| {
-        let steps: Vec<Option<String>> = (0..n)
-            .map(|i| {
-                t.bass[rot(i)].map(|(m, new)| if new || i % 16 == 0 || t.bass[rot((i + n - 1) % n)].is_none() { note_name(m) } else { "_".to_string() })
-            })
-            .collect();
-        lane(&steps, t.bars as usize)
-    });
+    let chords = t.chords.iter().any(Option::is_some).then(|| held(&(0..n).map(|i| t.chords.get(rot(i) / 8).copied().flatten().map(|c| c.name())).collect::<Vec<_>>(), bars));
     let l = info.deck.to_ascii_lowercase();
     let mut s = format!(
-        "// « {} » (deck {}) transcrit par Platine : batterie et basse des mesures {} à {}, lues dans les stems.\n\
-         // Il joue calé sur le morceau. Essaie `stem {l} batterie off` puis `stem {l} basse off` :\n\
-         // ce code prend la place du groove d'origine, et tout se change en direct.\n\
+        "// « {} » (deck {}) transcrit par Platine : batterie, basse, accords, mélodie et chant\n\
+         // des mesures {} à {}, lus dans les stems. Il joue calé sur le morceau.\n\
+         // Coupe un stem (`stem {l} batterie off`, `basse`, `melodie`, `voix`) : sa piste prend le relais.\n\
+         // Tout se change en direct.\n\
          bpm {:.2}\n\n",
         info.name,
         info.deck,
@@ -404,17 +601,17 @@ pub fn to_dj(t: &Transcript, info: &DjInfo) -> String {
         info.first_bar + t.bars as i64 - 1,
         info.bpm
     );
-    let mut line = |name: &str, pat: Option<String>, rest: &str| match pat {
-        Some(p) => s.push_str(&format!("{name:<6}\"{p}\"  {rest}\n")),
+    let mut put = |name: &str, synth: &str, pat: Option<String>, rest: &str| match pat {
+        Some(p) => s.push_str(&format!("{name:<6} {synth}\"{p}\"  {rest}\n")),
         None => s.push_str(&format!("// {name} : rien entendu\n")),
     };
-    line("kick", drum(&t.kick, "bd"), "gain 0.95");
-    line("clap", drum(&t.snare, "cp"), "gain 0.6 verb 0.2");
-    line("hats", drum(&t.hats, "hh"), "gain 0.4 hpf 7000");
-    match bass {
-        Some(p) => s.push_str(&format!("bass  saw \"{p}\"  lpf 700 res 0.25 att 0.005 dec 0.25 sus 0.7 rel 0.05 gain 0.45\n")),
-        None => s.push_str("// bass : rien entendu\n"),
-    }
+    put("kick", "", drum(&t.kick, "bd"), "gain 0.95");
+    put("clap", "", drum(&t.snare, "cp"), "gain 0.6 verb 0.2");
+    put("hats", "", drum(&t.hats, "hh"), "gain 0.4 hpf 7000");
+    put("bass", "saw ", line(&t.bass), "lpf 700 res 0.25 att 0.005 dec 0.25 sus 0.7 rel 0.05 gain 0.45");
+    put("chords", "supersaw ", chords, "lpf 2400 att 0.04 sus 0.8 rel 0.3 chorus 0.4 gain 0.22");
+    put("lead", "square ", line(&t.lead), "lpf 3200 att 0.005 dec 0.2 sus 0.5 rel 0.12 delay 0.2 gain 0.2");
+    put("chant", "tri ", line(&t.voice), "att 0.01 sus 0.8 rel 0.1 gain 0.3");
     s
 }
 
@@ -523,7 +720,9 @@ mod tests {
         let to_i16 = |v: &[f32]| v.iter().flat_map(|x| [(x * 32767.0) as i16; 2]).collect::<Vec<i16>>();
         let st = Stems { data: [vec![0; n * 2], to_i16(&drums), to_i16(&bass)] };
         let key = Key::from_camelot("5A"); // C mineur
-        let t = transcribe(&m, &st, sr, 0.0, bars, key);
+        // Le morceau = batterie + basse : la mélodie (le reste) est vide.
+        let mix: Vec<f32> = drums.iter().zip(&bass).flat_map(|(a, b)| [a + b; 2]).collect();
+        let t = transcribe(&m, &Audio { data: mix, sr }, &st, 0.0, bars, key);
         let on = |v: &[bool]| (0..v.len()).filter(|&i| v[i]).collect::<Vec<_>>();
         assert_eq!(on(&t.kick), (0..32).step_by(4).collect::<Vec<_>>(), "kick à chaque temps");
         assert_eq!(on(&t.snare), vec![4, 12, 20, 28], "clap sur 2 et 4");
@@ -531,13 +730,83 @@ mod tests {
         let notes: Vec<Option<i32>> = (0..32).step_by(4).map(|i| t.bass[i].map(|(m, _)| m)).collect();
         assert_eq!(notes, [36, 39, 36, 39, 36, 39, 36, 39].map(Some).to_vec(), "basse c2 / eb2");
         let src = to_dj(&t, &DjInfo { name: "test", deck: 'A', first_bar: 1, bpm, rot: 0 });
-        assert!(src.contains("kick  \"bd*4\""), "{src}");
-        assert!(src.contains("clap  \"~ cp ~ cp\""), "{src}");
-        assert!(src.contains("hats  \"[~ hh]*4\"") || src.contains("hats  \"~ hh ~ hh ~ hh ~ hh\""), "{src}");
+        assert!(src.contains("kick   \"bd*4\""), "{src}");
+        assert!(src.contains("clap   \"~ cp ~ cp\""), "{src}");
+        assert!(src.contains("hats   \"[~ hh]*4\"") || src.contains("hats   \"~ hh ~ hh ~ hh ~ hh\""), "{src}");
         let bank = std::sync::Arc::new(crate::samples::SampleBank::default());
         crate::lang::parse(&src, bank).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
         // Décalé d'un temps : le kick reste sur les temps, le clap passe sur 1 et 3.
         let src = to_dj(&t, &DjInfo { name: "test", deck: 'A', first_bar: 1, bpm, rot: 4 });
-        assert!(src.contains("clap  \"cp*2\""), "{src}");
+        assert!(src.contains("clap   \"cp*2\""), "{src}");
+    }
+
+    /// Une note de synthé (4 harmoniques en dents de scie) ajoutée à `out` de `t0` à `t1` secondes.
+    fn synth(out: &mut [f32], sr: f32, midi: i32, t0: f64, t1: f64, amp: f32, decay: f32) {
+        let f = 440.0 * 2f32.powf((midi - 69) as f32 / 12.0);
+        let (a, b) = ((t0 * sr as f64) as usize, ((t1 * sr as f64) as usize).min(out.len()));
+        for (k, o) in out[a..b].iter_mut().enumerate() {
+            let x = k as f32 / sr;
+            let e = (1.0 - (-x / 0.005).exp()) * if decay > 0.0 { (-x / decay).exp() } else { 1.0 };
+            *o += amp * e * (1..=4).map(|h| (std::f32::consts::TAU * f * h as f32 * x).sin() / h as f32).sum::<f32>();
+        }
+    }
+
+    /// Des accords tenus (Cm, Ab, Fm, G, une demi-mesure chacun) sont reconnus ; une mélodie
+    /// jouée seule (c5 eb5 g5, la dernière tenue) est retrouvée ; le set se lit sans erreur.
+    #[test]
+    fn accords_et_melodie() {
+        let sr = 44100.0f32;
+        let m = meta(120.0);
+        let n = (4.5 * sr) as usize;
+        let mut chords = vec![0.0f32; n];
+        for (h, notes) in [[60, 63, 67], [56, 60, 63], [53, 56, 60], [55, 59, 62]].iter().enumerate() {
+            for &p in notes {
+                synth(&mut chords, sr, p, h as f64, h as f64 + 1.0, 0.12, 0.0);
+            }
+        }
+        let silent = || Stems { data: [vec![0; n * 2], vec![0; n * 2], vec![0; n * 2]] };
+        let stereo = |v: &[f32]| v.iter().flat_map(|x| [*x; 2]).collect::<Vec<f32>>();
+        let key = Key::from_camelot("5A"); // C mineur
+        let t = transcribe(&m, &Audio { data: stereo(&chords), sr }, &silent(), 0.0, 2, key);
+        let names: Vec<String> = t.chords.iter().map(|c| c.map(|c| c.name()).unwrap_or_default()).collect();
+        assert_eq!(names, ["c3'min", "ab3'maj", "f3'min", "g3'maj"]);
+        let src = to_dj(&t, &DjInfo { name: "test", deck: 'A', first_bar: 1, bpm: 120.0, rot: 0 });
+        assert!(src.contains("chords supersaw \"<[c3'min ab3'maj] [f3'min g3'maj]>\""), "{src}");
+        let bank = std::sync::Arc::new(crate::samples::SampleBank::default());
+        crate::lang::parse(&src, bank.clone()).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+        // Décalé d'une demi-mesure : chaque mesure commence par le 2e accord de la précédente.
+        let src = to_dj(&t, &DjInfo { name: "test", deck: 'A', first_bar: 1, bpm: 120.0, rot: 8 });
+        assert!(src.contains("\"<[ab3'maj f3'min] [g3'maj c3'min]>\""), "{src}");
+
+        // Mélodie : c5, eb5, g5 (tenue deux temps), à chaque mesure.
+        let mut lead = vec![0.0f32; n];
+        for bar in 0..2 {
+            let b = bar as f64 * 2.0;
+            synth(&mut lead, sr, 72, b, b + 0.48, 0.3, 0.25);
+            synth(&mut lead, sr, 75, b + 0.5, b + 0.98, 0.3, 0.25);
+            synth(&mut lead, sr, 79, b + 1.0, b + 1.95, 0.3, 0.0);
+        }
+        let t = transcribe(&m, &Audio { data: stereo(&lead), sr }, &silent(), 0.0, 2, key);
+        let starts: Vec<(usize, i32)> = (0..32).filter_map(|i| t.lead[i].filter(|x| x.1).map(|x| (i, x.0))).collect();
+        assert_eq!(starts, [(0, 72), (4, 75), (8, 79), (16, 72), (20, 75), (24, 79)]);
+        let src = to_dj(&t, &DjInfo { name: "test", deck: 'A', first_bar: 1, bpm: 120.0, rot: 0 });
+        assert!(src.contains("lead   square \"c5 eb5 g5 _\""), "{src}");
+        crate::lang::parse(&src, bank).unwrap_or_else(|e| panic!("{e:?}\n{src}"));
+
+        // Chant : eb4 puis g4 (une demi-mesure chacune), une voix douce avec du vibrato, dans le stem voix.
+        let mut voc = vec![0.0f32; n];
+        for (h, f) in [(0usize, 311.13f32), (1, 392.0), (2, 311.13), (3, 392.0)] {
+            let a = (h as f32 * sr) as usize;
+            for k in 0..(0.9 * sr) as usize {
+                let x = k as f32 / sr;
+                let ph = std::f32::consts::TAU * (f * x + 0.012 * f / 5.0 * (1.0 - (std::f32::consts::TAU * 5.0 * x).cos()) / std::f32::consts::TAU);
+                voc[a + k] = 0.3 * (1.0 - (-x / 0.02).exp()) * (ph.sin() + 0.3 * (2.0 * ph).sin());
+            }
+        }
+        let st = Stems { data: [voc.iter().flat_map(|x| [(x * 32767.0) as i16; 2]).collect(), vec![0; n * 2], vec![0; n * 2]] };
+        let t = transcribe(&m, &Audio { data: stereo(&voc), sr }, &st, 0.0, 2, key);
+        let starts: Vec<(usize, i32)> = (0..32).filter_map(|i| t.voice[i].filter(|x| x.1).map(|x| (i, x.0))).collect();
+        assert_eq!(starts, [(0, 63), (8, 67), (16, 63), (24, 67)]);
+        assert!(t.lead.iter().all(Option::is_none), "la voix n'est pas dans la mélodie");
     }
 }

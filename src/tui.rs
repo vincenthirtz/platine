@@ -199,7 +199,8 @@ fn on_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shar
         }
         KeyCode::F(1) => say(format!("{HELP}\n{KEYS}")),
         KeyCode::F(2) => {
-            let _ = tx.send(Cmd::Play(!shared.playing.load(Ordering::Relaxed)));
+            // Par la commande : le geste passe par le contrôle (et le script du mix le note).
+            exec(if shared.playing.load(Ordering::Relaxed) { "stop" } else { "play" }, ctl, tx, shared);
         }
         KeyCode::F(3) => ctl.lock().unwrap().tap(shared),
         KeyCode::F(9) => ctl.lock().unwrap().nudge(-5.0, shared),

@@ -39,7 +39,7 @@ impl Source {
         }
     }
 
-    fn to_text(&self) -> String {
+    pub(crate) fn to_text(&self) -> String {
         match self {
             Source::Airhorn => "airhorn".into(),
             Source::Siren => "sirene".into(),

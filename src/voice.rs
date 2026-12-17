@@ -142,6 +142,8 @@ pub struct Voice {
     pub cut: i32,
     /// Note jouée seulement au casque (piste coupée mais pré-écoutée).
     pub cue_only: bool,
+    /// Note tenue par une touche du clavier (sa note MIDI), relâchée avec elle ; -1 sinon.
+    pub held: i16,
     /// Extinction rapide en cours (vol de voix, groupe de coupure) : gain qui descend vers 0.
     kill_gain: f32,
     killing: bool,
@@ -188,6 +190,7 @@ impl Voice {
             verb: 0.0,
             cut: 0,
             cue_only: false,
+            held: -1,
             kill_gain: 1.0,
             killing: false,
             kind: Kind::Drum(Drum::Bd),
@@ -227,6 +230,7 @@ impl Voice {
         p.sus = p.sus.clamp(0.0, 1.0);
         self.active = true;
         self.killing = false;
+        self.held = -1;
         self.kill_gain = 1.0;
         self.cut = p.cut.round() as i32;
         self.kind = kind;
@@ -279,6 +283,20 @@ impl Voice {
                 self.ks[i] = self.rng.bi();
             }
         }
+    }
+
+    /// Touche relâchée : la note part dans son relâchement (`rel`) dès maintenant.
+    pub fn release(&mut self) {
+        if self.t < self.p.gate {
+            self.gate_level = self.adsr(self.t);
+            self.p.gate = self.t;
+        }
+        self.held = -1;
+    }
+
+    /// Vélocité : le volume de la note (0..1).
+    pub fn velocity(&mut self, v: f32) {
+        self.p.gain *= v.clamp(0.0, 1.0);
     }
 
     /// Éteint la voix en 4 ms au lieu de la couper net (pas de clic).

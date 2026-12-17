@@ -196,6 +196,39 @@ pub struct TrackInfo {
     pub track: Option<Arc<lang::Track>>,
 }
 
+/// La porte vers le moteur : tout ce que le contrôle lui envoie passe ici, et le journal du mix
+/// (`script on`, ou `rec on`) note ce qui se rejoue (voir `mixcode`).
+#[derive(Clone)]
+pub struct Tx {
+    inner: Sender<Cmd>,
+    journal: Arc<Mutex<Option<crate::mixcode::Journal>>>,
+}
+
+impl Tx {
+    pub fn new(inner: Sender<Cmd>) -> Tx {
+        Tx { inner, journal: Default::default() }
+    }
+
+    pub fn send(&self, c: Cmd) -> Result<(), mpsc::SendError<Cmd>> {
+        if let Ok(mut j) = self.journal.lock()
+            && let Some(j) = j.as_mut()
+            && let Some(line) = crate::mixcode::cmd_text(&c)
+        {
+            j.push(line);
+        }
+        self.inner.send(c)
+    }
+
+    /// Une ligne du journal que la commande ne peut pas porter (le morceau chargé, la source d'un set).
+    pub fn note(&self, line: String) {
+        if let Ok(mut j) = self.journal.lock()
+            && let Some(j) = j.as_mut()
+        {
+            j.push(line);
+        }
+    }
+}
+
 /// Lettre d'un deck pour l'affichage.
 pub fn deck_letter(d: usize) -> char {
     ['A', 'B', 'C', 'D'][d.min(3)]
@@ -292,6 +325,36 @@ pub enum Then {
 pub struct AfterStems {
     pub need: Vec<(usize, PathBuf)>,
     pub then: Then,
+}
+
+
+/// Le clavier MIDI : la piste où il joue, ce que joue une touche, l'enregistrement en cours.
+pub struct Keys {
+    pub deck: usize,
+    pub track: String,
+    /// Piste dans le moteur (deck × MAX_TRACKS + rang dans le set).
+    slot: usize,
+    /// Piste de batterie ou de samples : chaque touche joue ce son (et l'écrit sous ce nom).
+    drum: Option<(lang::Value, String)>,
+    pub rec: Option<KeyRec>,
+    /// Touches enfoncées : position (mesures du maître) et pas enregistré.
+    down: std::collections::HashMap<u8, (f64, Option<usize>)>,
+}
+
+/// Un enregistrement au clavier : la prise, la mesure du maître où la boucle commence, le motif
+/// d'avant (pour `clavier efface`), et le dernier tour écrit dans le set.
+pub struct KeyRec {
+    pub take: crate::clavier::Take,
+    pub start: f64,
+    before: String,
+    dirty: bool,
+    written: i64,
+}
+/// Un edit écrit, à charger sur `target` s'il est toujours dans l'état d'alors (`was` : son morceau) et ne joue pas.
+pub struct EditDone {
+    pub file: PathBuf,
+    pub target: Option<usize>,
+    pub was: Option<PathBuf>,
 }
 
 pub struct TrackDeck {
@@ -739,7 +802,7 @@ pub fn clock(secs: f64) -> String {
 
 /// Tout ce que partagent les commandes, l'interface et le surveillant de fichier.
 pub struct Control {
-    tx: Sender<Cmd>,
+    tx: Tx,
     /// Sets .dj des decks A à D (vide tant qu'on n'a rien chargé dessus).
     pub decks: [Option<DeckFile>; DECKS],
     /// Morceaux chargés (MP3, FLAC…), par deck.
@@ -798,6 +861,9 @@ pub struct Control {
     pub pilot: Option<Pilot>,
     /// Dernier enregistrement fini (pour `publier`), et préparation automatique à l'arrêt.
     pub last_rec: Option<PathBuf>,
+    /// Dernier script de mix écrit, et l'en-tête de celui en cours.
+    pub last_script: Option<PathBuf>,
+    script_head: String,
     pub publish_auto: bool,
     /// Coach : note chaque transition dans la console (la dernière reste affichée sous le crossfader).
     pub coach: bool,
@@ -814,6 +880,13 @@ pub struct Control {
     pub mashup: Option<(usize, usize)>,
     /// Actions qui attendent des stems (relancées dès qu'ils arrivent).
     pub after_stems: Vec<AfterStems>,
+    /// Edits rendus, à charger au prochain tick.
+    pub edits_done: std::sync::Arc<Mutex<Vec<EditDone>>>,
+    /// Clavier MIDI (`clavier a lead`) et son entrée ouverte à la demande.
+    pub keys: Option<Keys>,
+    keys_in: Option<(midir::MidiInputConnection<()>, String)>,
+    /// L'état partagé du moteur, pour les entrées ouvertes en cours de route.
+    pub shared_arc: Option<Arc<Shared>>,
     /// Import automatique : surveillance de Téléchargements (None : coupé), son dossier, derniers rangés.
     inbox: Option<notify::RecommendedWatcher>,
     pub inbox_dir: Option<PathBuf>,
@@ -824,6 +897,8 @@ pub struct Control {
     /// Enregistreur (thread qui écrit le WAV) et enregistrement en cours.
     rec_tx: Option<Sender<RecMsg>>,
     pub rec: Option<Recording>,
+    /// Journal du mix en cours (`script on`) : dernière sauvegarde, pour l'écrire au fil de l'eau.
+    script_saved: Option<Instant>,
     /// Page « en ce moment » (OBS, écran) et ce qu'elle affiche.
     pub now: Option<crate::now::Server>,
     /// Demandes du public (page sur le réseau local).
@@ -912,6 +987,7 @@ pub struct Control {
 
 impl Control {
     fn new(tx: Sender<Cmd>, external: bool, info: Vec<String>) -> Control {
+        let tx = Tx::new(tx);
         Control {
             tx,
             decks: Default::default(),
@@ -967,6 +1043,8 @@ impl Control {
             analysing: Arc::new(AtomicBool::new(false)),
             coach: true,
             last_rec: None,
+            last_script: None,
+            script_head: String::new(),
             publish_auto: true,
             coach_last: None,
             achats: Default::default(),
@@ -974,6 +1052,10 @@ impl Control {
             sound: Default::default(),
             mashup: None,
             after_stems: Vec::new(),
+            edits_done: Default::default(),
+            keys: None,
+            keys_in: None,
+            shared_arc: None,
             inbox: None,
             inbox_dir: None,
             imported: std::collections::VecDeque::new(),
@@ -981,6 +1063,7 @@ impl Control {
             mix_bars: 16.0,
             rec_tx: None,
             rec: None,
+            script_saved: None,
             now: None,
             crowd: None,
             spotify_live: None,
@@ -1195,6 +1278,9 @@ impl Control {
         self.night_tick(shared, dt);
         self.crowd_tick(shared);
         self.after_stems_tick(shared);
+        self.edits_tick(shared);
+        self.keys_tick(shared);
+        self.script_tick();
         const HEARD: f32 = 30.0;
         let mut logged = Vec::new();
         for d in 0..DECKS {
@@ -1588,10 +1674,12 @@ impl Control {
                         say(format!("  {tag}✓ v{} : {} piste(s){delta} — en lecture à la prochaine mesure", d.history.len(), set.tracks.len()));
                     }
                 }
+                let code = format!("code {} \"{}\"\n{}", deck_letter(deck).to_ascii_lowercase(), d.path.display(), src.trim_end());
                 for w in &set.warnings {
                     say(format!("  {tag}⚠ {w}"));
                 }
                 self.last_deck = deck;
+                self.tx.note(code);
                 let _ = self.tx.send(Cmd::Load { deck, set: Box::new(set) });
                 self.rebuild();
             }
@@ -1698,7 +1786,9 @@ impl Control {
                     c.sound[deck] = Some(Sound { path: path.clone(), audio: audio.clone(), stems: None });
                     let mut p = Player::new(audio, meta.bpm, meta.first_beat, meta.cue);
                     p.keylock = c.keylock[deck];
-                    let p = p.with_gain(c.gain_for(&meta, deck));
+                    let g = c.gain_for(&meta, deck);
+                    tx.note(format!("charge {} \"{}\"  gain {g} keylock {}", dl.to_ascii_lowercase(), path.display(), if p.keylock { "on" } else { "off" }));
+                    let p = p.with_gain(g);
                     let _ = tx.send(Cmd::LoadPlayer { deck, player: Box::new(p) });
                     // Stems déjà calculés : chargés à côté, puis rattachés (le moteur vérifie qu'ils vont avec).
                     if crate::stems::cached(&path) {
@@ -3809,6 +3899,13 @@ impl Control {
         let r = Recording { file, started: Instant::now(), marks };
         let _ = r.write_chapters();
         say(format!("  ● enregistrement : {} (chapitres .cue et .txt à côté) — `rec off` pour arrêter", r.file.display()));
+        // Le mix s'écrit aussi en code, à côté : il se rejoue et se corrige après la soirée.
+        if self.tx.journal.lock().unwrap().is_none() {
+            match self.script_start(Some(r.file.with_extension("mix")), shared) {
+                Ok(f) => say(format!("  ● et en code : {} (`script rendu` le rejoue après)", f.display())),
+                Err(e) => say(format!("  ⚠ mix en code : {e}")),
+            }
+        }
         self.rec = Some(r);
         Ok(())
     }
@@ -3821,6 +3918,9 @@ impl Control {
         shared.recording.store(false, Ordering::Relaxed);
         if let Some(tx) = &self.rec_tx {
             let _ = tx.send(RecMsg::Stop);
+        }
+        if self.tx.journal.lock().unwrap().as_ref().is_some_and(|j| j.file == r.file.with_extension("mix")) {
+            self.script_stop();
         }
         let _ = r.write_chapters();
         say(format!("  ■ enregistrement arrêté : {} ({}, {} chapitre(s))", r.file.display(), clock(r.started.elapsed().as_secs_f64()), r.marks.len()));
@@ -3840,6 +3940,185 @@ impl Control {
         }
     }
 
+    // ─── Le mix devient du code ─────────────────────────────────────────────
+
+    /// `script on [fichier.mix]` : note chaque geste dans un script qui se rejoue (voir `mixcode`).
+    /// Le script commence par l'état des decks : il se rejoue seul, même pris en cours de route.
+    pub fn script_start(&mut self, file: Option<PathBuf>, shared: &Shared) -> Result<PathBuf, String> {
+        if let Some(j) = self.tx.journal.lock().unwrap().as_ref() {
+            return Err(format!("déjà en train d'écrire le mix : {}", j.file.display()));
+        }
+        let file = file.unwrap_or_else(|| {
+            let (y, mo, d, h, mi, _) = crate::session::local_now();
+            rec_dir().join(format!("Set {y:04}-{mo:02}-{d:02} {h:02}h{mi:02}.mix"))
+        });
+        self.script_head = self.script_header();
+        let mut j = crate::mixcode::Journal::new(file.clone());
+        for line in self.script_snapshot(shared) {
+            j.push_at_start(line);
+        }
+        j.save(&self.script_head, false)?;
+        *self.tx.journal.lock().unwrap() = Some(j);
+        self.script_saved = Some(Instant::now());
+        Ok(file)
+    }
+
+    /// L'état de la console et des decks, en gestes : ce qu'il faut pour repartir d'ici.
+    fn script_snapshot(&self, shared: &Shared) -> Vec<String> {
+        use crate::mixcode::op_text;
+        let mut out = vec![format!("tempo {} 0", shared.bpm()), format!("position {}", shared.pos_now())];
+        let on = |b: bool| if b { "on" } else { "off" };
+        for d in 0..DECKS {
+            let l = deck_letter(d).to_ascii_lowercase();
+            if let Some(m) = self.media[d].as_ref().filter(|m| !m.loading) {
+                let v = shared.deck(d);
+                out.push(format!("charge {l} \"{}\"  gain {} keylock {}", m.path.display(), self.gain_for(&m.meta, d), on(self.keylock[d])));
+                out.push(format!("{l} {}", op_text(&DeckOp::Sync(v.sync))));
+                if !v.sync && m.meta.bpm > 0.0 && v.bpm > 0.0 {
+                    out.push(format!("{l} {}", op_text(&DeckOp::Pitch(f64::from(v.bpm) / m.meta.bpm - 1.0))));
+                }
+                if self.semis[d] != 0 {
+                    out.push(format!("{l} {}", op_text(&DeckOp::Transpose(self.semis[d]))));
+                }
+                if let Some(g) = v.stems {
+                    out.push(format!("stems {l} on"));
+                    for (k, x) in g.iter().enumerate().filter(|(_, x)| **x < 1.0) {
+                        out.push(format!("{l} {}", op_text(&DeckOp::Stem(k, *x))));
+                    }
+                }
+                out.push(format!("{l} {}", op_text(&DeckOp::Cue { secs: v.secs, play: v.playing })));
+            }
+            if let Some(f) = &self.decks[d] {
+                out.push(format!("code {l} \"{}\"\n{}", f.path.display(), f.last_src.trim_end()));
+            }
+            let s = &self.strips[d];
+            out.push(format!("{l} {}", op_text(&DeckOp::Vol(s.vol))));
+            for (k, g) in s.eq.iter().enumerate() {
+                out.push(format!("{l} {}", op_text(&DeckOp::Eq(k, *g))));
+            }
+            out.push(format!("{l} {}", op_text(&DeckOp::Filter(s.filter))));
+            out.push(format!("{l} {}", op_text(&DeckOp::Assign(s.assign))));
+        }
+        let hash = |n: &str| format!("{:016x}", lang::name_hash(n));
+        let mut mutes: Vec<&String> = self.mutes.iter().collect();
+        mutes.sort();
+        for n in mutes {
+            out.push(format!("mute {} on", hash(n)));
+        }
+        let mut faders: Vec<(&String, &f32)> = self.faders.iter().collect();
+        faders.sort_by(|a, b| a.0.cmp(b.0));
+        for (n, g) in faders {
+            out.push(format!("fader {} {g}", hash(n)));
+        }
+        if let Some(n) = &self.solo {
+            out.push(format!("solo {}", hash(n)));
+        }
+        out.push(format!("xf {} 0", self.xf));
+        for (k, g) in self.eq.iter().enumerate() {
+            out.push(format!("eq {k} {g}"));
+        }
+        out.push(format!("filtre {}", self.filter));
+        for (n, p) in self.pads.iter().enumerate() {
+            if let Some(p) = p {
+                out.push(format!("padsrc {n} {}", p.to_text()));
+            }
+        }
+        out.push(format!("play {}", on(shared.running.load(Ordering::Relaxed))));
+        out
+    }
+
+    fn script_header(&self) -> String {
+        let (y, mo, d, h, mi, _) = crate::session::local_now();
+        format!(
+            "// Mix Platine du {d:02}/{mo:02}/{y:04} à {h:02}h{mi:02} : un geste par ligne, à la milliseconde.\n\
+             // Corrige, supprime ou ajoute des lignes, puis `script rendu` (ou `platine script <fichier>`)\n\
+             // refait le mix en WAV 24 bits. Les lignes `|` sont la source d'un set .dj à cet instant.\n\n"
+        )
+    }
+
+    /// `script off` : ferme le script et l'écrit.
+    pub fn script_stop(&mut self) -> Option<PathBuf> {
+        let j = self.tx.journal.lock().unwrap().take()?;
+        self.script_saved = None;
+        match j.save(&self.script_head, true) {
+            Ok(()) => {
+                let l = j.lines.len();
+                say(format!("  ■ mix en code : {} ({l} geste(s), {}) — `script rendu` le rejoue en WAV studio", j.file.display(), clock(j.secs())));
+                self.last_script = Some(j.file.clone());
+                Some(j.file)
+            }
+            Err(e) => {
+                say(format!("  ✗ mix en code : {e}"));
+                None
+            }
+        }
+    }
+
+    pub fn script_show(&self) {
+        match self.tx.journal.lock().unwrap().as_ref() {
+            Some(j) => {
+                say(format!("  ● mix en code : {} — {} geste(s) depuis {}", j.file.display(), j.lines.len(), clock(j.secs())));
+                for (t, l) in j.lines.iter().rev().take(8).collect::<Vec<_>>().into_iter().rev() {
+                    say(format!("    {:<10}{}", crate::mixcode::time_text(*t), l.lines().next().unwrap_or("")));
+                }
+            }
+            None => say(match &self.last_script {
+                Some(f) => format!("  pas de mix en code en cours (`script on`) — dernier : {} (`script rendu`)", f.display()),
+                None => "  pas de mix en code en cours : `script on [fichier.mix]` (démarre aussi avec `rec on`)".into(),
+            }),
+        }
+    }
+
+    /// `script rendu [fichier.mix]` : rejoue le script hors-ligne en WAV 24 bits, à côté.
+    pub fn script_render(&self, file: Option<PathBuf>) {
+        let Some(file) = file.or_else(|| self.last_script.clone()) else {
+            say("  rien à rendre : `script rendu <fichier.mix>` (ou `script on`, puis `script off`)");
+            return;
+        };
+        let src = match std::fs::read_to_string(&file) {
+            Ok(s) => s,
+            Err(e) => return say(format!("  ✗ {} : {e}", file.display())),
+        };
+        let out = file.with_extension("rendu.wav");
+        let sr = self.sr.round() as u32;
+        say(format!("  ◌ rendu de {} en cours (WAV 24 bits, {sr} Hz)…", file.display()));
+        thread::spawn(move || {
+            let mut last = 0;
+            let r = crate::mixcode::render(&src, &out, sr, |p| {
+                let pc = (p * 100.0) as u32;
+                if pc >= last + 25 {
+                    last = pc / 25 * 25;
+                    say(format!("    rendu : {last} %"));
+                }
+            });
+            match r {
+                Ok(r) => {
+                    say(format!("  ✓ mix rendu : {} ({}, crête {:.1} dB, {} geste(s))", out.display(), clock(r.secs), r.peak_db, r.steps));
+                    for m in r.missing {
+                        say(format!("    ⚠ {m}"));
+                    }
+                }
+                Err(e) => say(format!("  ✗ rendu : {e}")),
+            }
+        });
+    }
+
+    /// Écrit le script en cours toutes les 20 s (rien ne se perd si Platine s'arrête).
+    fn script_tick(&mut self) {
+        if self.script_saved.is_some_and(|t| t.elapsed() > Duration::from_secs(20)) {
+            self.script_saved = Some(Instant::now());
+            if let Some(j) = self.tx.journal.lock().unwrap().as_ref() {
+                let _ = j.save(&self.script_head, false);
+            }
+        }
+    }
+
+    /// La source d'un pad, pour le script du mix (le son lui-même ne s'écrit pas).
+    fn note_pad(&self, n: usize) {
+        if let Some(p) = &self.pads[n] {
+            self.tx.note(format!("padsrc {n} {}", p.to_text()));
+        }
+    }
     /// Prépare un mix à publier en arrière-plan (voir `publier`) : FLAC au bon niveau, tracklist, .cue.
     pub fn publish_mix(&self, wav: PathBuf, chapters: Vec<(f64, String)>, target: f32) {
         say(format!("  ⇪ mix à publier : préparation de {} (niveau, silences, limiteur, FLAC)…", wav.display()));
@@ -4499,6 +4778,7 @@ impl Control {
                 } else {
                     self.pads[pad] = Some(crate::pads::Source::Loop { path, bars: r.bars });
                     crate::pads::save(&self.pads);
+                    self.note_pad(pad);
                 }
                 let audio = Arc::new(media::Audio { data: buf, sr });
                 let _ = self.tx.send(Cmd::PadLoad { n: pad, audio: Some(audio), bars: r.bars as f32 });
@@ -4733,11 +5013,9 @@ impl Control {
         let dl = deck_letter(d);
         let (Some(s), Some(m)) = (self.sound(d), self.media[d].as_ref()) else { return };
         let Some(stems) = s.stems.clone() else { return };
-        let mut t = crate::remix::transcribe(&m.meta, &stems, s.audio.sr, start, bars, m.meta.tonality());
-        // Le deck transposé : la basse est écrite comme on l'entend.
-        for n in t.bass.iter_mut().flatten() {
-            n.0 += self.semis[d];
-        }
+        let mut t = crate::remix::transcribe(&m.meta, &s.audio, &stems, start, bars, m.meta.tonality());
+        // Le deck transposé : les notes sont écrites comme on les entend.
+        t.transpose(self.semis[d]);
         let v = shared.deck(d);
         let n = bars as i64 * 16;
         // Mesures du set = mesures du maître : décalage entre elles et celles du morceau.
@@ -4758,12 +5036,14 @@ impl Control {
         let count = |v: &[bool]| v.iter().filter(|x| **x).count();
         let notes = t.bass.iter().flatten().filter(|n| n.1).count();
         say(format!(
-            "  ✓ « {name} », mesures {first_bar} à {} : {} kick, {} clap, {} charleston, {} notes de basse → {}",
+            "  ✓ « {name} », mesures {first_bar} à {} : {} kick, {} clap, {} charleston, {} notes de basse, {} accords, {} notes de mélodie → {}",
             first_bar + bars as i64 - 1,
             count(&t.kick),
             count(&t.snare),
             count(&t.hats),
             notes,
+            t.chords.iter().flatten().count(),
+            t.lead.iter().flatten().filter(|n| n.1).count(),
             file.display()
         ));
         if v.playing && !v.sync {
@@ -4774,11 +5054,373 @@ impl Control {
             Some(k) => match self.load(k, &file) {
                 Ok(()) => {
                     let l = dl.to_ascii_lowercase();
-                    say(format!("  → sur le deck {}, calé sur {dl} : `stem {l} batterie off` et `stem {l} basse off` pour que le code prenne le relais", deck_letter(k)));
+                    say(format!("  → sur le deck {}, calé sur {dl} : `stem {l} batterie off`, `stem {l} basse off`, `stem {l} melodie off` : le code prend le relais", deck_letter(k)));
                 }
                 Err(e) => say(format!("  ✗ {e}")),
             },
             None => say(format!("  aucun deck libre : `load c \"{}\"`", file.display())),
+        }
+    }
+
+    /// `edit a long` : un edit du morceau de A (intro et outro doublées, break coupé…) rendu en fond,
+    /// écrit en FLAC dans « Edits Platine » de ta musique avec sa grille, puis chargé sur A s'il ne
+    /// joue pas (sinon sur un deck libre). Sans mots : les sections, numérotées.
+    pub fn edit_track(&mut self, d: usize, words: &[&str], shared: &Shared) {
+        let dl = deck_letter(d);
+        let Some(m) = self.track(d) else { return };
+        let Some(parts) = m.parts.clone() else {
+            say(format!("  {dl} : structure pas encore calculée"));
+            return;
+        };
+        let secs = crate::edit::sections(&parts);
+        if words.is_empty() {
+            if secs.is_empty() {
+                say(format!("  {dl} : structure inconnue (morceau trop court ?)"));
+                return;
+            }
+            say(format!("  {dl} « {} » : {}", m.name, crate::edit::listing(&secs).join(" · ")));
+            let l = dl.to_ascii_lowercase();
+            say(format!("  `edit {l} long` intro et outro ×2 · `edit {l} court` · `edit {l} intro x2` · `edit {l} break 0` · `edit {l} 3 16` (section 3 sur 16 mesures) · `edit {l} 1-16 1-16 17-96`"));
+            return;
+        }
+        let plan = match crate::edit::plan(words, &parts) {
+            Ok(p) => p,
+            Err(e) => {
+                say(format!("  edit : {e}"));
+                return;
+            }
+        };
+        let Some(snd) = self.sound(d) else {
+            say(format!("  edit : le morceau de {dl} n'est pas prêt"));
+            return;
+        };
+        let audio = snd.audio.clone();
+        let (meta, name) = (m.meta.clone(), m.name.clone());
+        let dir = self.music_root.clone().map(|r| r.join("Edits Platine")).unwrap_or_else(|| media::data_dir().join("edits"));
+        let what: String = crate::remix::file_safe(&plan.what.replace('×', "x")).chars().take(40).collect();
+        let file = dir.join(format!("{} (edit {what}).flac", crate::remix::file_safe(&name)));
+        let free = |k: usize| self.media[k].is_none() && self.decks[k].is_none() && self.input_deck != Some(k);
+        let target = if shared.deck(d).playing { [d ^ 1, d ^ 2, d ^ 3].into_iter().find(|&k| free(k)) } else { Some(d) };
+        let was = target.and_then(|k| self.media[k].as_ref().map(|t| t.path.clone()));
+        let bar_s = 240.0 / meta.bpm.max(1.0);
+        say(format!(
+            "  ⏳ edit de « {name} » : {} — {} mesures au lieu de {} ({} au lieu de {})…",
+            plan.what,
+            plan.bars(),
+            parts.bars,
+            clock(plan.bars() as f64 * bar_s),
+            clock(parts.bars as f64 * bar_s)
+        ));
+        let done = self.edits_done.clone();
+        let total = parts.bars;
+        thread::spawn(move || match crate::edit::write(&audio, &meta, &plan, total, &file) {
+            Ok(secs) => {
+                say(format!("  ✓ edit « {name} » ({}) : {}", clock(secs), file.display()));
+                done.lock().unwrap().push(EditDone { file, target, was });
+            }
+            Err(e) => say(format!("  ✗ edit : {e}")),
+        });
+    }
+
+    fn edits_tick(&mut self, shared: &Shared) {
+        let ready: Vec<EditDone> = std::mem::take(&mut *self.edits_done.lock().unwrap());
+        for e in ready {
+            let ok = e.target.filter(|&k| self.media[k].as_ref().map(|t| &t.path) == e.was.as_ref() && !shared.deck(k).playing && self.decks[k].is_none());
+            match ok {
+                Some(k) => match self.load(k, &e.file) {
+                    Ok(()) => say(format!("  → chargé sur le deck {} (même grille, même tempo que l'original)", deck_letter(k))),
+                    Err(err) => say(format!("  ✗ {err}")),
+                },
+                None => say(format!("  pour le jouer : `load c \"{}\"`", e.file.display())),
+            }
+        }
+    }
+
+    // ─── Clavier MIDI ───────────────────────────────────────────────────────
+
+    /// `clavier a lead [saw]` : le clavier joue la piste `lead` du set de A (créée si elle
+    /// n'existe pas, avec ce synthé) ; ouvre l'entrée MIDI s'il n'y en a qu'une.
+    pub fn keys_arm(&mut self, d: usize, track: &str, synth: Option<&str>) {
+        let dl = deck_letter(d);
+        let Some(path) = self.decks[d].as_ref().map(|f| f.path.clone()) else {
+            say(format!("  clavier : pas de set .dj sur {dl} (`load {} monset.dj`, ou `platine new monset.dj`)", dl.to_ascii_lowercase()));
+            return;
+        };
+        let track = crate::remix::sample_name(track, &|_| false);
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        if !crate::steps::rows(&src).iter().any(|r| r.name == track) {
+            let w = synth.unwrap_or("pluck");
+            if crate::voice::Wave::from_name(w).is_none() {
+                say(format!("  clavier : « {w} » ? — sine tri saw square supersaw pluck fm"));
+                return;
+            }
+            let sep = if src.is_empty() || src.ends_with('\n') { "" } else { "\n" };
+            let new = format!("{src}{sep}\n// joué au clavier\n{track:<6} {w} \"~\"  att 0.005 dec 0.2 sus 0.6 rel 0.25 gain 0.45\n");
+            if let Err(e) = self.save_set_src(d, &new) {
+                say(format!("  ✗ clavier : {e}"));
+                return;
+            }
+            say(format!("  + piste `{track}` ({w}) ajoutée au set de {dl}"));
+        }
+        self.keys = Some(Keys { deck: d, track: track.clone(), slot: 0, drum: None, rec: None, down: Default::default() });
+        if !self.keys_resolve() {
+            self.keys = None;
+            return;
+        }
+        let what = match self.keys.as_ref().and_then(|k| k.drum.as_ref()) {
+            Some((_, s)) => format!("chaque touche joue « {s} »"),
+            None => "les notes jouent".into(),
+        };
+        say(format!("  🎹 clavier → `{track}` du deck {dl} : {what} · `clavier rec 4` enregistre une boucle de 4 mesures · `clavier off`"));
+        if self.keys_in.is_none() {
+            self.keys_open(None);
+        }
+    }
+
+    /// Retrouve la piste armée dans le set (son rang a pu changer) et ce que joue une touche.
+    fn keys_resolve(&mut self) -> bool {
+        let Some(k) = self.keys.as_ref() else { return false };
+        let (d, name) = (k.deck, k.track.clone());
+        let Some(f) = self.decks[d].as_ref() else { return false };
+        let src = std::fs::read_to_string(&f.path).unwrap_or_default();
+        let set = match lang::parse(&src, f.bank.clone()) {
+            Ok(s) => s,
+            Err(e) => {
+                say(format!("  clavier : le set ne se lit pas ({})", e.msg));
+                return false;
+            }
+        };
+        let Some((ti, tr)) = set.tracks.iter().enumerate().find(|(_, t)| t.name == name) else {
+            say(format!("  clavier : pas de piste `{name}` dans le set"));
+            return false;
+        };
+        let drum = match tr.kind {
+            lang::TrackKind::Synth(_) => None,
+            lang::TrackKind::Drums => {
+                let mut ev = Vec::new();
+                tr.pattern.query(0, 0.0, 1.0, &mut ev);
+                let row = crate::steps::rows(&src).into_iter().find(|r| r.name == name);
+                let sound = row.and_then(|r| crate::steps::to_steps(&r.pattern).map(|s| crate::steps::main_sound(&s, &name))).unwrap_or_else(|| name.clone());
+                let v = ev.first().map(|e| e.v).or_else(|| crate::voice::Drum::from_name(&sound).map(lang::Value::Drum)).unwrap_or(lang::Value::Drum(crate::voice::Drum::Bd));
+                Some((v, sound))
+            }
+        };
+        if let Some(k) = self.keys.as_mut() {
+            k.slot = d * lang::MAX_TRACKS + ti;
+            k.drum = drum;
+        }
+        true
+    }
+
+    /// Ouvre l'entrée MIDI du clavier : par numéro ou morceau de nom, ou la seule branchée.
+    pub fn keys_open(&mut self, spec: Option<&str>) {
+        let names: Vec<String> = match midir::MidiInput::new("platine") {
+            Ok(mi) => mi.ports().iter().map(|p| mi.port_name(p).unwrap_or_default()).collect(),
+            Err(e) => {
+                say(format!("  clavier : MIDI indisponible ({e})"));
+                return;
+            }
+        };
+        let spec = match spec {
+            Some(s) => s.to_string(),
+            None if names.len() == 1 => "0".into(),
+            None if names.is_empty() => {
+                say("  clavier : aucune entrée MIDI branchée — les touches libres d'un contrôleur ouvert avec --midi-ctl jouent aussi");
+                return;
+            }
+            None => {
+                let list: Vec<String> = names.iter().enumerate().map(|(i, n)| format!("{i}: {n}")).collect();
+                say(format!("  clavier : plusieurs entrées MIDI — `clavier port N` : {}", list.join(" · ")));
+                return;
+            }
+        };
+        let (Some(me), Some(shared)) = (Some(self.me.clone()), self.shared_arc.clone()) else { return };
+        let handler: crate::midi::Handler = Box::new(move |msg: &[u8]| {
+            if let Some(c) = me.upgrade()
+                && let Ok(mut c) = c.lock()
+            {
+                c.on_key_msg(msg, &shared);
+            }
+        });
+        self.keys_in = None;
+        match crate::midi::open_input(&spec, crate::midi::InputUse { clock: None, other: Some(handler) }, say) {
+            Ok((conn, name)) => {
+                say(format!("  🎹 entrée MIDI du clavier : {name}"));
+                self.keys_in = Some((conn, name));
+            }
+            Err(e) => say(format!("  clavier : {e}")),
+        }
+    }
+
+    fn on_key_msg(&mut self, msg: &[u8], shared: &Shared) {
+        if let Some((k, vel, on)) = crate::clavier::note_msg(msg) {
+            self.key_note(k, vel, on, shared);
+        }
+    }
+
+    /// Une touche du clavier : la note s'entend tout de suite ; en enregistrement, elle s'écrit
+    /// au pas le plus proche de la boucle, et sa longueur quand elle est relâchée.
+    pub fn key_note(&mut self, key: u8, vel: f32, on: bool, shared: &Shared) {
+        let Some(k) = self.keys.as_mut() else { return };
+        let value = match &k.drum {
+            Some((v, _)) => *v,
+            None => lang::Value::Note(key as f32),
+        };
+        let _ = self.tx.send(Cmd::Live { slot: k.slot, key, value: on.then_some(value), vel: vel.max(0.05) });
+        let pos = shared.pos_now();
+        if on {
+            let step = k.rec.as_mut().filter(|r| pos >= r.start - 1.0 / 32.0).map(|r| {
+                let s = r.take.push(crate::clavier::step_at(pos, r.start, r.take.bars), key as i32);
+                r.dirty = true;
+                s
+            });
+            k.down.insert(key, (pos, step));
+        } else if let Some((p0, step)) = k.down.remove(&key)
+            && let (Some(s), Some(r)) = (step, k.rec.as_mut())
+        {
+            r.take.set_len(s, key as i32, crate::clavier::len_between(p0, pos));
+            r.dirty = true;
+        }
+    }
+
+    /// `clavier rec 4` : enregistre une boucle de 4 mesures à partir de la prochaine mesure.
+    pub fn keys_rec(&mut self, bars: u32, shared: &Shared) {
+        let Some(k) = self.keys.as_ref() else {
+            say("  clavier : choisis d'abord la piste (`clavier a lead`)");
+            return;
+        };
+        if !shared.running.load(Ordering::Relaxed) {
+            say("  clavier : lance la lecture (l'enregistrement suit les mesures du maître)");
+            return;
+        }
+        let before = self.decks[k.deck]
+            .as_ref()
+            .and_then(|f| std::fs::read_to_string(&f.path).ok())
+            .and_then(|src| crate::steps::rows(&src).into_iter().find(|r| r.name == k.track).map(|r| r.pattern))
+            .unwrap_or_else(|| "~".into());
+        let start = shared.pos_now().floor() + 1.0;
+        let take = crate::clavier::Take::new(bars);
+        say(format!(
+            "  ● clavier : boucle de {} mesure(s) sur `{}`, à partir de la mesure {} — chaque tour s'écrit dans le set et rejoue ; `clavier rec off` pour finir",
+            take.bars,
+            k.track,
+            start as i64 + 1
+        ));
+        if let Some(k) = self.keys.as_mut() {
+            k.rec = Some(KeyRec { take, start, before, dirty: false, written: -1 });
+        }
+    }
+
+    /// Fin de l'enregistrement : la dernière prise est écrite.
+    pub fn keys_rec_off(&mut self) {
+        if self.keys.as_ref().is_some_and(|k| k.rec.is_some()) {
+            self.keys_write();
+            if let Some(r) = self.keys.as_mut().and_then(|k| k.rec.take()) {
+                say(format!("  ■ clavier : {} note(s) gardée(s) dans le set — `back` pour revenir en arrière", r.take.notes()));
+            }
+        } else {
+            say("  clavier : pas d'enregistrement en cours");
+        }
+    }
+
+    /// `clavier efface` : la prise est oubliée, la piste reprend son motif d'avant.
+    pub fn keys_clear(&mut self) {
+        let Some((d, track, before)) = self.keys.as_mut().and_then(|k| k.rec.as_mut().map(|r| (k.deck, k.track.clone(), r.before.clone()))) else {
+            say("  clavier : pas d'enregistrement en cours");
+            return;
+        };
+        if let Some(r) = self.keys.as_mut().and_then(|k| k.rec.as_mut()) {
+            r.take.hits.clear();
+            r.dirty = false;
+        }
+        if self.write_track(d, &track, &before) {
+            say(format!("  clavier : prise effacée, `{track}` reprend « {before} »"));
+        }
+    }
+
+    pub fn keys_off(&mut self) {
+        if self.keys.as_ref().is_some_and(|k| k.rec.is_some()) {
+            self.keys_rec_off();
+        }
+        if let Some(k) = self.keys.take() {
+            for key in k.down.keys() {
+                let _ = self.tx.send(Cmd::Live { slot: k.slot, key: *key, value: None, vel: 0.0 });
+            }
+        }
+        self.keys_in = None;
+        say("  clavier : off");
+    }
+
+    /// Juste avant la fin de chaque tour (un cinquième de mesure), la prise est écrite : le set
+    /// relu tombe sur le début du tour suivant, qui la rejoue.
+    fn keys_tick(&mut self, shared: &Shared) {
+        let Some(r) = self.keys.as_ref().and_then(|k| k.rec.as_ref()) else { return };
+        let rel = shared.pos_now() - r.start;
+        if rel < 0.0 {
+            return;
+        }
+        let bars = r.take.bars as f64;
+        let pass = (rel / bars).floor() as i64;
+        if r.dirty && rel - pass as f64 * bars >= bars - 0.2 && r.written != pass {
+            if let Some(r) = self.keys.as_mut().and_then(|k| k.rec.as_mut()) {
+                r.written = pass;
+            }
+            self.keys_write();
+        }
+    }
+
+    /// Écrit la prise dans la piste armée.
+    fn keys_write(&mut self) {
+        let Some(k) = self.keys.as_mut() else { return };
+        let Some(r) = k.rec.as_mut() else { return };
+        r.dirty = false;
+        if r.take.hits.is_empty() {
+            return;
+        }
+        let pattern = r.take.pattern(k.drum.as_ref().map(|(_, s)| s.as_str()));
+        let (d, track) = (k.deck, k.track.clone());
+        self.write_track(d, &track, &pattern);
+    }
+
+    /// Remplace le motif de la piste `track` du set de `d`.
+    fn write_track(&mut self, d: usize, track: &str, pattern: &str) -> bool {
+        let Some(path) = self.decks[d].as_ref().map(|f| f.path.clone()) else { return false };
+        let src = std::fs::read_to_string(&path).unwrap_or_default();
+        let Some(row) = crate::steps::rows(&src).into_iter().find(|r| r.name == track) else {
+            say(format!("  clavier : la piste `{track}` a disparu du set"));
+            return false;
+        };
+        if row.pattern == pattern {
+            return true;
+        }
+        match self.save_set_src(d, &crate::steps::replace(&src, &row, pattern)) {
+            Ok(()) => true,
+            Err(e) => {
+                say(format!("  ✗ clavier : {e}"));
+                false
+            }
+        }
+    }
+
+    /// `clavier` : où joue le clavier, son entrée, l'enregistrement, et les entrées MIDI.
+    pub fn keys_show(&self) {
+        match &self.keys {
+            Some(k) => {
+                let rec = k.rec.as_ref().map(|r| format!(" · ● boucle de {} mesure(s), {} note(s)", r.take.bars, r.take.notes())).unwrap_or_default();
+                say(format!("  🎹 clavier → `{}` du deck {}{rec}", k.track, deck_letter(k.deck)));
+            }
+            None => say("  clavier : off — `clavier a lead [saw]` le fait jouer la piste `lead` du set de A (créée au besoin)"),
+        }
+        match &self.keys_in {
+            Some((_, n)) => say(format!("  entrée : {n}")),
+            None => {
+                let names: Vec<String> = midir::MidiInput::new("platine").map(|mi| mi.ports().iter().map(|p| mi.port_name(p).unwrap_or_default()).collect()).unwrap_or_default();
+                if names.is_empty() {
+                    say("  entrées MIDI : aucune");
+                } else {
+                    say(format!("  entrées MIDI (`clavier port N`) : {}", names.iter().enumerate().map(|(i, n)| format!("{i}: {n}")).collect::<Vec<_>>().join(" · ")));
+                }
+            }
         }
     }
 
@@ -4975,6 +5617,9 @@ impl Control {
     }
 
     fn render_pads(&self, which: Vec<usize>) {
+        for &n in &which {
+            self.note_pad(n);
+        }
         let (tx, sr) = (self.tx.clone(), self.sr);
         let list: Vec<(usize, Option<crate::pads::Source>)> = which.into_iter().map(|n| (n, self.pads[n].clone())).collect();
         thread::spawn(move || {
@@ -5077,6 +5722,7 @@ impl Control {
                     None => crate::pads::Source::File(path.clone()),
                 });
                 crate::pads::save(&self.pads);
+                self.note_pad(pad);
             }
             Err(e) => say(format!("  ⚠ pad {n} : pas gardé sur le disque ({e}), mais jouable ce soir")),
         }
@@ -5504,6 +6150,15 @@ impl Control {
     /// Message MIDI du contrôleur → action affectée par `map` (set ou fichier de contrôleur).
     pub fn on_midi(&mut self, msg: &[u8], shared: &Shared) {
         use lang::{MapAction as A, MidiSrc};
+        // Clavier armé : les notes qu'aucune affectation n'utilise le font jouer.
+        if self.keys.is_some()
+            && self.learn.is_none()
+            && let Some((k, vel, on)) = crate::clavier::note_msg(msg)
+            && !self.maps.iter().any(|m| m.src == MidiSrc::Note(k))
+        {
+            self.key_note(k, vel, on, shared);
+            return;
+        }
         let Some(&status) = msg.first() else { return };
         let ch = (status & 0x0F) + 1;
         // Relâchement d'un bouton : seul le roll s'en sert (on le tient, puis on lâche).
@@ -5854,8 +6509,13 @@ Morceaux
   stem a voix off|on|solo|0.5  un stem coupé, rétabli, seul ou dosé (batterie, basse, melodie aussi) | `stems` : état, `stems stop`, `stems vider`
   capture a [4] [voix] [pad 5|set]  la phrase en cours de A (ou un seul stem), prise dans le fichier : boucle calée sur un pad, ou sample + piste du set .dj
   mashup [a b] | mashup ? | off la voix de A sur l'instru de B (tempo, tonalité, phrase calés) | idées dans la bibliothèque | retour
-  transcris a [4]          batterie et basse de la phrase en cours écrites en set .dj calé sur le morceau, chargé sur un deck libre
+  transcris a [4]          batterie, basse, accords, mélodie et chant de la phrase en cours, en set .dj calé sur le morceau, chargé sur un deck libre
+  edit a [long|court|intro x2|break 0|3 16]  edit DJ du morceau (sections : `edit a`), en FLAC dans « Edits Platine », même grille, chargé sur A s'il ne joue pas
+  clavier a lead [saw]     ton clavier MIDI joue la piste `lead` du set de A (créée au besoin) ; les touches libres du contrôleur aussi
+  clavier rec [4] | rec off | efface  boucle de 4 mesures : ce que tu joues est quantifié et écrit dans le set à chaque tour | fin | prise effacée
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
+  script on [f.mix] | off  le mix devient du code : chaque geste noté à la ms (démarre aussi avec `rec on`) | script : état
+  script rendu [f.mix]     rejoue le script corrigé hors-ligne en WAV 24 bits (`platine script f.mix` en ligne de commande)
   publier [FICHIER] [lufs N]  mix prêt à publier : silences coupés, fondus, sonie -11 LUFS, crêtes -1 dB, FLAC (+ MP3 si ffmpeg)
   publier auto on|off      publie seul à chaque `rec off` (activé par défaut)
   analyse [tout|stop]      estime énergie, ambiance et style des morceaux de la bibliothèque (en fond ; `find hypnotique`)
@@ -6239,10 +6899,12 @@ fn band_index(s: &str) -> Option<usize> {
 }
 
 /// Exécute une commande. Renvoie `true` pour quitter.
-pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared) -> bool {
+pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared) -> bool {
     let parts: Vec<&str> = line.split_whitespace().collect();
+    // Par la porte du contrôle : le journal du mix note aussi ces gestes.
+    let jtx = ctl.lock().unwrap().tx.clone();
     let send = |c: Cmd| {
-        let _ = tx.send(c);
+        let _ = jtx.send(c);
     };
     let num = |s: &str| s.replace(',', ".").parse::<f32>().ok();
     let mut c = ctl.lock().unwrap();
@@ -6547,6 +7209,24 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             }
         }
         ["rec", "off" | "stop"] => c.rec_stop(shared),
+        ["script" | "mixcode"] => c.script_show(),
+        ["script" | "mixcode", "on" | "start", file @ ..] => {
+            let file = (!file.is_empty()).then(|| PathBuf::from(file.join(" ").trim_matches('"')));
+            match c.script_start(file, shared) {
+                Ok(f) => say(format!("  ● mix en code : {} — chaque geste y est noté ; `script off` pour fermer, `script rendu` pour rejouer", f.display())),
+                Err(e) => say(format!("  ✗ {e}")),
+            }
+        }
+        ["script" | "mixcode", "off" | "stop" | "fin"] => {
+            if c.script_stop().is_none() {
+                say("  pas de mix en code en cours (`script on`)");
+            }
+        }
+        ["script" | "mixcode", "rendu" | "render", file @ ..] => {
+            let file = (!file.is_empty()).then(|| PathBuf::from(file.join(" ").trim_matches('"')));
+            c.script_render(file);
+        }
+        ["script" | "mixcode", ..] => say("  usage : script on [fichier.mix] | script off | script rendu [fichier.mix] | script (état)"),
         ["now"] | ["now", "on"] => c.now_start(false, crate::now::PORT),
         ["now", "lan"] => c.now_start(true, crate::now::PORT),
         ["now", "on", p] => match p.parse::<u16>() {
@@ -6641,9 +7321,20 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             (Some(a), Some(b)) if a != b => c.mashup(Some(a), Some(b), shared),
             _ => say("  usage : mashup a b — la voix de A sur l'instru de B"),
         },
+        ["clavier" | "keys" | "keyboard"] => c.keys_show(),
+        ["clavier" | "keys" | "keyboard", "off"] => c.keys_off(),
+        ["clavier" | "keys" | "keyboard", "port", p] => c.keys_open(Some(p)),
+        ["clavier" | "keys" | "keyboard", "rec"] => c.keys_rec(4, shared),
+        ["clavier" | "keys" | "keyboard", "rec", "off" | "stop" | "fin"] => c.keys_rec_off(),
+        ["clavier" | "keys" | "keyboard", "rec", n] if n.parse::<u32>().is_ok_and(|n| (1..=16).contains(&n)) => c.keys_rec(n.parse().unwrap_or(4), shared),
+        ["clavier" | "keys" | "keyboard", "efface" | "clear" | "annule"] => c.keys_clear(),
+        ["clavier" | "keys" | "keyboard", w, track, rest @ ..] if deck_of(w).is_some() && rest.len() <= 1 => c.keys_arm(deck_of(w).unwrap_or(0), track, rest.first().copied()),
+        ["clavier" | "keys" | "keyboard", ..] => say("  usage : clavier a lead [saw] | clavier rec [4] | clavier rec off | clavier efface | clavier port N | clavier off"),
+        ["edit", w, rest @ ..] if deck_of(w).is_some() => c.edit_track(deck_of(w).unwrap_or(0), rest, shared),
+        ["edit", ..] => say("  usage : edit a (ses sections) | edit a long | edit a court | edit a intro x2 | edit a break 0 | edit a 3 16 | edit a 1-16 1-16 17-96"),
         ["transcris" | "transcrire" | "transcribe", w, rest @ ..] if rest.len() <= 1 => match (deck_of(w), rest.first().map_or(Some(4), |n| n.parse::<u32>().ok())) {
             (Some(d), Some(b)) => c.transcribe(d, b, shared),
-            _ => say("  usage : transcris a [4] — batterie et basse de la phrase en cours écrites en set .dj"),
+            _ => say("  usage : transcris a [4] — batterie, basse, accords, mélodie et chant de la phrase en cours écrits en set .dj"),
         },
         ["stems"] => c.stems_show(shared),
         ["stems", "file" | "queue" | "prepare" | "prepa"] => c.stems_prepare_queue(),
@@ -6890,10 +7581,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 107] = [
+            const CMDS: [&str; 110] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -7068,6 +7759,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         let mut c = ctl.lock().unwrap();
         c.cue_name = cue_name.clone();
         c.me = Arc::downgrade(&ctl);
+        c.shared_arc = Some(shared.clone());
         c.out_tx = Some(out_tx);
         c.out_name = dev_name.clone();
         let _ = console.set(Arc::downgrade(&ctl));
@@ -8495,6 +9187,97 @@ mod tests {
         assert!(replace_line(src, 9, "", "x").is_none());
     }
 
+    /// `script on` : l'état de départ puis chaque geste, dans un script qui se relit.
+    #[test]
+    fn le_mix_s_ecrit_en_code() {
+        let dir = std::env::temp_dir().join(format!("platine-script-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let set = dir.join("jam.dj");
+        std::fs::write(&set, "bpm 120\nkick \"bd*4\"\n").unwrap();
+        c.load(0, &set).unwrap();
+        c.strips[1].vol = 0.7;
+        let file = dir.join("soir.mix");
+        let _ = rx.try_iter().count();
+        assert_eq!(c.script_start(Some(file.clone()), &sh).unwrap(), file);
+        assert!(c.script_start(None, &sh).is_err(), "un seul script à la fois");
+        c.deck_cmd(0, DeckOp::Eq(0, 0.0));
+        let _ = c.tx.send(Cmd::Xfade { to: 1.0, bars: 8.0 });
+        assert_eq!(rx.try_iter().count(), 2, "le moteur reçoit les gestes");
+        assert_eq!(c.script_stop(), Some(file.clone()));
+        assert_eq!(c.script_stop(), None);
+        let txt = std::fs::read_to_string(&file).unwrap();
+        for want in ["tempo ", "position ", "code a \"", "          | kick \"bd*4\"", "b vol 0.7", "a eq 0 0", "xf 1 8", "play off", "fin"] {
+            assert!(txt.contains(want), "« {want} » manque :\n{txt}");
+        }
+        let steps = crate::mixcode::parse(&txt).unwrap();
+        assert!(steps.iter().any(|(_, s)| matches!(s, crate::mixcode::Step::Code { deck: 0, src, .. } if src.contains("bpm 120"))));
+        assert!(matches!(steps.last(), Some((_, crate::mixcode::Step::End))));
+        assert_eq!(c.last_script.as_deref(), Some(file.as_path()));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Clavier : armer une piste (créée), enregistrer une boucle de 2 mesures, jouer des notes à
+    /// des positions connues ; à la fin du tour la prise est écrite dans le set. Sans clavier MIDI
+    /// (les notes arrivent par `key_note`), dans un dossier temporaire.
+    #[test]
+    fn clavier_enregistre_dans_le_set() {
+        let dir = std::env::temp_dir().join(format!("platine-clavier-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let set = dir.join("jam.dj");
+        std::fs::write(&set, "bpm 120\nkick \"bd*4\"\n").unwrap();
+        c.load(0, &set).unwrap();
+        let lead = |set: &Path| crate::steps::rows(&std::fs::read_to_string(set).unwrap()).into_iter().find(|r| r.name == "lead").map(|r| r.pattern);
+        c.keys_arm(0, "lead", Some("saw"));
+        assert!(std::fs::read_to_string(&set).unwrap().contains("lead   saw \"~\""));
+        assert_eq!(c.keys.as_ref().map(|k| k.slot), Some(1), "deuxième piste du deck A");
+        c.keys_rec(2, &sh);
+        assert!(c.keys.as_ref().unwrap().rec.is_none(), "pas d'enregistrement à l'arrêt");
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_pos(4.5);
+        c.keys_rec(2, &sh);
+        assert_eq!(c.keys.as_ref().unwrap().rec.as_ref().unwrap().start, 5.0, "à partir de la prochaine mesure");
+        let _ = rx.try_iter().count();
+        // Avant le départ : entendue, pas écrite.
+        sh.test_pos(4.8);
+        c.key_note(50, 0.8, true, &sh);
+        c.key_note(50, 0.0, false, &sh);
+        for (pos, key, on) in [(5.0, 60, true), (5.125, 60, false), (5.25, 64, true), (5.5, 64, false), (6.0, 67, true), (6.0, 71, true), (7.0, 67, false), (7.0, 71, false)] {
+            sh.test_pos(pos);
+            c.key_note(key, 0.9, on, &sh);
+        }
+        let live: Vec<(u8, bool)> = rx.try_iter().filter_map(|m| if let Cmd::Live { key, value, slot: 1, .. } = m { Some((key, value.is_some())) } else { None }).collect();
+        assert_eq!(live.len(), 10, "chaque touche s'entend : {live:?}");
+        assert_eq!(c.keys.as_ref().unwrap().rec.as_ref().unwrap().take.notes(), 4);
+        // Pas encore la fin du tour : rien d'écrit.
+        sh.test_pos(6.5);
+        c.keys_tick(&sh);
+        assert_eq!(lead(&set).as_deref(), Some("~"));
+        sh.test_pos(6.85);
+        c.keys_tick(&sh);
+        let p = lead(&set).unwrap();
+        assert_eq!(p, "<[c4 ~ e4 _ ~ ~ ~ ~] [g4,b4]>");
+        // Effacer : la piste reprend son motif d'avant.
+        c.keys_clear();
+        assert_eq!(lead(&set).as_deref(), Some("~"));
+        // Batterie : la touche joue le son de la piste.
+        c.keys_rec_off();
+        c.keys_arm(0, "kick", None);
+        let _ = rx.try_iter().count();
+        c.key_note(36, 1.0, true, &sh);
+        assert!(matches!(rx.try_iter().next(), Some(Cmd::Live { slot: 0, value: Some(lang::Value::Drum(crate::voice::Drum::Bd)), .. })));
+        c.keys_off();
+        assert!(c.keys.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Capture vers un set, mashup, transcription, et action qui attend des stems — sur deux
     /// morceaux fabriqués (aucun fichier de l'utilisateur touché : tout va dans un dossier temporaire).
     #[test]
@@ -8569,7 +9352,7 @@ mod tests {
         c.transcribe(0, 4, &sh);
         let file = dir.join("a (transcrit).dj");
         let src = std::fs::read_to_string(&file).unwrap();
-        assert!(src.contains("kick  \"bd*4\""), "{src}");
+        assert!(src.contains("kick   \"bd*4\""), "{src}");
         assert_eq!(c.decks[3].as_ref().map(|f| f.path.clone()), Some(std::fs::canonicalize(&file).unwrap()));
         assert!(c.decks[3].as_ref().unwrap().error.is_none());
 
