@@ -12,10 +12,14 @@ dir="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [ "${1:-}" = "--hook" ]; then
     # L'appel d'outil brut (JSON) : il suffit d'y trouver la commande, sans le décoder.
     payload="$(cat)"
+    # Tri rapide sur le texte brut, puis la vraie commande : `cargo install … --path` en tête de
+    # ligne ou après `&&`, `;`, `||` (pas une mention dans un message de commit).
     case "$payload" in
         *"cargo install"*"--path"*) ;;
         *) exit 0 ;;
     esac
+    cmd="$(printf '%s' "$payload" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{process.stdout.write(String((JSON.parse(s).tool_input||{}).command||""))}catch{}})')"
+    printf '%s\n' "$cmd" | grep -Eq '(^|&&|;|\|\|)[[:space:]]*cargo install[^`"#]*--path' || exit 0
 fi
 
 cd "$dir"
