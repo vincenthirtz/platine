@@ -91,6 +91,8 @@ pub struct LiveOpts {
     pub cue: Option<String>,
     /// Console texte simple au lieu de l'interface plein écran.
     pub plain: bool,
+    /// Interface du terminal (ratatui) au lieu de la fenêtre graphique.
+    pub tui: bool,
     /// Entrée audio (platine vinyle, autre table, « pc:<sortie> » pour capter ce que joue le PC).
     pub input: Option<String>,
     /// Ableton Link dès le départ.
@@ -1459,6 +1461,21 @@ impl Control {
         say(format!("  {} : entrée audio (volume, EQ, filtre, casque et crossfader comme un deck)", deck_letter(deck)));
     }
 
+    /// Au lancement avec `--input` : si le crossfader coupe le côté de l'entrée, il passe au milieu
+    /// pour qu'on l'entende tout de suite (avec le set). Renvoie vrai s'il a bougé.
+    pub fn center_for_input(&mut self, deck: usize) -> bool {
+        let muted = match self.strips[deck].assign {
+            SIDE_A => self.xf > 0.95,
+            SIDE_B => self.xf < 0.05,
+            _ => false,
+        };
+        if muted {
+            self.set_xf(0.5, 0.0);
+            say(format!("  crossfader au milieu : on entend le set et l'entrée ({}) — `xf a` / `xf b` pour n'en garder qu'un", deck_letter(deck)));
+        }
+        muted
+    }
+
     pub fn eject(&mut self, deck: usize) {
         if !self.occupied(deck) {
             say(format!("  le deck {} est déjà vide", deck_letter(deck)));
@@ -1522,7 +1539,7 @@ impl Control {
         }
     }
 
-    fn deck_cmd(&self, d: usize, op: DeckOp) {
+    pub(crate) fn deck_cmd(&self, d: usize, op: DeckOp) {
         let _ = self.tx.send(Cmd::Deck { deck: d, op });
     }
 
@@ -3862,7 +3879,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
 pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), String> {
     let path = std::fs::canonicalize(path).map_err(|_| format!("fichier introuvable : {} (crée-le avec `platine new {}`)", path.display(), path.display()))?;
     let shown = path.display().to_string().trim_start_matches(r"\\?\").to_string();
-    let tui = !opts.plain && std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    // Fenêtre graphique par défaut ; --tui : interface du terminal ; --plain : console texte.
+    let term = std::io::stdout().is_terminal() && std::io::stdin().is_terminal();
+    let gui = !opts.plain && !opts.tui;
+    let tui = gui || (!opts.plain && term);
     let (log_tx, log_rx) = mpsc::channel::<String>();
     if tui {
         let _ = LOG.set(log_tx);
@@ -4074,6 +4094,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
             && let Some(d) = (1..DECKS).find(|&d| !c.occupied(d))
         {
             c.load_input(d);
+            c.center_for_input(d);
         }
         // Contrôleur : fichier donné, sinon controleur.map à côté du set.
         let map = opts.map.clone().or_else(|| path.parent().map(|p| p.join("controleur.map")).filter(|p| p.exists()));
@@ -4122,7 +4143,9 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         thread::spawn(move || session_loop(&ctl, &shared, &stop));
     }
 
-    if tui {
+    if gui {
+        crate::gui::run(&ctl, &cmd_tx, &shared, log_rx)?;
+    } else if tui {
         crate::tui::run(&ctl, &cmd_tx, &shared, log_rx).map_err(|e| e.to_string())?;
     } else {
         repl(&ctl, &cmd_tx, &shared);
@@ -5125,6 +5148,22 @@ mod tests {
         // Au chargement d'un autre morceau, ils disparaissent avec lui.
         c.auto_cues[0] = [None; 8];
         assert_eq!(c.cues_line(0), format!("1 ★ {}", clock(5.0)));
+    }
+
+    #[test]
+    fn crossfader_centre_pour_l_entree() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        c.strips[1].assign = SIDE_B;
+        assert!(c.center_for_input(1), "crossfader sur A : l'entrée (côté B) serait muette");
+        assert_eq!(c.xf, 0.5);
+        assert!(rx.try_iter().any(|m| matches!(m, Cmd::Xfade { to, bars } if to == 0.5 && bars == 0.0)));
+        assert!(!c.center_for_input(1), "déjà audible : on ne touche à rien");
+        c.set_xf(1.0, 0.0);
+        assert!(!c.center_for_input(1), "crossfader sur B : l'entrée s'entend déjà");
+        c.strips[2].assign = THRU;
+        c.set_xf(0.0, 0.0);
+        assert!(!c.center_for_input(2), "hors crossfader : toujours audible");
     }
 
     #[test]

@@ -45,16 +45,30 @@ Ouvre `monset.dj` dans VS Code à côté du terminal, et retire les `//` devant 
 
 | Commande | Rôle |
 |---|---|
-| `platine live a.dj [b.mp3] [options]` | joue en live (interface plein écran) ; le 2e fichier (set ou morceau) va sur le deck B |
+| `platine live a.dj [b.mp3] [options]` | joue en live (fenêtre graphique, ou `--tui` dans le terminal) ; le 2e fichier (set ou morceau) va sur le deck B |
 | `platine render set.dj -o x.wav --bars 16` | rendu hors-ligne ; `--stems` une piste par fichier, `--normalize` crête à -1 dBFS |
 | `platine check set.dj` | vérifie le code sans jouer (erreurs et remarques) ; `--json --stdin` pour les éditeurs |
 | `platine new set.dj --style house` | crée un set de départ, avec les samples de démo `brk` et `stab` |
 | `platine tuto [dossier]` | tutoriel en 8 leçons |
 | `platine devices` / `platine midi` | liste les sorties et entrées audio / les ports MIDI |
 
-Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--midi-out <port>`, `--midi-in <port>`, `--midi-ctl <port>` (contrôleur), `--midi-led <port>` (LED du contrôleur, si sa sortie a un autre nom), `--cue <sortie>` (casque de pré-écoute), `--midi-offset <ms>`, `--plain` (console texte simple, utile pour les scripts), `--input <entrée>` (platine vinyle, micro… ; `pc` = ce que joue le PC), `--link` (Ableton Link), `--map <fichier>` (affectations du contrôleur).
+Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--midi-out <port>`, `--midi-in <port>`, `--midi-ctl <port>` (contrôleur), `--midi-led <port>` (LED du contrôleur, si sa sortie a un autre nom), `--cue <sortie>` (casque de pré-écoute), `--midi-offset <ms>`, `--tui` (interface dans le terminal au lieu de la fenêtre), `--plain` (console texte simple, utile pour les scripts), `--input <entrée>` (platine vinyle, micro… ; `pc` = ce que joue le PC), `--link` (Ableton Link), `--map <fichier>` (affectations du contrôleur).
 
-### Interface live
+### Fenêtre graphique
+
+`platine live` ouvre une fenêtre de mixage avec de vrais boutons, à la souris :
+
+- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, SPOTIFY LIVE, DEMANDES et ⏺ REC ;
+- **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et zoom sur 8 temps avec la grille, les cues et les hot cues ;
+- **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (attrape-le pour pousser, retenir ou te déplacer), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
+- **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
+- **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
+- **bibliothèque** (redimensionnable) : recherche, tris, Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck ;
+- **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
+
+Les decks d'un set `.dj` montrent ses versions et ses pistes (clic : coupe / rétablit) ; une entrée audio a son bouton FOLLOW.
+
+### Interface du terminal (`--tui`)
 
 ```
 ╭ PLATINE — A set.dj · B suite.dj ─────────────────────────────────────────────────╮
@@ -451,7 +465,7 @@ platine live set.dj --input pc                    # capte ce que joue le PC (sor
 platine live set.dj --input "pc:CABLE Input" --device "Haut-parleurs"
 ```
 
-L'entrée arrive sur le premier deck libre à partir de B, avec sa tranche : volume, EQ, filtre, crossfader et casque. `load c input` la déplace. Le tempo d'un vinyle n'est pas connu d'avance : `follow` fait suivre au set le tempo de l'entrée, qu'il réanalyse toutes les 2 s. `follow off` arrête de le suivre.
+L'entrée arrive sur le premier deck libre à partir de B, avec sa tranche : volume, EQ, filtre, crossfader et casque. Au lancement, si le crossfader coupe son côté, il passe au milieu : tu entends le set et l'entrée ensemble (`xf a` / `xf b` pour n'en garder qu'un). `load c input` en cours de soirée ne touche pas au crossfader. `load c input` la déplace. Le tempo d'un vinyle n'est pas connu d'avance : `follow` fait suivre au set le tempo de l'entrée, qu'il réanalyse toutes les 2 s. `follow off` arrête de le suivre.
 
 `--input pc` capte la musique d'un autre lecteur, mais il faut que ce lecteur joue sur **une autre sortie** que Platine, sinon le son bouclerait (Platine refuse ce cas). Avec un câble virtuel (VB-Cable, Voicemeeter) :
 1. le lecteur joue dans le câble ;
@@ -775,7 +789,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.9.0.vsix --force
+code --install-extension platine-dj-0.10.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -785,7 +799,8 @@ node test-lib.js     # tests de la logique de l'extension
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
   live.rs     sortie et entrée audio (cpal, reconnexion), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
-  tui.rs      interface plein écran (ratatui), bibliothèque, raccourcis du deck actif
+  gui.rs      fenêtre graphique (egui) : decks, platines, pads, table de mixage, formes d'onde, bibliothèque, ligne de commande
+  tui.rs      interface du terminal (ratatui, `--tui`), bibliothèque, raccourcis du deck actif
   library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8
   spotify.rs  Spotify (OAuth PKCE, API Web) : playlists et titres likés → listes associées à tes fichiers, synchro, playlist de la soirée en direct, recherche pour le public, tracklist → playlist
   structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses, cues automatiques

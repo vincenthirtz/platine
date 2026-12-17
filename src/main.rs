@@ -5,6 +5,7 @@ mod bilan;
 mod demandes;
 mod dsp;
 mod engine;
+mod gui;
 mod key;
 mod lang;
 mod library;
@@ -263,6 +264,7 @@ Platine — DJ live coding
       --input <entrée>                  entrée audio sur un deck (platine vinyle… ; pc:<sortie> = ce que joue le PC)
       --link                            Ableton Link (Rekordbox, Traktor, Serato, Ableton…)
       --map <fichier>                   affectations du contrôleur (écrites par `learn`)
+      --tui                             interface dans le terminal au lieu de la fenêtre
       --plain                           console texte au lieu de l'interface
   platine render <set.dj> [-o x.wav] [--bars 16]   rendu hors-ligne en WAV
       --stems                           + une piste par fichier (dossier <nom>-pistes/)
@@ -360,6 +362,7 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
             cue: opt(args, &["--cue"]),
             midi_offset,
             plain: args.iter().any(|a| a == "--plain"),
+            tui: args.iter().any(|a| a == "--tui"),
             input: opt(args, &["--input"]),
             link: args.iter().any(|a| a == "--link"),
             map: opt(args, &["--map"]).map(PathBuf::from),
