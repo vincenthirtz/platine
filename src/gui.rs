@@ -727,6 +727,8 @@ impl eframe::App for Gui {
             .resizable(true)
             .default_size(190.0)
             .min_size(110.0)
+            // Les decks gardent toujours de la place (barre 46, console 104, formes d'onde 168).
+            .max_size((ctx.content_rect().height() - 46.0 - 104.0 - 168.0 - 220.0).max(110.0))
             .frame(
                 egui::Frame::new()
                     .fill(BG)
@@ -2296,8 +2298,14 @@ impl Gui {
     // ─── Bibliothèque ───────────────────────────────────────────────────────
 
     fn library(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
-        // Le panneau garde sa hauteur d'un onglet à l'autre (sinon il se rétrécit au contenu).
-        ui.set_min_height(ui.available_height().max(0.0));
+        // Le panneau prend exactement la hauteur choisie, quel que soit l'onglet : le contenu
+        // est dessiné dans une zone fixe, rognée. S'il débordait, egui agrandirait le panneau
+        // à chaque image (jusqu'à cacher les decks).
+        let rect = ui.available_rect_before_wrap();
+        ui.allocate_rect(rect, Sense::hover());
+        let mut inner = ui.new_child(egui::UiBuilder::new().max_rect(rect).layout(egui::Layout::top_down(egui::Align::Min)));
+        inner.shrink_clip_rect(rect);
+        let ui = &mut inner;
         match self.tab {
             Tab::Tracks => self.tracks_tab(ui, s, acts),
             Tab::Spotify => self.spotify_tab(ui, s, acts),
