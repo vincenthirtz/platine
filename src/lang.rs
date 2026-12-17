@@ -243,6 +243,7 @@ pub enum MapAction {
     DeckPlay(usize),
     CuePoint(usize),
     Sync(usize),
+    Keylock(usize),
     Hot(usize, u8),
     Loop(usize, f32),
     Jump(usize, f32),
@@ -300,6 +301,7 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::DeckPlay(d) => format!("play {}", l(*d)),
         MapAction::CuePoint(d) => format!("cuepoint {}", l(*d)),
         MapAction::Sync(d) => format!("sync {}", l(*d)),
+        MapAction::Keylock(d) => format!("keylock {}", l(*d)),
         MapAction::Hot(d, n) => format!("hot {} {n}", l(*d)),
         MapAction::Loop(d, b) => format!("loop {} {b}", l(*d)),
         MapAction::Jump(d, b) => format!("jump {} {b}", l(*d)),
@@ -690,7 +692,7 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     Ok(set)
 }
 
-const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | hot D 1..8 | loop D 4 | jump D -16 ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
+const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | jump D -16 ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
 
 fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
     let mut i = 1;
@@ -778,6 +780,7 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
         (MidiSrc::Note(_), "cue") => MapAction::Cue(word_at(toks, &mut i, ln, "cue")?),
         (MidiSrc::Note(_), "cuepoint") => MapAction::CuePoint(deck(&mut i)?),
         (MidiSrc::Note(_), "sync") => MapAction::Sync(deck(&mut i)?),
+        (MidiSrc::Note(_), "keylock" | "key") => MapAction::Keylock(deck(&mut i)?),
         (MidiSrc::Note(_), "hot") => {
             let d = deck(&mut i)?;
             let n = num_at(toks, &mut i, ln, "hot")?;
@@ -1336,11 +1339,12 @@ mod tests {
         let s = p("kick \"bd\"\nmap cc 21 filter\nmap cc 22 fader kick\nmap note 36 kill low\nmap cc 7 bpm 100 140").unwrap();
         assert_eq!(s.maps.len(), 4);
         assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), ch: None, action: MapAction::Fader("kick".into()) });
-        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low").unwrap();
+        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b").unwrap();
         assert_eq!(d.maps[0], Mapping { src: MidiSrc::Cc(19), ch: Some(2), action: MapAction::Vol(1) });
         assert_eq!(d.maps[1].action, MapAction::DeckPlay(0));
         assert_eq!(d.maps[2], Mapping { src: MidiSrc::Bend, ch: Some(1), action: MapAction::Pitch(0, 8.0) });
         assert_eq!(d.maps[5].action, MapAction::DeckEq(1, 0));
+        assert_eq!(d.maps[6].action, MapAction::Keylock(1));
         // Réécriture fidèle (pour `learn`).
         let again = p(&d.maps.iter().map(map_line).collect::<Vec<_>>().join("\n")).unwrap();
         assert_eq!(again.maps, d.maps);

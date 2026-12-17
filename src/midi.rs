@@ -82,6 +82,16 @@ pub fn clock_out(spec: &str, shared: Arc<Shared>, offset_ms: f64) -> Result<Cloc
     Ok(ClockOut { stop, thread: Some(thread), name: names[i].clone() })
 }
 
+/// Ouvre un port de sortie (retour des LED vers le contrôleur).
+pub fn open_output(spec: &str) -> Result<(midir::MidiOutputConnection, String), String> {
+    let mo = MidiOutput::new("platine").map_err(|e| e.to_string())?;
+    let ports = mo.ports();
+    let names: Vec<String> = ports.iter().map(|p| mo.port_name(p).unwrap_or_default()).collect();
+    let i = find(&names, spec)?;
+    let conn = mo.connect(&ports[i], "platine-led").map_err(|e| e.to_string())?;
+    Ok((conn, names[i].clone()))
+}
+
 /// Boucle de l'horloge sortante : suit la position *audible* du moteur.
 fn clock_loop(shared: &Shared, offset_ms: f64, stop: &AtomicBool, mut send: impl FnMut(u8)) {
     let mut sched = TickScheduler::default();

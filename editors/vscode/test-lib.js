@@ -25,7 +25,7 @@ assert.deepStrictEqual(labels('map '), ['cc', 'note', 'bend']);
 assert.ok(labels('map cc 21 ').includes('xfade') && !labels('map cc 21 ').includes('tap'));
 assert.ok(labels('map note 36 ').includes('scene'));
 assert.deepStrictEqual(labels('map note 36 mute '), ['kick', 'bass']);
-assert.ok(labels('map note 11 ').includes('ch') && labels('map note 11 ').includes('hot'));
+assert.ok(labels('map note 11 ').includes('ch') && labels('map note 11 ').includes('hot') && labels('map note 11 ').includes('keylock'));
 assert.ok(labels('map note 11 ch 1 ').includes('cuepoint') && !labels('map note 11 ch 1 ').includes('ch'), 'action après le canal');
 assert.deepStrictEqual(labels('map bend ch 1 '), ['pitch']);
 assert.deepStrictEqual(labels('map cc 19 ch 2 vol '), ['a', 'b', 'c', 'd']);

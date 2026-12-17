@@ -52,7 +52,7 @@ Ouvre `monset.dj` dans VS Code à côté du terminal, et retire les `//` devant 
 | `platine tuto [dossier]` | tutoriel en 8 leçons |
 | `platine devices` / `platine midi` | liste les sorties et entrées audio / les ports MIDI |
 
-Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--midi-out <port>`, `--midi-in <port>`, `--midi-ctl <port>` (contrôleur), `--cue <sortie>` (casque de pré-écoute), `--midi-offset <ms>`, `--plain` (console texte simple, utile pour les scripts), `--input <entrée>` (platine vinyle, micro… ; `pc` = ce que joue le PC), `--link` (Ableton Link), `--map <fichier>` (affectations du contrôleur).
+Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--midi-out <port>`, `--midi-in <port>`, `--midi-ctl <port>` (contrôleur), `--midi-led <port>` (LED du contrôleur, si sa sortie a un autre nom), `--cue <sortie>` (casque de pré-écoute), `--midi-offset <ms>`, `--plain` (console texte simple, utile pour les scripts), `--input <entrée>` (platine vinyle, micro… ; `pc` = ce que joue le PC), `--link` (Ableton Link), `--map <fichier>` (affectations du contrôleur).
 
 ### Interface live
 
@@ -175,15 +175,20 @@ Un morceau chargé seul impose son tempo au set.
 | `loop D 4` / `loop D off` | boucle de 4 temps (calée sur la grille) / sortie de boucle |
 | `jump D 16` / `jump D -16` | saute de 16 temps en avant / en arrière, sans perdre la phase |
 | `seek D 1:30` | va à 1 min 30 |
-| `sync D off` / `pitch D 2.5` | joue au pitch, en %, comme sur une platine (sans keylock) |
+| `sync D off` / `pitch D 2.5` | joue au pitch, en %, comme sur une platine |
+| `key D` / `key D off` | keylock (actif par défaut) : le tempo change sans changer la hauteur ; coupé, la hauteur suit le tempo comme sur un vinyle |
 | `master D` / `master off` | le tempo du set suit ce morceau joué au pitch |
 | `grid D bpm 127.5` | corrige le tempo détecté ; aussi `grid D here` (1er temps ici), `grid D +10` (décale de 10 ms), `grid D x2`, `grid D /2` |
 
 Dans l'interface, chaque morceau a sa ligne :
-- avancement et temps ;
+- un aperçu du morceau entier, la partie jouée assombrie, et le temps ;
 - bpm, `SYNC` ou pitch en % ;
-- les états `BOUCLE` et `MAÎTRE` ;
+- les états `KEY` (keylock), `BOUCLE` et `MAÎTRE` ;
 - le niveau.
+
+En dessous, une **forme d'onde défilante** montre 8 temps autour de la tête de lecture `┃`, pour voir arriver un break ou un drop. Ses couleurs suivent le contenu : basses en rouge, médiums en ambre, aigus en bleu. En fond, les temps sont marqués en gris et le premier temps de chaque mesure plus clair ; le point de cue apparaît en orange et les hot cues en vert. Il faut un terminal qui affiche les couleurs 24 bits, comme Windows Terminal ou VS Code.
+
+Le keylock étire le son par petits grains de 30 ms recalés les uns sur les autres (WSOLA). Il est transparent quand le tempo ne change pas. Au-delà de ±10 % environ, on peut entendre un léger flou ou un dédoublement des attaques.
 
 ### Console : une tranche par deck
 
@@ -224,7 +229,7 @@ learn
 ```
 
 `learn` demande les contrôles un par un, pour les decks A et B puis le crossfader :
-- play, CUE, sync, casque ;
+- play, CUE, sync, keylock, casque ;
 - hot cues 1 à 4, boucle ;
 - volume, EQ aigus / médiums / basses, filtre ;
 - pitch, jog.
@@ -234,14 +239,25 @@ Touche le bouton ou tourne le potard demandé. `skip` passe un contrôle absent.
 ```
 map note 11 ch 1 play a         // ch : canal MIDI (1 à 16), si le contrôleur en utilise un par deck
 map note 12 ch 1 cuepoint a
-map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, loop a 4, jump a -16
+map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, loop a 4, jump a -16
 map cc 19 ch 1 vol a
 map cc 7 ch 1 eq a high         // eq D low|mid|high, filter D
 map bend ch 1 pitch a 8         // fader de pitch 14 bits, ±8 % (une plage négative l'inverse)
 map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à l'arrêt
 ```
 
-Pas encore de retour lumineux (LED) vers le contrôleur.
+**LED** : Platine allume les boutons de ton contrôleur selon son état, sur la sortie MIDI du même nom que `--midi-ctl` (sinon, `--midi-led <port>`) :
+
+| Bouton | LED |
+|---|---|
+| play | allumée en lecture ; clignote en rythme si le morceau est prêt ou attend son départ |
+| CUE | allumée à l'arrêt sur le point de cue ; clignote à l'arrêt ailleurs |
+| sync, keylock, boucle, kill, solo, scène, casque | allumée quand c'est actif |
+| hot cue | allumée si le hot cue est posé |
+| mute | allumée quand la piste est coupée |
+| tap | flashe sur chaque temps |
+
+Platine envoie un Note On sur la note et le canal du bouton : vélocité 127 pour allumer, 0 pour éteindre. C'est la convention de la plupart des contrôleurs. Certains (pads multicolores, LED sur d'autres notes) en demandent une autre : ils resteront éteints. En quittant, Platine éteint tout.
 
 ### Avec Rekordbox, Traktor, Serato, Ableton… (Ableton Link)
 
@@ -442,12 +458,12 @@ node test-lib.js     # tests de la logique de l'extension
 ```
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
-  live.rs     sortie et entrée audio (cpal), decks et fichiers surveillés (notify), historique, commandes, contrôleur, learn
+  live.rs     sortie et entrée audio (cpal), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED)
   tui.rs      interface plein écran (ratatui)
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque, bus d'effets, isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles, pitch, interpolation Hermite
-  media.rs    décodage des fichiers audio (symphonia), cache des grilles et des cues
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles, pitch, keylock (WSOLA), Hermite
+  media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, cache des grilles et des cues
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)
   voice.rs    batterie synthétisée, synthés (PolyBLEP, Karplus-Strong, FM), samples (tranches, fit, stretch), crush

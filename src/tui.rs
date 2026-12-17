@@ -427,13 +427,94 @@ fn media_decks(c: &Control) -> Vec<usize> {
 fn track_rows(c: &Control) -> u16 {
     let set_decks = (0..DECKS).filter(|&d| c.decks[d].is_some()).count();
     let sep = if c.dual() { set_decks } else { 0 };
-    (c.tracks.len() + sep + media_decks(c).len()).max(1) as u16
+    (c.tracks.len() + sep + media_decks(c).len() + 2 * wave_decks(c)).max(1) as u16
+}
+
+/// Morceaux prêts, avec leur forme d'onde : deux lignes de plus chacun.
+fn wave_decks(c: &Control) -> usize {
+    c.media.iter().flatten().filter(|m| !m.loading && m.wave.is_some()).count()
 }
 
 /// Barre de progression d'un morceau.
 fn progress(frac: f64, w: usize) -> String {
     let k = (frac.clamp(0.0, 1.0) * (w - 1) as f64).round() as usize;
     (0..w).map(|i| if i < k { '━' } else if i == k { '●' } else { '─' }).collect()
+}
+
+const EIGHTHS: [char; 9] = [' ', '▁', '▂', '▃', '▄', '▅', '▆', '▇', '█'];
+
+/// Couleur d'une colonne de forme d'onde : basses rouges, médiums ambrés, aigus bleus.
+fn band_color(level: f32, mix: [f32; 3], dim: bool) -> Color {
+    const RGB: [[f32; 3]; 3] = [[255.0, 60.0, 40.0], [255.0, 190.0, 50.0], [90.0, 190.0, 255.0]];
+    let k = (0.45 + 0.55 * level) * if dim { 0.45 } else { 1.0 };
+    let ch = |i: usize| ((mix[0] * RGB[0][i] + mix[1] * RGB[1][i] + mix[2] * RGB[2][i]) * k).min(255.0) as u8;
+    Color::Rgb(ch(0), ch(1), ch(2))
+}
+
+/// Aperçu du morceau entier sur une ligne ; la partie déjà jouée est assombrie.
+fn overview(w: &crate::media::Wave, total: f64, secs: f64, cols: usize) -> Vec<Span<'static>> {
+    let head = ((secs / total.max(1e-9)).clamp(0.0, 1.0) * (cols - 1) as f64).round() as usize;
+    (0..cols)
+        .map(|c| {
+            if c == head {
+                return Span::styled("┃", Style::new().fg(Color::White));
+            }
+            let (t0, t1) = (total * c as f64 / cols as f64, total * (c + 1) as f64 / cols as f64);
+            match w.span(t0, t1) {
+                Some((lv, mix)) => {
+                    let g = EIGHTHS[(lv * 8.0).round().clamp(1.0, 8.0) as usize];
+                    Span::styled(g.to_string(), Style::new().fg(band_color(lv, mix, c < head)))
+                }
+                None => Span::raw(" "),
+            }
+        })
+        .collect()
+}
+
+/// Forme d'onde défilante, 8 temps autour de la tête de lecture, sur deux lignes.
+/// En fond : temps (gris), premiers temps de mesure (plus clair), point de cue (orange), hot cues (vert).
+fn zoom(w: &crate::media::Wave, meta: &crate::media::Meta, secs: f64, cols: usize) -> [Line<'static>; 2] {
+    let spb = 60.0 / meta.bpm.max(1.0);
+    let dt = 8.0 * spb / cols as f64;
+    let mid = cols / 2;
+    let from = secs - mid as f64 * dt;
+    let (mut top, mut bot) = (vec![Span::raw("  ")], vec![Span::raw("  ")]);
+    for c in 0..cols {
+        if c == mid {
+            let s = Style::new().fg(Color::White).add_modifier(Modifier::BOLD);
+            top.push(Span::styled("┃", s));
+            bot.push(Span::styled("┃", s));
+            continue;
+        }
+        let (t0, t1) = (from + c as f64 * dt, from + (c + 1) as f64 * dt);
+        let hit = |t: f64| t >= t0 && t < t1;
+        let beat = ((t0 - meta.first_beat) / spb).ceil();
+        let bg = if hit(meta.cue) {
+            Some(Color::Rgb(200, 110, 0))
+        } else if meta.hot.iter().flatten().any(|&h| hit(h)) {
+            Some(Color::Rgb(0, 150, 80))
+        } else if hit(meta.first_beat + beat * spb) {
+            Some(if (beat as i64).rem_euclid(4) == 0 { Color::Rgb(80, 80, 96) } else { Color::Rgb(38, 38, 48) })
+        } else {
+            None
+        };
+        let (glyphs, fg) = match w.span(t0, t1) {
+            Some((lv, mix)) => {
+                let v = (lv * 16.0).round() as usize;
+                let low = if v >= 8 { '█' } else { EIGHTHS[v] };
+                let high = if v > 8 { EIGHTHS[v - 8] } else { ' ' };
+                ([high, low], band_color(lv, mix, c < mid))
+            }
+            None => ([' ', ' '], DIM),
+        };
+        let mut style = Style::new().fg(fg);
+        if let Some(b) = bg {
+            style = style.bg(b);
+        }
+        top.push(Span::styled(glyphs[0].to_string(), style));
+        bot.push(Span::styled(glyphs[1].to_string(), style));
+    }
+    [Line::from(top), Line::from(bot)]
 }
 
 fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared) {
@@ -513,8 +594,15 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
             } else if !v.player {
                 spans.push(Span::styled(format!(" {:6.2} bpm", m.meta.bpm), Style::new().fg(Color::White)));
             } else {
-                let frac = if m.secs > 0.0 { v.secs / m.secs } else { 0.0 };
-                spans.push(Span::styled(format!(" {} ", progress(frac, 16)), Style::new().fg(if v.playing { Color::White } else { DIM })));
+                spans.push(Span::raw(" "));
+                match &m.wave {
+                    Some(w) => spans.extend(overview(w, m.secs, v.secs, 24)),
+                    None => {
+                        let frac = if m.secs > 0.0 { v.secs / m.secs } else { 0.0 };
+                        spans.push(Span::styled(progress(frac, 16), Style::new().fg(if v.playing { Color::White } else { DIM })));
+                    }
+                }
+                spans.push(Span::raw(" "));
                 spans.push(Span::styled(format!("{:>5}/{:<5}", crate::live::clock(v.secs), crate::live::clock(m.secs)), Style::new().fg(DIM)));
                 spans.push(Span::styled(format!(" {:6.2} bpm ", v.bpm), Style::new().fg(Color::White)));
                 if v.sync {
@@ -522,6 +610,9 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                 } else {
                     let pct = (v.bpm as f64 / m.meta.bpm - 1.0) * 100.0;
                     spans.push(Span::styled(format!("{pct:+.1}% "), Style::new().fg(ACCENT)));
+                }
+                if v.keylock {
+                    spans.push(Span::styled("KEY ", Style::new().fg(Color::LightCyan)));
                 }
                 if v.looping {
                     spans.push(Span::styled("BOUCLE ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
@@ -547,6 +638,18 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
             spans.push(Span::styled("  CASQUE", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
         }
         lines.push(Line::from(spans));
+        // Forme d'onde défilante (réservée dans `track_rows`, même si la fenêtre est étroite).
+        if let Some(m) = c.media[d].as_ref().filter(|m| !m.loading)
+            && let Some(w) = &m.wave
+        {
+            let secs = if v.player { v.secs } else { m.meta.cue };
+            let cols = (inner.width as usize).saturating_sub(4);
+            if cols >= 16 {
+                lines.extend(zoom(w, &m.meta, secs, cols));
+            } else {
+                lines.extend([Line::raw(""), Line::raw("")]);
+            }
+        }
     }
     if c.tracks.is_empty() && media_decks(c).is_empty() {
         lines.push(Line::styled("  (aucune piste : le code contient peut-être une erreur, voir le journal)", Style::new().fg(DIM)));
@@ -648,20 +751,35 @@ mod tests {
     fn morceau_et_entree() {
         let mut c = crate::live::test_control(&[("kick", "perc")]);
         let meta = crate::media::Meta { bpm: 124.0, first_beat: 0.1, cue: 0.1, hot: [None; 8], manual: false };
-        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "Mon morceau".into(), meta, secs: 372.0, loading: false });
+        // Forme d'onde : un kick (basses) à chaque temps de 124 bpm.
+        let spb = 60.0 / 124.0;
+        let bins = (0..37200)
+            .map(|i| {
+                let t = i as f64 / 100.0 - 0.1;
+                let ph = t.rem_euclid(spb) / spb;
+                if ph < 0.15 { [255, 40, 10] } else { [20, 60, 30] }
+            })
+            .collect();
+        let wave = std::sync::Arc::new(crate::media::Wave { rate: 100.0, bins });
+        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "Mon morceau".into(), meta, secs: 372.0, loading: false, wave: Some(wave) });
         c.input_deck = Some(2);
         c.follow = true;
         c.strips[1].eq[0] = 0.0;
         c.strips[1].assign = SIDE_B;
         c.strips[2].assign = SIDE_B;
         let shared = Shared::new();
-        let mut term = ratatui::Terminal::new(TestBackend::new(140, 22)).unwrap();
+        let mut term = ratatui::Terminal::new(TestBackend::new(140, 24)).unwrap();
         term.draw(|f| draw(f, &test_ui(), &c, &shared)).unwrap();
         let buf = term.backend().buffer().clone();
-        let s: String = (0..22).map(|y| (0..140).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        let s: String = (0..24).map(|y| (0..140).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
         println!("{s}");
         for needle in ["A set.dj · B Mon morceau · C entrée", "B ■ Mon morceau", "entrée audio", "FOLLOW", "B✕", "124.00 bpm", "xf B"] {
             assert!(s.contains(needle), "manque « {needle} »");
         }
+        // Vue défilante : 8 temps → 8 coups de kick pleine hauteur, tête de lecture au milieu.
+        let rows: Vec<&str> = s.lines().filter(|l| l.contains('┃') && !l.contains("Mon morceau")).collect();
+        assert_eq!(rows.len(), 2, "deux lignes de forme d'onde\n{s}");
+        let kicks = rows[1].split(|ch| ch != '█').filter(|run| run.is_empty()).count();
+        assert!(rows[1].matches('█').count() >= 8 && kicks > 0, "{}", rows[1]);
     }
 }

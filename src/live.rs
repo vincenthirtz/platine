@@ -81,6 +81,8 @@ pub struct LiveOpts {
     pub midi_out: Option<String>,
     /// Contrôleur MIDI (potentiomètres / boutons affectés par `map` dans le set).
     pub midi_ctl: Option<String>,
+    /// Sortie MIDI pour les LED du contrôleur (par défaut : même nom que `midi_ctl`).
+    pub midi_led: Option<String>,
     /// Décalage de l'horloge MIDI sortante, en ms (positif = plus tard).
     pub midi_offset: f64,
     /// Sortie casque pour la pré-écoute (numéro ou morceau de nom, voir `platine devices`).
@@ -194,6 +196,8 @@ pub struct TrackDeck {
     /// Durée (secondes) ; 0 pendant le chargement.
     pub secs: f64,
     pub loading: bool,
+    /// Forme d'onde pour l'interface (calculée au chargement).
+    pub wave: Option<Arc<media::Wave>>,
 }
 
 /// Une tranche de la console.
@@ -230,6 +234,7 @@ fn learn_steps() -> Vec<lang::MapAction> {
             A::DeckPlay(d),
             A::CuePoint(d),
             A::Sync(d),
+            A::Keylock(d),
             A::Cue(["a", "b"][d].into()),
             A::Hot(d, 1),
             A::Hot(d, 2),
@@ -254,7 +259,7 @@ fn wants_button(a: &lang::MapAction) -> bool {
     use lang::MapAction as A;
     matches!(
         a,
-        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Hot(..) | A::Loop(..) | A::Jump(..)
+        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::Jump(..)
     )
 }
 
@@ -288,6 +293,8 @@ pub struct Control {
     /// Ableton Link (Rekordbox, Traktor, Serato, Ableton…).
     pub link: Option<Arc<crate::link::Link>>,
     pub link_peers: usize,
+    /// Keylock voulu par deck (gardé quand on change de morceau).
+    pub keylock: [bool; DECKS],
     /// Affectations du fichier de contrôleur (`learn`, `--map`).
     ctl_maps: Vec<lang::Mapping>,
     pub map_path: Option<PathBuf>,
@@ -337,6 +344,7 @@ impl Control {
             follow: false,
             link: None,
             link_peers: 0,
+            keylock: [true; DECKS],
             ctl_maps: Vec::new(),
             map_path: None,
             learn: None,
@@ -603,14 +611,17 @@ impl Control {
         self.forget_deck(deck);
         self.input_deck = self.input_deck.filter(|d| *d != deck);
         let placeholder = media::Meta { bpm: 120.0, first_beat: 0.0, cue: 0.0, hot: [None; 8], manual: false };
-        self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true });
+        self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true, wave: None });
         let dl = deck_letter(deck);
         say(format!("  ⏳ {dl} : chargement de « {name} » (décodage et analyse du tempo)…"));
         let me = self.me.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
             let t0 = Instant::now();
-            let res = media::open(&path);
+            let res = media::open(&path).map(|(audio, meta, fresh)| {
+                let wave = media::wave(&audio);
+                (audio, meta, fresh, wave)
+            });
             let Some(ctl) = me.upgrade() else { return };
             let mut c = ctl.lock().unwrap();
             // Entre-temps, autre chose a pu être chargé sur ce deck.
@@ -618,9 +629,10 @@ impl Control {
                 return;
             }
             match res {
-                Ok((audio, meta, fresh)) => {
+                Ok((audio, meta, fresh, wave)) => {
                     let secs = audio.secs();
-                    let p = Player::new(Arc::new(audio), meta.bpm, meta.first_beat, meta.cue);
+                    let mut p = Player::new(Arc::new(audio), meta.bpm, meta.first_beat, meta.cue);
+                    p.keylock = c.keylock[deck];
                     let _ = tx.send(Cmd::LoadPlayer { deck, player: Box::new(p) });
                     let how = if fresh { format!("analysé en {:.1} s", t0.elapsed().as_secs_f32()) } else { "grille mémorisée".into() };
                     let hot = meta.hot.iter().filter(|h| h.is_some()).count();
@@ -636,6 +648,7 @@ impl Control {
                         m.meta = meta;
                         m.secs = secs;
                         m.loading = false;
+                        m.wave = Some(Arc::new(wave));
                     }
                     c.last_deck = deck;
                 }
@@ -804,6 +817,14 @@ impl Control {
         let on = on.unwrap_or(!shared.deck(d).sync);
         self.deck_cmd(d, DeckOp::Sync(on));
         say(format!("  {} : sync {}", deck_letter(d), if on { "active (tempo et phase du maître)" } else { "coupée (joue au pitch)" }));
+    }
+
+    /// Keylock : le pitch (ou la sync) change le tempo sans changer la hauteur.
+    pub fn set_keylock(&mut self, d: usize, on: Option<bool>) {
+        let on = on.unwrap_or(!self.keylock[d]);
+        self.keylock[d] = on;
+        self.deck_cmd(d, DeckOp::Keylock(on));
+        say(format!("  {} : keylock {}", deck_letter(d), if on { "actif (la hauteur ne bouge pas)" } else { "coupé (la hauteur suit le tempo, comme un vinyle)" }));
     }
 
     /// Jog : en lecture, freine / pousse ; à l'arrêt, déplace la tête de lecture.
@@ -1141,6 +1162,7 @@ impl Control {
                 A::DeckPlay(d) => self.play_deck(d, shared),
                 A::CuePoint(d) => self.cue_point(d, shared),
                 A::Sync(d) => self.toggle_sync(d, None, shared),
+                A::Keylock(d) => self.set_keylock(d, None),
                 A::Hot(d, n) => self.hot(d, n as usize, shared),
                 A::Loop(d, b) => self.toggle_loop(d, b, shared),
                 A::Jump(d, b) => {
@@ -1150,6 +1172,53 @@ impl Control {
                 }
             }
         }
+    }
+
+    /// LED du contrôleur : état voulu de chaque bouton affecté (statut Note On, note, allumé).
+    /// `blink` : phase du clignotement (play en attente, cue hors de son point).
+    pub fn led_states(&self, shared: &Shared, blink: bool) -> Vec<([u8; 2], bool)> {
+        use lang::{MapAction as A, MidiSrc};
+        let loaded = |d: usize| self.media[d].as_ref().is_some_and(|t| !t.loading);
+        let running = shared.running.load(Ordering::Relaxed);
+        let mut out: Vec<([u8; 2], bool)> = Vec::new();
+        for m in &self.maps {
+            let MidiSrc::Note(n) = m.src else { continue };
+            let key = [0x90 | (m.ch.unwrap_or(1).clamp(1, 16) - 1), n];
+            let on = match &m.action {
+                A::DeckPlay(d) => {
+                    let v = shared.deck(*d);
+                    v.playing || (blink && (v.waiting || loaded(*d)))
+                }
+                A::CuePoint(d) => {
+                    let v = shared.deck(*d);
+                    let at_cue = self.media[*d].as_ref().is_some_and(|t| (v.secs - t.meta.cue).abs() < 0.05);
+                    loaded(*d) && !v.playing && (at_cue || blink)
+                }
+                A::Sync(d) => loaded(*d) && shared.deck(*d).sync,
+                A::Keylock(d) => self.keylock[*d],
+                A::Hot(d, k) => self.media[*d].as_ref().is_some_and(|t| t.meta.hot[(*k as usize).clamp(1, 8) - 1].is_some()),
+                A::Loop(d, _) => shared.deck(*d).looping,
+                A::Mute(t) => self.mutes.contains(t),
+                A::Solo(t) => self.solo.as_ref() == Some(t),
+                A::Kill(b) => self.eq[*b] < 0.01,
+                // Bat la mesure : un flash sur chaque temps.
+                A::Tap => running && (shared.pos_now() * 4.0).fract() < 0.15,
+                A::Play => running,
+                A::Scene(s) => self.scene.as_ref() == Some(s),
+                A::Cue(t) => match self.cue {
+                    CueTarget::Deck(d) => deck_of(t) == Some(d),
+                    CueTarget::Track(h) => name_hash(t) == h,
+                    CueTarget::Off => false,
+                },
+                _ => false,
+            };
+            // Deux affectations sur le même bouton : allumé si l'une des deux l'est.
+            match out.iter_mut().find(|(k, _)| *k == key) {
+                Some((_, v)) => *v |= on,
+                None => out.push((key, on)),
+            }
+        }
+        out
     }
 
     pub fn set_eq(&mut self, band: usize, gain: f32) {
@@ -1231,6 +1300,7 @@ Morceaux
   jump D 16 | jump D -16   saut de 16 temps en avant / en arrière
   sync D [on|off]          calé sur le tempo et la phase du maître (ou joue au pitch)
   pitch D 2.5              pitch en % (sync coupée)
+  key D [on|off]           keylock : le tempo change sans changer la hauteur (actif par défaut)
   seek D 1:30              va à 1 min 30
   grid D bpm 127.5         corrige la grille | grid D here (1er temps ici) | grid D +10 (ms) | x2 | /2
   master D | master off    le tempo de Platine suit ce morceau joué au pitch
@@ -1365,6 +1435,9 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
         ["sync", _] => c.toggle_sync(d, None, shared),
         ["sync", _, "on"] => c.toggle_sync(d, Some(true), shared),
         ["sync", _, "off"] => c.toggle_sync(d, Some(false), shared),
+        ["key" | "keylock", _] => c.set_keylock(d, None),
+        ["key" | "keylock", _, "on"] => c.set_keylock(d, Some(true)),
+        ["key" | "keylock", _, "off"] => c.set_keylock(d, Some(false)),
         ["pitch", _, v] => match num(v) {
             Some(p) if p.abs() <= 50.0 => {
                 if c.track(d).is_some() {
@@ -1434,7 +1507,7 @@ impl Control {
                 } else {
                     let v = shared.deck(d);
                     format!(
-                        "« {} » {} {} / {} · {:.2} → {:.2} bpm{}{}",
+                        "« {} » {} {} / {} · {:.2} → {:.2} bpm{}{}{}",
                         m.name,
                         if v.playing { "▶" } else if v.waiting { "…" } else { "■" },
                         clock(v.secs),
@@ -1442,7 +1515,8 @@ impl Control {
                         m.meta.bpm,
                         v.bpm,
                         if v.sync { " · sync" } else { " · pitch" },
-                        if v.looping { " · boucle" } else { "" }
+                        if v.looping { " · boucle" } else { "" },
+                        if v.keylock { " · keylock" } else { "" }
                     )
                 }
             } else if self.input_deck == Some(d) {
@@ -1665,10 +1739,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 49] = [
+            const CMDS: [&str; 51] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -1838,6 +1912,19 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     if let Some(s) = &input_stream {
         s.play().map_err(|e| e.to_string())?;
     }
+    // LED du contrôleur : sa sortie MIDI (souvent du même nom que son entrée).
+    let mut led_thread = None;
+    if let Some(spec) = opts.midi_led.as_ref().or(opts.midi_ctl.as_ref()) {
+        match midi::open_output(spec) {
+            Ok((conn, name)) => {
+                ctl.lock().unwrap().info.push(format!("LED du contrôleur → {name}"));
+                let (ctl, shared, stop) = (ctl.clone(), shared.clone(), stop.clone());
+                led_thread = Some(thread::spawn(move || led_loop(&ctl, &shared, conn, &stop)));
+            }
+            Err(e) if opts.midi_led.is_some() => return Err(format!("LED du contrôleur : {e}")),
+            Err(_) => ctl.lock().unwrap().info.push("LED du contrôleur : pas de sortie MIDI à ce nom (--midi-led <port>)".into()),
+        }
+    }
 
     if !tui {
         println!("Platine — {shown}");
@@ -1920,6 +2007,9 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         c.link = None; // Link dit au revoir aux autres pairs
     }
     stop.store(true, Ordering::Relaxed);
+    if let Some(h) = led_thread {
+        let _ = h.join(); // éteint les LED avant de partir
+    }
     if let Some(h) = rec_thread {
         let _ = h.join();
         if let Some(r) = &opts.rec {
@@ -1927,6 +2017,43 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         }
     }
     Ok(())
+}
+
+/// Allume les LED du contrôleur selon l'état de Platine (play, cue, sync, hot cues…).
+/// N'envoie que les changements, et tout l'état toutes les 2 s (contrôleur rebranché).
+fn led_loop(ctl: &Mutex<Control>, shared: &Shared, mut out: midir::MidiOutputConnection, stop: &AtomicBool) {
+    let mut sent: Vec<([u8; 2], bool)> = Vec::new();
+    let mut refresh = Instant::now();
+    let t0 = Instant::now();
+    while !stop.load(Ordering::Relaxed) {
+        // Clignotement : sur les temps quand le maître joue, sinon 2 fois par seconde.
+        let blink = if shared.running.load(Ordering::Relaxed) {
+            (shared.pos_now() * 4.0).fract() < 0.5
+        } else {
+            (t0.elapsed().as_millis() / 250).is_multiple_of(2)
+        };
+        let now = ctl.lock().unwrap().led_states(shared, blink);
+        if refresh.elapsed() > Duration::from_secs(2) {
+            sent.clear();
+            refresh = Instant::now();
+        }
+        // Boutons qui ne sont plus affectés : on les éteint.
+        for (k, _) in sent.iter().filter(|(k, on)| *on && !now.iter().any(|(n, _)| n == k)) {
+            let _ = out.send(&[k[0], k[1], 0]);
+        }
+        sent.retain(|(k, _)| now.iter().any(|(n, _)| n == k));
+        for &(k, on) in &now {
+            if !sent.iter().any(|&(s, v)| s == k && v == on) {
+                let _ = out.send(&[k[0], k[1], if on { 127 } else { 0 }]);
+                sent.retain(|(s, _)| *s != k);
+                sent.push((k, on));
+            }
+        }
+        thread::sleep(Duration::from_millis(30));
+    }
+    for (k, _) in sent {
+        let _ = out.send(&[k[0], k[1], 0]);
+    }
 }
 
 /// Ableton Link ↔ moteur : tempo dans les deux sens, phase dictée par la session.
@@ -2459,6 +2586,37 @@ mod tests {
     }
 
     #[test]
+    fn led_du_controleur() {
+        let dir = std::env::temp_dir().join(format!("platine-led-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let map = dir.join("controleur.map");
+        std::fs::write(&map, "map note 11 ch 1 play a\nmap note 12 ch 1 cuepoint a\nmap note 13 ch 2 sync b\nmap note 14 ch 1 hot a 1\nmap note 15 keylock a\nmap note 16 kill low\nmap cc 19 vol a\n").unwrap();
+        let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+        c.load_map_file(&map).unwrap();
+        let sh = Shared::new();
+        let led = |s: &[([u8; 2], bool)], status: u8, note: u8| s.iter().find(|(k, _)| *k == [status, note]).map(|x| x.1);
+        let s = c.led_states(&sh, true);
+        assert_eq!(s.len(), 6, "les potards n'ont pas de LED");
+        assert_eq!(led(&s, 0x90, 15), Some(true), "keylock actif par défaut");
+        assert_eq!(led(&s, 0x90, 11), Some(false), "pas de morceau : play éteint");
+        assert_eq!(led(&s, 0x91, 13), Some(false), "canal 2");
+        // Un morceau chargé, à l'arrêt sur son point de cue, avec un hot cue.
+        let mut meta = media::Meta { bpm: 120.0, first_beat: 0.0, cue: 0.0, hot: [None; 8], manual: false };
+        meta.hot[0] = Some(32.0);
+        c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 200.0, loading: false, wave: None });
+        c.toggle_kill(0);
+        c.set_keylock(0, Some(false));
+        let on = c.led_states(&sh, true);
+        let off = c.led_states(&sh, false);
+        assert_eq!((led(&on, 0x90, 11), led(&off, 0x90, 11)), (Some(true), Some(false)), "play clignote à l'arrêt");
+        assert_eq!(led(&off, 0x90, 12), Some(true), "cue fixe sur son point");
+        assert_eq!(led(&off, 0x90, 14), Some(true), "hot cue posé");
+        assert_eq!(led(&off, 0x90, 16), Some(true), "kill");
+        assert_eq!(led(&off, 0x90, 15), Some(false), "keylock coupé");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn apprentissage_du_controleur() {
         let dir = std::env::temp_dir().join(format!("platine-learn-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2470,8 +2628,8 @@ mod tests {
         c.on_midi(&[0xB0, 7, 10], &sh); // un potard alors qu'on attend un bouton : refusé
         c.on_midi(&[0x90, 11, 127], &sh); // play A
         c.on_midi(&[0x90, 12, 127], &sh); // cuepoint A
-        for _ in 0..7 {
-            c.learn_skip();
+        for _ in 0..8 {
+            c.learn_skip(); // sync, keylock, casque, 4 hot cues, boucle
         }
         c.on_midi(&[0xB0, 19, 100], &sh); // vol A
         c.on_midi(&[0xB0, 19, 101], &sh); // même potard en rafale : ignoré

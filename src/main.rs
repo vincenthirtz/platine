@@ -107,6 +107,7 @@ Platine — DJ live coding
       --midi-in <port>                  suit une horloge MIDI externe (Platine esclave)
       --midi-offset <ms>                décale l'horloge sortante (+ = plus tard)
       --midi-ctl <port>                 contrôleur MIDI (affectations « map » du set)
+      --midi-led <port>                 sortie MIDI des LED du contrôleur (par défaut : celle de --midi-ctl)
       --cue <sortie>                    casque de pré-écoute (commande `cue`, voir `devices`)
       --input <entrée>                  entrée audio sur un deck (platine vinyle… ; pc:<sortie> = ce que joue le PC)
       --link                            Ableton Link (Rekordbox, Traktor, Serato, Ableton…)
@@ -193,6 +194,7 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
             midi_in: opt(args, &["--midi-in"]),
             midi_out: opt(args, &["--midi-out"]),
             midi_ctl: opt(args, &["--midi-ctl"]),
+            midi_led: opt(args, &["--midi-led"]),
             cue: opt(args, &["--cue"]),
             midi_offset,
             plain: args.iter().any(|a| a == "--plain"),

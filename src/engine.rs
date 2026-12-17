@@ -109,6 +109,8 @@ pub enum DeckOp {
     Scrub(f64),
     /// Grille corrigée : tempo d'origine et premier temps (secondes).
     Grid { bpm: f64, first_beat: f64 },
+    /// Keylock : le pitch change le tempo sans changer la hauteur.
+    Keylock(bool),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -146,6 +148,7 @@ pub struct DeckView {
     pub leader: bool,
     pub player: bool,
     pub input: bool,
+    pub keylock: bool,
 }
 
 const F_PLAYING: u32 = 1;
@@ -155,6 +158,7 @@ const F_WAIT: u32 = 8;
 const F_LEADER: u32 = 16;
 const F_PLAYER: u32 = 32;
 const F_INPUT: u32 = 64;
+const F_KEYLOCK: u32 = 128;
 
 /// État lisible depuis les autres threads (interface, horloge MIDI, Link).
 pub struct Shared {
@@ -312,6 +316,7 @@ impl Shared {
             leader: f & F_LEADER != 0,
             player: f & F_PLAYER != 0,
             input: f & F_INPUT != 0,
+            keylock: f & F_KEYLOCK != 0,
         }
     }
     /// Écoute de l'entrée : (échantillons poussés au total, position du maître au dernier).
@@ -811,6 +816,7 @@ impl Engine {
                         p.bpm = bpm.clamp(20.0, 400.0);
                         p.first_beat = first_beat;
                     }
+                    DeckOp::Keylock(on) => p.set_keylock(on),
                     _ => {}
                 }
             }
@@ -902,6 +908,7 @@ impl Engine {
                 f |= if p.sync { F_SYNC } else { 0 };
                 f |= if p.looping.is_some() { F_LOOP } else { 0 };
                 f |= if p.start_at.is_some() { F_WAIT } else { 0 };
+                f |= if p.keylock { F_KEYLOCK } else { 0 };
                 self.shared.deck_secs[d].store(p.secs().to_bits(), SeqCst);
                 self.shared.deck_bpm[d].store((p.tempo(self.bpm as f64) as f32).to_bits(), SeqCst);
             }

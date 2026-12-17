@@ -27,6 +27,65 @@ impl Audio {
     }
 }
 
+/// Forme d'onde réduite, pour l'affichage : une colonne par 10 ms environ.
+pub struct Wave {
+    /// Colonnes par seconde.
+    pub rate: f64,
+    /// Par colonne : niveau des basses (< 200 Hz), médiums et aigus (> 2,5 kHz), 0 … 255,
+    /// relatif à la colonne la plus forte du morceau.
+    pub bins: Vec<[u8; 3]>,
+}
+
+impl Wave {
+    /// Résumé des colonnes entre deux instants : (niveau 0 … 1, part de chaque bande).
+    /// None hors du morceau.
+    pub fn span(&self, from: f64, to: f64) -> Option<(f32, [f32; 3])> {
+        let i0 = (from * self.rate).floor();
+        if i0 < 0.0 || i0 as usize >= self.bins.len() {
+            return None;
+        }
+        let i0 = i0 as usize;
+        let i1 = ((to * self.rate).floor() as usize).clamp(i0 + 1, self.bins.len());
+        let (mut level, mut e) = (0f32, [0f32; 3]);
+        for b in &self.bins[i0..i1] {
+            let v = b.map(|x| x as f32 / 255.0);
+            level = level.max((v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt());
+            for k in 0..3 {
+                e[k] += v[k] * v[k];
+            }
+        }
+        let sum = (e[0] + e[1] + e[2]).max(1e-9);
+        Some((level.min(1.0), e.map(|x| x / sum)))
+    }
+}
+
+/// Calcule la forme d'onde (trois bandes) d'un morceau décodé.
+pub fn wave(a: &Audio) -> Wave {
+    let sr = a.sr as f64;
+    let per = (sr / 100.0).max(1.0) as usize;
+    let coef = |fc: f64| (1.0 - (-std::f64::consts::TAU * fc / sr).exp()) as f32;
+    let (k_low, k_mid) = (coef(200.0), coef(2500.0));
+    let (mut low, mut below) = (0f32, 0f32);
+    let mut acc = [0f32; 3];
+    let mut raw: Vec<[f32; 3]> = Vec::with_capacity(a.frames() / per + 1);
+    for (i, fr) in a.data.as_chunks::<2>().0.iter().enumerate() {
+        let x = (fr[0] + fr[1]) * 0.5;
+        low += (x - low) * k_low;
+        below += (x - below) * k_mid;
+        let bands = [low, below - low, x - below];
+        for k in 0..3 {
+            acc[k] += bands[k] * bands[k];
+        }
+        if (i + 1) % per == 0 {
+            raw.push(acc.map(|e| (e / per as f32).sqrt()));
+            acc = [0.0; 3];
+        }
+    }
+    let max = raw.iter().map(|b| (b[0] * b[0] + b[1] * b[1] + b[2] * b[2]).sqrt()).fold(1e-6, f32::max);
+    let bins = raw.iter().map(|b| b.map(|v| (v / max * 255.0).round().min(255.0) as u8)).collect();
+    Wave { rate: sr / per as f64, bins }
+}
+
 /// Extensions reconnues par `load`.
 pub const EXTENSIONS: [&str; 9] = ["mp3", "flac", "ogg", "oga", "wav", "m4a", "aac", "aif", "aiff"];
 
@@ -240,5 +299,26 @@ mod tests {
         assert_eq!(a.data[200], a.data[201], "mono dupliqué en stéréo");
         assert!(is_media(&p) && !is_media(Path::new("set.dj")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forme_d_onde_par_bandes() {
+        let _cpu = crate::heavy_test();
+        let sr = 44100.0;
+        // 1 s de basse à 60 Hz, puis 1 s d'aigu à 6 kHz, plus faible.
+        let data: Vec<f32> = (0..88200)
+            .flat_map(|i| {
+                let t = i as f32 / sr;
+                let v = if i < 44100 { (std::f32::consts::TAU * 60.0 * t).sin() * 0.8 } else { (std::f32::consts::TAU * 6000.0 * t).sin() * 0.3 };
+                [v, v]
+            })
+            .collect();
+        let w = wave(&Audio { data, sr });
+        assert!((w.rate - 100.0).abs() < 0.3 && (w.bins.len() as i64 - 200).abs() <= 1);
+        let (lv, bass) = w.span(0.3, 0.6).unwrap();
+        let (hv, treble) = w.span(1.3, 1.6).unwrap();
+        assert!(bass[0] > 0.85 && treble[2] > 0.75, "{bass:?} {treble:?}");
+        assert!(lv > 0.9 && hv < lv, "niveaux {lv} {hv}");
+        assert!(w.span(-1.0, 0.0).is_none() && w.span(5.0, 6.0).is_none(), "hors du morceau");
     }
 }
