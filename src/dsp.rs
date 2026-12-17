@@ -102,6 +102,48 @@ impl Svf {
 }
 
 /// Delay stéréo ping-pong, temps lissé (pas de craquement quand le BPM change).
+/// Écho stéréo d'un deck (effet de transition) : répétitions calées sur le tempo,
+/// un peu plus sombres à chaque passage.
+pub struct Echo {
+    l: Vec<f32>,
+    r: Vec<f32>,
+    w: usize,
+    time: f32,
+    lp: (f32, f32),
+}
+
+impl Echo {
+    pub fn new(max_samples: usize) -> Self {
+        Echo { l: vec![0.0; max_samples.max(4)], r: vec![0.0; max_samples.max(4)], w: 0, time: 0.0, lp: (0.0, 0.0) }
+    }
+
+    /// `target` : retard en échantillons ; `fb` : réinjection (0 … 0.9).
+    pub fn process(&mut self, x: f32, y: f32, target: f32, fb: f32) -> (f32, f32) {
+        let n = self.l.len();
+        let target = target.clamp(1.0, (n - 2) as f32);
+        if self.time <= 0.0 {
+            self.time = target;
+        } else {
+            self.time += (target - self.time) * 0.0005;
+        }
+        let mut rp = self.w as f32 - self.time;
+        if rp < 0.0 {
+            rp += n as f32;
+        }
+        let i = rp as usize % n;
+        let j = (i + 1) % n;
+        let fr = rp - rp.floor();
+        let ol = self.l[i] + (self.l[j] - self.l[i]) * fr;
+        let or = self.r[i] + (self.r[j] - self.r[i]) * fr;
+        self.lp.0 += (ol - self.lp.0) * 0.55 + ANTI_DENORMAL;
+        self.lp.1 += (or - self.lp.1) * 0.55 + ANTI_DENORMAL;
+        self.l[self.w] = x + self.lp.0 * fb;
+        self.r[self.w] = y + self.lp.1 * fb;
+        self.w = (self.w + 1) % n;
+        (ol, or)
+    }
+}
+
 pub struct Delay {
     l: Vec<f32>,
     r: Vec<f32>,
@@ -404,6 +446,21 @@ pub fn soft_clip(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn echo_repetitions_au_bon_retard() {
+        let mut e = Echo::new(48000);
+        let mut out = Vec::new();
+        for i in 0..4000 {
+            let x = if i == 0 { 1.0 } else { 0.0 };
+            out.push(e.process(x, x, 1000.0, 0.5).0);
+        }
+        let peak = |a: usize| out[a - 5..a + 5].iter().fold(0f32, |m, v| m.max(v.abs()));
+        assert!(peak(1000) > 0.9, "1re répétition après 1000 échantillons");
+        assert!(peak(2000) > 0.1 && peak(2000) < 0.5, "2e, plus faible : {}", peak(2000));
+        assert!(peak(3000) < peak(2000));
+        assert!(out[10..990].iter().all(|v| v.abs() < 1e-6), "rien avant le retard");
+    }
 
     #[test]
     fn limiteur_tient_le_plafond() {

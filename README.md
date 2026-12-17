@@ -84,7 +84,10 @@ La deuxième ligne surveille la santé du moteur. **CPU** est la part du temps a
 | `F3` | tap tempo |
 | `F9` / `F10` | nudge -5 / +5 ms |
 | `↑` / `↓` | historique des commandes |
+| `Tab` | ouvre / ferme la bibliothèque (voir « Ta bibliothèque ») |
 | `F1` aide · `F2` play/stop · `F5` recharger · `Ctrl+C` quitter | |
+
+Les raccourcis des morceaux (Alt+P, Alt+C…) sont décrits dans « Mixer au clavier ». `Alt+1` … `Alt+9` marchent aussi en AZERTY, sans Maj (`Alt+&`, `Alt+é`…).
 
 ### Commandes (interface ou `--plain`)
 
@@ -135,6 +138,14 @@ platine monset.dj suite.dj --cue "PRO X"    # 2e sortie audio : ton casque (voir
 
 Une piste **coupée** (mute) mais pré-écoutée joue quand même au casque, sans déclencher le sidechain : c'est fait pour la caler avant de la faire entrer. Les deux sorties doivent tourner à la même fréquence, sinon Platine le dit.
 
+| | |
+|---|---|
+| `cuemix 0.3` | dosage du casque : `0` = pré-écoute seule, `1` = master seul (fondu à puissance constante) |
+| `cuemix split` | pré-écoute dans l'oreille gauche, master dans la droite (chacun en mono) : pratique avec un casque d'appoint |
+| `cuevol 0.8` | volume du casque (0 … 1.5) |
+
+Sur un contrôleur : `map cc 20 cuemix` et `map cc 21 cuevol`. L'en-tête rappelle le réglage quand il n'est pas neutre.
+
 ### Deux decks et crossfader
 
 ```powershell
@@ -172,23 +183,92 @@ Un morceau chargé seul impose son tempo au set.
 | `play D` / `pause D` | lecture / pause |
 | `cp D` | bouton CUE : à l'arrêt, pose le point de cue ; en lecture, y revient |
 | `hot D 1` / `hot D 1 del` | hot cue 1 à 8 : le pose s'il est libre, sinon y saute / l'efface |
-| `loop D 4` / `loop D off` | boucle de 4 temps (calée sur la grille) / sortie de boucle |
-| `jump D 16` / `jump D -16` | saute de 16 temps en avant / en arrière, sans perdre la phase |
+| `loop D 4` / `loop D off` | boucle de 4 temps (calée sur la grille) / sortie de boucle ; `loop D` seul : taille réglée |
+| `loop D /2` / `loop D x2` | divise / double la boucle en cours, sans perdre le rythme (sans boucle : règle la taille de la suivante) |
+| `loop D move 4` | décale la boucle de 4 temps (`-4` : en arrière) |
+| `jump D 16` / `jump D -16` | saute de 16 temps en avant / en arrière, sans perdre la phase ; en boucle, c'est la boucle qui se déplace |
+| `jump D` / `jump D -` | saut de la taille réglée |
+| `loopsize 8` / `jumpsize 32` | tailles par défaut de la boucle et du saut, en temps (`1/4` accepté) |
 | `seek D 1:30` | va à 1 min 30 |
 | `sync D off` / `pitch D 2.5` | joue au pitch, en %, comme sur une platine |
 | `key D` / `key D off` | keylock (actif par défaut) : le tempo change sans changer la hauteur ; coupé, la hauteur suit le tempo comme sur un vinyle |
 | `master D` / `master off` | le tempo du set suit ce morceau joué au pitch |
 | `grid D bpm 127.5` | corrige le tempo détecté ; aussi `grid D here` (1er temps ici), `grid D +10` (décale de 10 ms), `grid D x2`, `grid D /2` |
+| `gain D +2` / `gain D 0` | gain du morceau en dB (-12 … +12), en plus du gain automatique |
+| `autogain on` / `off` | gain automatique (actif) : tous les morceaux au même niveau sonore |
+| `load! D …` | charge même si le deck joue (`load` refuse, pour ne pas couper la musique par erreur) |
 
 Dans l'interface, chaque morceau a sa ligne :
 - un aperçu du morceau entier, la partie jouée assombrie, et le temps ;
-- bpm, `SYNC` ou pitch en % ;
-- les états `KEY` (keylock), `BOUCLE` et `MAÎTRE` ;
-- le niveau.
+- bpm, tonalité (en couleur, voir plus bas), `SYNC` ou pitch en % ;
+- les états `KEY` (keylock), `BOUCLE 4` (avec sa longueur) et `MAÎTRE` ;
+- le niveau, et le gain, l'écho ou l'EQ s'ils ne sont pas au neutre.
+
+**Fin de morceau** : sous 30 s, le temps passe en temps restant (`-0:25`) et en rouge. Sous 15 s, il clignote. Rien ne s'affiche en boucle.
+
+**Gain automatique** : au chargement, Platine mesure la sonie du morceau selon la norme EBU R128 et le ramène à -11 LUFS, entre -12 et +9 dB. Un morceau mastérisé très fort et un vieux morceau plus calme sortent ainsi au même niveau, et tu n'as pas à rattraper le volume à chaque transition.
 
 En dessous, une **forme d'onde défilante** montre 8 temps autour de la tête de lecture `┃`, pour voir arriver un break ou un drop. Ses couleurs suivent le contenu : basses en rouge, médiums en ambre, aigus en bleu. En fond, les temps sont marqués en gris et le premier temps de chaque mesure plus clair ; le point de cue apparaît en orange et les hot cues en vert. Il faut un terminal qui affiche les couleurs 24 bits, comme Windows Terminal ou VS Code.
 
 Le keylock étire le son par petits grains de 30 ms recalés les uns sur les autres (WSOLA). Il est transparent quand le tempo ne change pas. Au-delà de ±10 % environ, on peut entendre un léger flou ou un dédoublement des attaques.
+
+### Ta bibliothèque
+
+```powershell
+platine live set.dj --music "D:\Musique"    # retenu pour les fois suivantes ; sinon ton dossier Musique
+```
+
+`Tab` ouvre la bibliothèque à la place du journal. Tape pour chercher : chaque mot doit se trouver dans le nom ou le dossier, sans tenir compte des accents ni des majuscules. Ensuite :
+- `↑` / `↓` choisit un morceau (`Ctrl` : par 10) ;
+- `Entrée` le charge sur un deck libre ;
+- `Ctrl+←` / `Ctrl+→` le charge sur A / B ;
+- `F4` trie par nom, tempo ou tonalité ;
+- `Échap` efface la recherche, puis ferme.
+
+Chaque ligne montre le tempo, la tonalité, la durée et le nom :
+- **tempo** en blanc s'il se cale à ±6 % du tempo en cours (ou de son double, ou de sa moitié) ;
+- **tonalité** en notation Camelot (`8A` = la mineur, `8B` = do majeur) : verte si elle se mixe bien avec ce qui joue (même nombre, ±1, ou A ↔ B), rouge sinon, violette s'il n'y a rien à comparer ;
+- **nom** en orange s'il est déjà sur un deck ; grisé avec `✓` s'il est déjà passé ce soir.
+
+En console : `find acid` liste les 20 premiers résultats numérotés, puis `load b 3` charge le numéro 3. `music D:\Autre` change de dossier.
+
+### Préparer avant la soirée
+
+```powershell
+platine analyse "D:\Musique"          # --force pour tout refaire
+```
+
+`analyse` passe en revue le dossier sur 4 cœurs. Pour chaque morceau, il garde dans le cache le tempo, la grille, la tonalité, le gain et la durée. En soirée, un morceau analysé se charge sans attendre, et la bibliothèque affiche tout dès l'ouverture. Relancée, la commande ne refait que ce qui manque. Les fichiers sans tempo (samples, intros parlées) sont signalés.
+
+La tonalité est détectée par un profil de chroma (Krumhansl). Elle confond parfois un morceau avec son relatif (`8A` ↔ `8B`). Ça reste compatible sur la roue de Camelot, mais vérifie à l'oreille.
+
+### Mixer au clavier
+
+Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck occupé à l'autre. Ces raccourcis marchent même pendant la saisie d'une commande :
+
+| Raccourci | Action |
+|---|---|
+| `Alt+P` | lecture / pause |
+| `Alt+C` | bouton CUE |
+| `Alt+S` / `Alt+K` | sync / keylock |
+| `Alt+L` | boucle de la taille réglée (encore : sortie de boucle) |
+| `Alt+<` / `Alt+>` | boucle ÷2 / ×2 (en QWERTY : `Alt+,` / `Alt+.`) |
+| `Alt+↑` / `Alt+↓` | saut avant / arrière (en boucle : déplace la boucle) |
+| `Maj+F1` … `Maj+F8` | hot cues 1 à 8 |
+| `Alt+H` | pré-écoute au casque |
+| `Alt+E` / `Alt+O` / `Alt+B` | écho / echo out / frein (voir ci-dessous) |
+
+### Effets de transition
+
+| | |
+|---|---|
+| `echo D` / `echo D off` | écho calé sur le tempo, **après le fader** : quand tu baisses le volume ou coupes le morceau, la traîne continue |
+| `echo D 0.3` | niveau envoyé dans l'écho (0 … 1) |
+| `echo D time 3/4` | retard en temps : `1/4`, `1/2`, `3/4` (par défaut), `1`… |
+| `echo D out` | **echo out** : écho à fond ; le morceau s'arrête un demi-temps après le temps le plus proche, et seule la traîne continue |
+| `brake D` / `brake D 4` | **freinage vinyle** sur 2 (ou 4) temps : vitesse et hauteur descendent jusqu'à l'arrêt |
+
+L'echo out est la sortie classique d'un morceau sans transition mixée : appuie sur un temps fort, la musique s'arrête et l'écho remplit le vide pendant que tu lances le suivant. Pendant le freinage, le keylock est contourné : la hauteur doit descendre, comme sur un vrai disque.
 
 ### Console : une tranche par deck
 
@@ -240,6 +320,8 @@ Touche le bouton ou tourne le potard demandé. `skip` passe un contrôle absent.
 map note 11 ch 1 play a         // ch : canal MIDI (1 à 16), si le contrôleur en utilise un par deck
 map note 12 ch 1 cuepoint a
 map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, loop a 4, jump a -16
+map note 20 ch 1 loop a /2      // boucle ÷2 ; loop a x2 la double
+map note 21 ch 1 echo a         // écho ; aussi : echoout a, brake a
 map cc 19 ch 1 vol a
 map cc 7 ch 1 eq a high         // eq D low|mid|high, filter D
 map bend ch 1 pitch a 8         // fader de pitch 14 bits, ±8 % (une plage négative l'inverse)
@@ -252,7 +334,7 @@ map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à 
 |---|---|
 | play | allumée en lecture ; clignote en rythme si le morceau est prêt ou attend son départ |
 | CUE | allumée à l'arrêt sur le point de cue ; clignote à l'arrêt ailleurs |
-| sync, keylock, boucle, kill, solo, scène, casque | allumée quand c'est actif |
+| sync, keylock, boucle, écho, kill, solo, scène, casque | allumée quand c'est actif |
 | hot cue | allumée si le hot cue est posé |
 | mute | allumée quand la piste est coupée |
 | tap | flashe sur chaque temps |
@@ -272,6 +354,20 @@ Platine rejoint la session **Ableton Link** du réseau local : même machine, ou
 À la première utilisation, le pare-feu Windows peut demander d'autoriser Platine sur le réseau privé.
 
 Pour synchroniser une machine ou un logiciel **sans Link**, utilise l'horloge MIDI (voir [Synchro MIDI](#synchro-midi)).
+
+### Pendant la soirée
+
+**Historique (tracklist)** : un morceau est noté quand il a joué 30 s **dans la salle**, c'est-à-dire volume ouvert et crossfader de son côté. Un morceau écouté seulement au casque ne compte pas. `tracklist` affiche la liste avec les heures. Elle est recopiée au fil de l'eau dans `%LOCALAPPDATA%\platine\historique\AAAA-MM-JJ HHhMM.txt`, prête à publier ou à déclarer.
+
+**Plantage, coupure de courant** : toutes les 5 s, Platine sauvegarde la session. Elle contient les morceaux et leur position, la console, le crossfader, le keylock, le gain, l'écho et l'historique. Si Platine ne s'est pas fermé normalement, il le signale au lancement suivant :
+- `restore` recharge tout, chaque morceau à sa place, **en pause** ;
+- `restore no` oublie la session.
+
+Une sortie normale (`q`, `Ctrl+C`) efface la session.
+
+**Carte son débranchée** : si la sortie principale décroche (câble USB, pilote), Platine la rouvre dès qu'elle revient et réessaie chaque seconde. Pendant ce temps, le set continue d'avancer dans le moteur : le son revient là où en est la musique, pas là où il s'est coupé. Le casque et l'entrée audio ne sont pas encore reconnectés automatiquement : relance Platine pour eux.
+
+**Fausse manip** : `load` refuse de remplacer un morceau qui joue (`load!` pour forcer). L'echo out et le frein n'agissent que sur un morceau en lecture.
 
 ## Le langage `.dj`
 
@@ -449,7 +545,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.4.0.vsix --force
+code --install-extension platine-dj-0.5.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -458,12 +554,15 @@ node test-lib.js     # tests de la logique de l'extension
 ```
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
-  live.rs     sortie et entrée audio (cpal), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED)
-  tui.rs      interface plein écran (ratatui)
+  live.rs     sortie et entrée audio (cpal, reconnexion), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
+  tui.rs      interface plein écran (ratatui), bibliothèque, raccourcis du deck actif
+  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris
+  key.rs      détection de tonalité (chroma, profils de Krumhansl), roue de Camelot
+  session.rs  heure locale, historique de la soirée (tracklist)
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
-  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque, bus d'effets, isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles, pitch, keylock (WSOLA), Hermite
-  media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, cache des grilles et des cues
+  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, bus d'effets, isolateur, limiteur, PLL
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock (WSOLA), frein, Hermite
+  media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)
   voice.rs    batterie synthétisée, synthés (PolyBLEP, Karplus-Strong, FM), samples (tranches, fit, stretch), crush
@@ -475,7 +574,7 @@ tuto/         les 8 leçons de `platine tuto`
 editors/vscode/  extension VS Code pour les .dj
 ```
 
-Règles temps réel : le thread audio ne prend **aucun verrou** et **n'alloue pas**. Le code compilé lui arrive par un canal, et l'ancien set repart vers un autre thread pour y être libéré. Les morceaux décodés arrivent de la même façon, et l'ancien lecteur repart libérer sa mémoire ailleurs. L'enregistrement et l'entrée audio passent par des tampons circulaires sans verrou (`rtrb`). La position est publiée par un *seqlock*, ce qui permet à l'horloge MIDI et à l'interface de la lire et de l'extrapoler sans jamais bloquer l'audio.
+Règles temps réel : le thread audio **n'attend jamais un verrou** et **n'alloue pas**. Son seul verrou, qui garde le moteur pour pouvoir rouvrir la carte son, est pris sans attente (`try_lock`) et n'est jamais disputé : on ne le reprend qu'une fois l'ancien flux fermé. Le code compilé lui arrive par un canal, et l'ancien set repart vers un autre thread pour y être libéré. Les morceaux décodés arrivent de la même façon, et l'ancien lecteur repart libérer sa mémoire ailleurs. L'enregistrement et l'entrée audio passent par des tampons circulaires sans verrou (`rtrb`). La position est publiée par un *seqlock*, ce qui permet à l'horloge MIDI et à l'interface de la lire et de l'extrapoler sans jamais bloquer l'audio.
 
 ```powershell
 cargo test      # langage, motifs, moteur, decks, horloge MIDI (dont un test en temps réel), interface

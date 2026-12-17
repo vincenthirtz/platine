@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
-use crate::dsp::{ANTI_DENORMAL, Chorus, DcBlock, Delay, Isolator, Limiter, Phaser, Reverb, Svf, midi_to_hz, soft_clip};
+use crate::dsp::{ANTI_DENORMAL, Chorus, DcBlock, Delay, Echo, Isolator, Limiter, Phaser, Reverb, Svf, midi_to_hz, soft_clip};
 use crate::lang::{MAX_TRACKS, Set, TrackKind, Value};
 use crate::pattern::Event;
 use crate::player::Player;
@@ -65,6 +65,9 @@ pub enum Cmd {
     QueueMute { hash: u64, on: bool },
     /// Ce qui part dans le casque.
     Cue(CueTarget),
+    /// Casque : dosage pré-écoute / master (0 = pré-écoute seule, 1 = master seul),
+    /// volume, et mode split (pré-écoute à gauche, master à droite, en mono).
+    CueMix { mix: f32, vol: f32, split: bool },
     /// Réglage de console ou transport d'un deck.
     Deck { deck: usize, op: DeckOp },
     /// Deck qui reçoit l'entrée audio (None : entrée coupée).
@@ -100,6 +103,10 @@ pub enum DeckOp {
     Jump(f64),
     /// Boucle de N temps depuis le temps en cours (0 = sortie de boucle).
     Loop(f64),
+    /// Boucle active ÷2 (0.5) ou ×2 (2).
+    LoopScale(f64),
+    /// Déplace la boucle active de N temps.
+    LoopMove(f64),
     Sync(bool),
     /// Pitch sans sync : +0.02 = 2 % plus vite.
     Pitch(f64),
@@ -111,6 +118,14 @@ pub enum DeckOp {
     Grid { bpm: f64, first_beat: f64 },
     /// Keylock : le pitch change le tempo sans changer la hauteur.
     Keylock(bool),
+    /// Gain du morceau (linéaire), lissé.
+    Gain(f32),
+    /// Écho du deck (après le fader) : niveau envoyé (0 = coupé), réinjection, retard en temps.
+    Echo { send: f32, fb: f32, beats: f32 },
+    /// Echo out : écho à fond, puis le morceau s'arrête sur le temps suivant ; la traîne continue.
+    EchoOut,
+    /// Freinage vinyle sur N temps.
+    Brake(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,6 +164,8 @@ pub struct DeckView {
     pub player: bool,
     pub input: bool,
     pub keylock: bool,
+    /// Longueur de la boucle en temps (0 = pas de boucle).
+    pub loop_beats: f32,
 }
 
 const F_PLAYING: u32 = 1;
@@ -173,6 +190,8 @@ pub struct Shared {
     pub starts: AtomicU32,
     /// Taille du dernier bloc audio en échantillons (≈ latence de sortie).
     pub block: AtomicU32,
+    /// Nombre de blocs rendus par la carte son (le gardien du flux voit s'il s'arrête).
+    pub callbacks: AtomicU32,
     pub sr: AtomicU32,
     // Instantané (position, horodatage) protégé par un seqlock : lecture cohérente sans verrou.
     seq: AtomicU64,
@@ -190,6 +209,7 @@ pub struct Shared {
     deck_secs: [AtomicU64; DECKS],
     deck_bpm: [AtomicU32; DECKS],
     deck_flags: [AtomicU32; DECKS],
+    deck_loop: [AtomicU32; DECKS],
     /// Écoute de l'entrée (pour `follow`) : échantillons poussés, et position du maître au dernier.
     tap_count: AtomicU64,
     tap_pos: AtomicU64,
@@ -212,6 +232,7 @@ impl Shared {
             running: AtomicBool::new(false),
             starts: AtomicU32::new(0),
             block: AtomicU32::new(512),
+            callbacks: AtomicU32::new(0),
             sr: AtomicU32::new(48000),
             seq: AtomicU64::new(0),
             pos_bits: AtomicU64::new(0),
@@ -225,6 +246,7 @@ impl Shared {
             deck_secs: std::array::from_fn(|_| AtomicU64::new(0)),
             deck_bpm: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_flags: std::array::from_fn(|_| AtomicU32::new(0)),
+            deck_loop: std::array::from_fn(|_| AtomicU32::new(0)),
             tap_count: AtomicU64::new(0),
             tap_pos: AtomicU64::new(0),
         }
@@ -317,7 +339,13 @@ impl Shared {
             player: f & F_PLAYER != 0,
             input: f & F_INPUT != 0,
             keylock: f & F_KEYLOCK != 0,
+            loop_beats: f32::from_bits(self.deck_loop[d].load(SeqCst)),
         }
+    }
+    /// Tests : fait croire qu'un morceau joue sur le deck `d`.
+    #[cfg(test)]
+    pub fn test_playing(&self, d: usize, on: bool) {
+        self.deck_flags[d].store(if on { F_PLAYER | F_PLAYING } else { F_PLAYER }, SeqCst);
     }
     /// Écoute de l'entrée : (échantillons poussés au total, position du maître au dernier).
     pub fn tap_state(&self) -> (u64, f64) {
@@ -379,6 +407,11 @@ pub struct Engine {
     cue_slot: [bool; SLOTS],
     cue_out: Option<rtrb::Producer<f32>>,
     cue_lr: (f32, f32),
+    cue_mix: f32,
+    cue_mix_cur: f32,
+    cue_vol: f32,
+    cue_vol_cur: f32,
+    cue_split: bool,
     // Console : une tranche par deck.
     dbus: [(f32, f32); DECKS],
     vol: [f32; DECKS],
@@ -392,6 +425,16 @@ pub struct Engine {
     assign: [u8; DECKS],
     /// Échantillons muets d'affilée, par tranche.
     quiet: [u32; DECKS],
+    // Écho de transition, par tranche.
+    echo: Vec<Echo>,
+    echo_send: [f32; DECKS],
+    echo_cur: [f32; DECKS],
+    echo_fb: [f32; DECKS],
+    echo_beats: [f32; DECKS],
+    /// Échantillons encore à calculer pour laisser finir la traîne.
+    echo_tail: [u32; DECKS],
+    /// Echo out : temps du maître où arrêter le morceau.
+    echo_cut: [Option<f64>; DECKS],
     // Entrée audio (platine vinyle, autre table…).
     input: Option<rtrb::Consumer<f32>>,
     input_deck: Option<usize>,
@@ -472,6 +515,11 @@ impl Engine {
             cue_slot: [false; SLOTS],
             cue_out: None,
             cue_lr: (0.0, 0.0),
+            cue_mix: 0.0,
+            cue_mix_cur: 0.0,
+            cue_vol: 1.0,
+            cue_vol_cur: 1.0,
+            cue_split: false,
             dbus: [(0.0, 0.0); DECKS],
             vol: [1.0; DECKS],
             vol_cur: [1.0; DECKS],
@@ -483,6 +531,13 @@ impl Engine {
             diso: [[Isolator::default(); 2]; DECKS],
             assign: [SIDE_A, SIDE_B, THRU, THRU],
             quiet: [u32::MAX; DECKS],
+            echo: (0..DECKS).map(|_| Echo::new((sr * 2.1) as usize)).collect(),
+            echo_send: [0.0; DECKS],
+            echo_cur: [0.0; DECKS],
+            echo_fb: [0.45; DECKS],
+            echo_beats: [0.75; DECKS],
+            echo_tail: [0; DECKS],
+            echo_cut: [None; DECKS],
             input: None,
             input_deck: None,
             tap: None,
@@ -512,6 +567,23 @@ impl Engine {
     }
 
     /// Sortie casque : le moteur y pousse la pré-écoute (tampon circulaire sans verrou).
+    /// Un échantillon du casque : pré-écoute et master (`l`, `r` : sortie principale) dosés.
+    #[inline]
+    fn headphones(&mut self, l: f32, r: f32) -> (f32, f32) {
+        self.cue_mix_cur += (self.cue_mix - self.cue_mix_cur) * 0.002;
+        self.cue_vol_cur += (self.cue_vol - self.cue_vol_cur) * 0.002;
+        let (a, b) = (self.cue_lr.0 * 0.7, self.cue_lr.1 * 0.7);
+        let v = self.cue_vol_cur;
+        if self.cue_split {
+            // Split : pré-écoute à gauche, master à droite (chacun en mono).
+            return (soft_clip((a + b) * 0.5 * v), soft_clip((l + r) * 0.5 * v));
+        }
+        // Fondu à puissance constante : à mi-course, les deux s'entendent autant.
+        let m = self.cue_mix_cur * std::f32::consts::FRAC_PI_2;
+        let (gc, gm) = (m.cos(), m.sin());
+        (soft_clip((a * gc + l * gm) * v), soft_clip((b * gc + r * gm) * v))
+    }
+
     pub fn set_cue_output(&mut self, p: rtrb::Producer<f32>) {
         self.cue_out = Some(p);
     }
@@ -741,6 +813,11 @@ impl Engine {
                 self.cue = t;
                 self.update_cue();
             }
+            Cmd::CueMix { mix, vol, split } => {
+                self.cue_mix = mix.clamp(0.0, 1.0);
+                self.cue_vol = vol.clamp(0.0, 1.5);
+                self.cue_split = split;
+            }
             Cmd::External(on) => {
                 self.external = on;
                 if on {
@@ -768,6 +845,26 @@ impl Engine {
             DeckOp::Eq(..) => {}
             DeckOp::Filter(x) => self.dfilt[d] = x.clamp(-1.0, 1.0),
             DeckOp::Assign(s) => self.assign[d] = s.min(THRU),
+            DeckOp::Echo { send, fb, beats } => {
+                self.echo_send[d] = send.clamp(0.0, 1.0);
+                self.echo_fb[d] = fb.clamp(0.0, 0.9);
+                self.echo_beats[d] = beats.clamp(0.125, 2.0);
+                self.echo_cut[d] = None;
+            }
+            DeckOp::EchoOut => {
+                self.echo_send[d] = 1.0;
+                self.echo_fb[d] = 0.65;
+                // Morceau qui joue : il s'arrête un demi-temps après le temps le plus proche, pour que
+                // ce dernier coup parte dans l'écho (sans maître qui tourne : tout de suite).
+                if self.players[d].as_ref().is_some_and(|p| p.playing) {
+                    let mb = self.pos * 4.0;
+                    let mut cut = mb.round() + 0.5;
+                    if cut < mb + 0.25 {
+                        cut += 1.0;
+                    }
+                    self.echo_cut[d] = Some(if self.playing { cut } else { f64::NEG_INFINITY });
+                }
+            }
 
             DeckOp::Toggle => {
                 if self.players[d].as_ref().is_some_and(|p| p.playing || p.start_at.is_some()) {
@@ -795,6 +892,8 @@ impl Engine {
                     DeckOp::Seek(s) => p.seek_secs(s),
                     DeckOp::Jump(b) => p.jump_beats(b),
                     DeckOp::Loop(b) => p.set_loop(b),
+                    DeckOp::LoopScale(k) => p.scale_loop(k),
+                    DeckOp::LoopMove(b) => p.move_loop(b),
                     DeckOp::Sync(on) => {
                         p.sync = on;
                         p.offset = 0.0;
@@ -817,6 +916,8 @@ impl Engine {
                         p.first_beat = first_beat;
                     }
                     DeckOp::Keylock(on) => p.set_keylock(on),
+                    DeckOp::Gain(g) => p.gain = g.clamp(0.0, 8.0),
+                    DeckOp::Brake(beats) => p.brake(beats.clamp(0.25, 16.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
                     _ => {}
                 }
             }
@@ -875,12 +976,12 @@ impl Engine {
             let (l, r) = self.mix(running);
             fr[0] = l;
             fr[1] = r;
-            if let Some(p) = self.cue_out.as_mut()
-                && p.slots() >= 2
-            {
-                let (a, b) = self.cue_lr;
-                let _ = p.push(soft_clip(a * 0.7));
-                let _ = p.push(soft_clip(b * 0.7));
+            if self.cue_out.as_ref().is_some_and(|p| p.slots() >= 2) {
+                let (a, b) = self.headphones(l, r);
+                if let Some(p) = self.cue_out.as_mut() {
+                    let _ = p.push(a);
+                    let _ = p.push(b);
+                }
             }
             pl = pl.max(l.abs());
             pr = pr.max(r.abs());
@@ -911,6 +1012,7 @@ impl Engine {
                 f |= if p.keylock { F_KEYLOCK } else { 0 };
                 self.shared.deck_secs[d].store(p.secs().to_bits(), SeqCst);
                 self.shared.deck_bpm[d].store((p.tempo(self.bpm as f64) as f32).to_bits(), SeqCst);
+                self.shared.deck_loop[d].store((p.loop_beats() as f32).to_bits(), SeqCst);
             }
             if self.leader == Some(d) {
                 f |= F_LEADER;
@@ -1239,6 +1341,14 @@ impl Engine {
         let mb = running.then_some(self.pos * 4.0);
         for d in 0..DECKS {
             if let Some(p) = self.players[d].as_mut() {
+                // Echo out : arrêt sur le temps prévu, l'écho continue seul.
+                if let Some(at) = self.echo_cut[d]
+                    && mb.is_none_or(|b| b >= at)
+                {
+                    p.pause();
+                    self.echo_cut[d] = None;
+                    self.echo_send[d] = 0.0;
+                }
                 let (a, b) = p.render(self.bpm as f64, mb, self.sr as f64);
                 self.dbus[d].0 += a;
                 self.dbus[d].1 += b;
@@ -1265,6 +1375,8 @@ impl Engine {
         }
         // Tranches de console : filtre → EQ → (casque) → volume × crossfader.
         let (mut l, mut r) = (0.0, 0.0);
+        // Sortie de chaque tranche après le fader (ce qu'on envoie dans son écho).
+        let mut post = [(0.0f32, 0.0f32); DECKS];
         #[allow(clippy::needless_range_loop)] // d indexe plusieurs tableaux de la console
         for d in 0..DECKS {
             let (mut x, mut y) = self.dbus[d];
@@ -1307,8 +1419,27 @@ impl Engine {
                 let tp = &mut self.track_peak[d * MAX_TRACKS];
                 *tp = tp.max((x.abs().max(y.abs())) * g[d]);
             }
+            post[d] = (x * g[d], y * g[d]);
             l += x * g[d];
             r += y * g[d];
+        }
+        // Écho des tranches : après le fader, donc la traîne continue quand on baisse le volume
+        // ou que le morceau s'arrête. Calculé tant qu'il reste de la traîne (10 s).
+        #[allow(clippy::needless_range_loop)] // d indexe les tableaux de l'écho
+        for d in 0..DECKS {
+            self.echo_cur[d] += (self.echo_send[d] - self.echo_cur[d]) * 0.002;
+            if self.echo_cur[d] > 1e-4 {
+                self.echo_tail[d] = (self.sr * 10.0) as u32;
+            } else if self.echo_tail[d] == 0 {
+                continue;
+            } else {
+                self.echo_tail[d] -= 1;
+            }
+            let s = self.echo_cur[d];
+            let time = self.echo_beats[d] * 60.0 / self.bpm * self.sr;
+            let (el, er) = self.echo[d].process(post[d].0 * s, post[d].1 * s, time, self.echo_fb[d]);
+            l += el;
+            r += er;
         }
         self.cue_lr = (cl, cr);
         let (dt, fb, master) = match self.main_set() {
@@ -1563,6 +1694,42 @@ mod tests {
     }
 
     #[test]
+    fn dosage_et_split_du_casque() {
+        let _cpu = crate::heavy_test();
+        // A (dans la salle) : kick ; B (au casque seulement, crossfader sur A) : charleston.
+        let (mut e, _) = engine("bpm 120\nkick \"bd*4\"");
+        load(&mut e, 1, "hats \"hh*8\"");
+        e.handle(Cmd::Xfade { to: 0.0, bars: 0.0 });
+        e.handle(Cmd::Cue(CueTarget::Deck(1)));
+        // Casque : (gauche, droite) sur 2 s, après 0,5 s pour que les réglages se posent.
+        let ears = |e: &mut Engine| {
+            let (prod, mut cons) = rtrb::RingBuffer::<f32>::new(1 << 20);
+            e.set_cue_output(prod);
+            run(e, 0.5);
+            while cons.pop().is_ok() {}
+            run(e, 2.0);
+            let (mut l, mut r) = (0f64, 0f64);
+            while let (Ok(a), Ok(b)) = (cons.pop(), cons.pop()) {
+                l += (a as f64).powi(2);
+                r += (b as f64).powi(2);
+            }
+            (l, r)
+        };
+        let (cue_l, _) = ears(&mut e);
+        e.handle(Cmd::CueMix { mix: 1.0, vol: 1.0, split: false });
+        let (master_l, _) = ears(&mut e);
+        e.handle(Cmd::CueMix { mix: 0.0, vol: 0.0, split: false });
+        let (muted, _) = ears(&mut e);
+        e.handle(Cmd::CueMix { mix: 0.0, vol: 1.0, split: true });
+        let (split_l, split_r) = ears(&mut e);
+        assert!(cue_l > 1.0 && master_l > 1.0, "{cue_l} {master_l}");
+        assert!(muted < 1e-6, "volume 0 : {muted}");
+        // Split : deux signaux différents de chaque côté (charleston à gauche, kick à droite).
+        assert!(split_l > 0.1 && split_r > 0.1);
+        assert!((split_l / split_r - cue_l / master_l).abs() < (cue_l / master_l) * 0.6, "{split_l} {split_r}");
+    }
+
+    #[test]
     fn piste_coupee_ecoutee_au_casque() {
         let _cpu = crate::heavy_test();
         let (mut e, sh) = engine("bpm 120\nbass saw \"c2*4\" duck kick 1\nkick \"bd*4\"");
@@ -1686,6 +1853,31 @@ mod tests {
         e.handle(Cmd::Xfade { to: 0.0, bars: 0.0 });
         run(&mut e, 0.2);
         assert!(energy(&mut e, 1.0) < 1e-3, "côté B coupé par le crossfader");
+    }
+
+    #[test]
+    fn echo_out_et_traine() {
+        let _cpu = crate::heavy_test();
+        let shared = Arc::new(Shared::new());
+        let mut e = Engine::new(48000.0, shared.clone(), None, None);
+        e.handle(Cmd::LoadPlayer { deck: 0, player: clicks(120.0, 0.0, 30.0) });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Toggle });
+        run(&mut e, 1.0);
+        let dry = energy(&mut e, 1.0);
+        run(&mut e, 0.2); // on appuie un peu après un temps (4.4) : le morceau joue le temps 5, puis s'arrête
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::EchoOut });
+        run(&mut e, 0.5);
+        assert!(e.players[0].as_ref().unwrap().playing, "joue encore le temps suivant");
+        run(&mut e, 0.4);
+        assert!(!e.players[0].as_ref().unwrap().playing, "puis s'arrête");
+        // Le morceau s'est arrêté, mais la traîne de l'écho s'entend encore…
+        let tail = energy(&mut e, 1.0);
+        assert!(tail > dry * 0.05, "traîne : {tail} / {dry}");
+        // … et s'éteint.
+        run(&mut e, 6.0);
+        assert!(energy(&mut e, 1.0) < tail * 0.01);
+        // L'écho repart à zéro pour la suite.
+        assert_eq!(e.echo_send[0], 0.0);
     }
 
     #[test]

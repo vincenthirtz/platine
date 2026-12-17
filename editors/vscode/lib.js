@@ -44,11 +44,11 @@ const SCALES = ['major', 'minor', 'dorian', 'phrygian', 'lydian', 'mixolydian', 
 const CHORDS = { maj: '0 4 7', min: '0 3 7', dim: '0 3 6', aug: '0 4 8', sus2: '0 2 7', sus4: '0 5 7', five: '0 7', six: '0 4 7 9', m6: '0 3 7 9', 7: '0 4 7 10', maj7: '0 4 7 11', min7: '0 3 7 10', dim7: '0 3 6 9', m7b5: '0 3 6 10', 9: '0 4 7 10 14', maj9: '0 4 7 11 14', min9: '0 3 7 10 14', add9: '0 4 7 14', min11: '0 3 7 10 14 17' };
 const ARP = { up: 'Du grave à l\'aigu.', down: 'De l\'aigu au grave.', updown: 'Monte, puis descend au pas suivant.', random: 'Ordre au hasard (reproductible).' };
 const EVERY_OPS = ['rev', 'fast', 'slow', 'mute', 'degrade'];
-const MAP_CC = ['filter', 'fader', 'eq', 'bpm', 'xfade', 'vol', 'pitch', 'jog'];
-const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump'];
+const MAP_CC = ['filter', 'fader', 'eq', 'bpm', 'xfade', 'cuemix', 'cuevol', 'vol', 'pitch', 'jog'];
+const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'echo', 'echoout', 'brake'];
 const DECKS = ['a', 'b', 'c', 'd'];
 // Actions dont le premier argument est un deck (facultatif pour filter, eq et play).
-const MAP_DECK = ['vol', 'pitch', 'jog', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'filter', 'eq', 'play'];
+const MAP_DECK = ['vol', 'pitch', 'jog', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'echo', 'echoout', 'brake', 'filter', 'eq', 'play'];
 const LFO = { sin: 'LFO sinus : `lpf sin 300 3000 16` (min, max, mesures).', tri: 'LFO triangle.', saw: 'LFO dent de scie (monte puis retombe).', sqr: 'LFO carré.', rand: 'Valeur au hasard à chaque note : `gain rand 0.3 0.8`.' };
 
 /** Erreurs et remarques de `platine check --json` → positions dans le texte (lignes à partir de 0). */

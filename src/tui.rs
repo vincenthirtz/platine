@@ -19,6 +19,7 @@ use crate::engine::{Cmd, Shared};
 use crate::engine::{CueTarget, DECKS, SIDE_A, SIDE_B, SLOTS, THRU};
 use crate::lang::name_hash;
 use crate::lang::MAX_TRACKS;
+use crate::library;
 use crate::live::deck_letter;
 use crate::live::{Control, HELP, exec, say};
 
@@ -37,6 +38,13 @@ struct Ui {
     flash: [Option<Instant>; SLOTS],
     cpu: f32,
     limiter: f32,
+    /// Bibliothèque ouverte (Tab) : la saisie devient une recherche.
+    browser: bool,
+    query: String,
+    sel: usize,
+    sort: library::Sort,
+    /// Deck actif pour les raccourcis Alt+… (Alt+←/→ pour changer).
+    focus: usize,
 }
 
 pub fn run(ctl: &Arc<Mutex<Control>>, tx: &Sender<Cmd>, shared: &Arc<Shared>, log_rx: Receiver<String>) -> io::Result<()> {
@@ -58,6 +66,11 @@ fn ui_loop(term: &mut DefaultTerminal, ctl: &Arc<Mutex<Control>>, tx: &Sender<Cm
         flash: [None; SLOTS],
         cpu: 0.0,
         limiter: 0.0,
+        browser: false,
+        query: String::new(),
+        sel: 0,
+        sort: library::Sort::Name,
+        focus: 1,
     };
     say("Modifie le fichier et sauvegarde : le changement tombe sur la mesure suivante. F1 = aide.");
     loop {
@@ -100,11 +113,21 @@ fn ui_loop(term: &mut DefaultTerminal, ctl: &Arc<Mutex<Control>>, tx: &Sender<Cm
 fn on_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared) -> bool {
     let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
     let alt = k.modifiers.contains(KeyModifiers::ALT);
+    if k.code == KeyCode::Tab {
+        ui.browser = !ui.browser;
+        return false;
+    }
+    if ui.browser && browser_key(k, ui, ctl, shared) {
+        return false;
+    }
+    if deck_key(k, ui, ctl, shared) {
+        return false;
+    }
     match k.code {
         KeyCode::Char('c' | 'q') if ctrl => return true,
-        KeyCode::Char(d @ '1'..='9') if alt => {
+        KeyCode::Char(ch) if alt && track_digit(ch).is_some() => {
             let mut c = ctl.lock().unwrap();
-            let i = d as usize - '1' as usize;
+            let i = track_digit(ch).unwrap_or(1) - 1;
             if let Some(name) = c.tracks.get(i).map(|t| t.name.clone()) {
                 let on = !c.mutes.contains(&name);
                 c.set_mute(&name, on);
@@ -144,7 +167,7 @@ fn on_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shar
         }
         KeyCode::Home => ctl.lock().unwrap().set_xf(0.0, 0.0),
         KeyCode::End => ctl.lock().unwrap().set_xf(1.0, 0.0),
-        KeyCode::Left | KeyCode::Right => {
+        KeyCode::Left | KeyCode::Right if !ctrl => {
             let mut c = ctl.lock().unwrap();
             let step = if k.code == KeyCode::Left { -0.05 } else { 0.05 };
             let f = ((c.filter + step) * 20.0).round() / 20.0;
@@ -177,10 +200,198 @@ fn on_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shar
     false
 }
 
+/// Touches de la bibliothèque. Renvoie vrai si la touche a été prise.
+/// Les touches de mixage (crossfader, filtre, F-touches) restent actives.
+fn browser_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, shared: &Shared) -> bool {
+    let ctrl = k.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    match k.code {
+        KeyCode::Char(ch) if !ctrl && !alt => {
+            ui.query.push(ch);
+            ui.sel = 0;
+        }
+        KeyCode::Backspace => {
+            ui.query.pop();
+            ui.sel = 0;
+        }
+        KeyCode::Up | KeyCode::Down => {
+            let c = ctl.lock().unwrap();
+            let n = library::search(&c.library, &ui.query, ui.sort).len();
+            let step = if ctrl { 10 } else { 1 };
+            let cur = ui.sel.min(n.saturating_sub(1));
+            ui.sel = if k.code == KeyCode::Up { cur.saturating_sub(step) } else { (cur + step).min(n.saturating_sub(1)) };
+        }
+        KeyCode::Esc if !ui.query.is_empty() => {
+            ui.query.clear();
+            ui.sel = 0;
+        }
+        KeyCode::Esc => ui.browser = false,
+        KeyCode::F(4) => ui.sort = ui.sort.next(),
+        KeyCode::Enter | KeyCode::Left | KeyCode::Right if k.code == KeyCode::Enter || ctrl => {
+            let mut c = ctl.lock().unwrap();
+            let hits = library::search(&c.library, &ui.query, ui.sort);
+            let Some(&i) = hits.get(ui.sel.min(hits.len().saturating_sub(1))) else { return true };
+            let path = c.library[i].path.clone();
+            let deck = match k.code {
+                KeyCode::Left => Some(0),
+                KeyCode::Right => Some(1),
+                _ => c.free_deck(shared),
+            };
+            match deck {
+                Some(d) => {
+                    if let Err(e) = c.load_checked(d, &path, shared, false) {
+                        say(format!("  ✗ {e}"));
+                    }
+                }
+                None => say("  aucun deck libre : mets un morceau en pause, ou Ctrl+← / Ctrl+→ vers A / B"),
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
+/// Alt+1…9 : chiffre de la rangée du haut, en QWERTY comme en AZERTY (& é " ' ( - è _ ç).
+fn track_digit(ch: char) -> Option<usize> {
+    match ch {
+        '1'..='9' => Some(ch as usize - '0' as usize),
+        _ => "&é\"'(-è_ç".chars().position(|c| c == ch).map(|i| i + 1),
+    }
+}
+
+/// Raccourcis du deck actif (Alt+lettre, Maj+F1…F8), actifs même pendant la saisie.
+/// Renvoie vrai si la touche a été prise.
+fn deck_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, shared: &Shared) -> bool {
+    let alt = k.modifiers.contains(KeyModifiers::ALT);
+    let shift = k.modifiers.contains(KeyModifiers::SHIFT);
+    let mut c = ctl.lock().unwrap();
+    let d = ui.focus;
+    match k.code {
+        // Deck actif : on passe d'un deck occupé à l'autre.
+        KeyCode::Left | KeyCode::Right if alt => {
+            let step = if k.code == KeyCode::Left { DECKS - 1 } else { 1 };
+            let mut n = ui.focus;
+            for _ in 0..DECKS {
+                n = (n + step) % DECKS;
+                if c.occupied(n) {
+                    break;
+                }
+            }
+            ui.focus = n;
+            say(format!("  deck actif : {} (Alt+P lecture, Alt+C cue, Alt+S sync, Alt+L boucle, Maj+F1…F8 hot cues)", deck_letter(n)));
+        }
+        KeyCode::Up | KeyCode::Down if alt => {
+            let size = c.jump_size;
+            c.jump(d, if k.code == KeyCode::Up { size } else { -size }, shared);
+        }
+        KeyCode::Char(ch) if alt && track_digit(ch).is_none() => match ch.to_ascii_lowercase() {
+            'p' => c.play_deck(d, shared),
+            'c' => c.cue_point(d, shared),
+            's' => c.toggle_sync(d, None, shared),
+            'k' => c.set_keylock(d, None),
+            'l' => {
+                let beats = c.loop_size;
+                c.toggle_loop(d, beats, shared);
+            }
+            'e' => c.toggle_echo(d),
+            'o' => c.echo_out(d, shared),
+            'b' => c.brake(d, 2.0, shared),
+            '<' | ',' => c.scale_loop(d, 0.5, shared),
+            '>' | '.' => c.scale_loop(d, 2.0, shared),
+            'h' => {
+                let letter = deck_letter(d).to_ascii_lowercase().to_string();
+                c.cue(&letter);
+            }
+            _ => return false,
+        },
+        KeyCode::F(n @ 1..=8) if shift => c.hot(d, n as usize, shared),
+        _ => return false,
+    }
+    true
+}
+
+/// Phase du clignotement (deux fois par seconde).
+fn blink_on() -> bool {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(true, |d| d.as_millis() % 1000 < 500)
+}
+
+/// Couleur d'une tonalité, comparée à celles des morceaux qui jouent (sauf le deck `except`) :
+/// vert = se mixe bien (roue de Camelot), rouge = risque de fausse note, violet = rien à comparer.
+fn key_color(c: &Control, shared: &Shared, key: Option<crate::key::Key>, except: Option<usize>) -> Color {
+    let playing: Vec<crate::key::Key> =
+        (0..DECKS).filter(|&d| Some(d) != except && shared.deck(d).playing).filter_map(|d| c.media[d].as_ref()?.meta.tonality()).collect();
+    match key {
+        None => DIM,
+        Some(_) if playing.is_empty() => Color::LightMagenta,
+        Some(k) if playing.iter().any(|p| p.compatible(&k)) => Color::LightGreen,
+        Some(_) => Color::LightRed,
+    }
+}
+
+/// Panneau de la bibliothèque (à la place du journal).
+fn draw_browser(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared) {
+    let hits = library::search(&c.library, &ui.query, ui.sort);
+    let title = format!(
+        " bibliothèque · {}/{} · tri : {} (F4) · Entrée : deck libre · Ctrl+←/→ : A/B · Tab : fermer ",
+        hits.len(),
+        c.library.len(),
+        ui.sort.label()
+    );
+    let block = panel(&title);
+    let inner = block.inner(area);
+    let h = inner.height as usize;
+    let mut lines = Vec::new();
+    if c.library.is_empty() {
+        lines.push(Line::styled(
+            if c.scanning { "  lecture du dossier de musique…" } else { "  aucun morceau : `music <dossier>` (Tab pour revenir à la console), ou --music au lancement" },
+            Style::new().fg(DIM),
+        ));
+    }
+    let sel = ui.sel.min(hits.len().saturating_sub(1));
+    let top = sel.saturating_sub(h / 2).min(hits.len().saturating_sub(h));
+    let master = shared.bpm() as f64;
+    let name_w = (inner.width as usize).saturating_sub(34).clamp(10, 60);
+    for (row, &i) in hits.iter().enumerate().skip(top).take(h) {
+        let e = &c.library[i];
+        let selected = row == sel;
+        let base = if selected { Style::new().bg(Color::Rgb(45, 45, 70)) } else { Style::new() };
+        let loaded = c.media.iter().flatten().any(|m| m.path == e.path);
+        let played = c.tracklist.contains(&e.path);
+        let bpm = match e.bpm() {
+            // Calable sans trop pitcher : en blanc (à ±6 % du maître, ou du double / de la moitié).
+            Some(b) => {
+                let near = [b, b * 2.0, b / 2.0].iter().any(|x| (x / master - 1.0).abs() <= 0.06);
+                Span::styled(format!("{b:6.1} "), base.fg(if near { Color::White } else { DIM }))
+            }
+            None => Span::styled("     ? ", base.fg(DIM)),
+        };
+        let key = Span::styled(format!("{:>3} ", e.key().unwrap_or("")), base.fg(key_color(c, shared, e.meta.as_ref().and_then(|m| m.tonality()), None)));
+        let dur = Span::styled(format!("{:>5} ", e.meta.as_ref().and_then(|m| m.secs).map(crate::live::clock).unwrap_or_default()), base.fg(DIM));
+        let name = format!("{:<w$.w$}", e.name, w = name_w);
+        let name_style = if loaded {
+            base.fg(ACCENT)
+        } else if played {
+            base.fg(DIM)
+        } else if selected { base.fg(Color::White).add_modifier(Modifier::BOLD) } else { base.fg(Color::Gray) };
+        lines.push(Line::from(vec![
+            Span::styled(if selected { "▶ " } else if played { "✓ " } else { "  " }, base.fg(if played && !selected { DIM } else { ACCENT })),
+            bpm,
+            key,
+            dur,
+            Span::styled(name, name_style),
+            Span::styled(format!(" {}", e.folder), base.fg(DIM)),
+        ]));
+    }
+    f.render_widget(Paragraph::new(lines).block(block), area);
+}
+
 const KEYS: &str = "\
 Raccourcis : Alt+1…9 mute/démute la piste N · ←/→ filtre DJ · Échap filtre à 0 (ou efface la saisie)
              PgPréc/PgSuiv crossfader ∓0.1 · Début/Fin tout A / tout B
-             F3 tap tempo · F9/F10 nudge -/+5 ms · F6/F7/F8 kill basses/médiums/aigus · ↑/↓ historique · F2 play/stop · F5 recharger · Ctrl+C quitter";
+             F3 tap tempo · F9/F10 nudge -/+5 ms · F6/F7/F8 kill basses/médiums/aigus · ↑/↓ historique · F2 play/stop · F5 recharger · Ctrl+C quitter
+Deck actif (lettre surlignée, Alt+←/→ pour changer) : Alt+P lecture · Alt+C cue · Alt+S sync · Alt+K keylock · Alt+L boucle · Alt+H casque · Alt+E écho · Alt+O echo out · Alt+B frein
+             Alt+↑/↓ saut avant / arrière (en boucle : déplace la boucle) · Alt+< / Alt+> boucle ÷2 / ×2 · Maj+F1…F8 hot cues
+Bibliothèque : Tab ouvre / ferme · tape pour chercher · ↑/↓ choisir · Entrée charge sur un deck libre · Ctrl+←/→ sur A / B · F4 tri";
 
 fn draw(f: &mut Frame, ui: &Ui, c: &Control, shared: &Shared) {
     let n = track_rows(c);
@@ -195,6 +406,14 @@ fn draw(f: &mut Frame, ui: &Ui, c: &Control, shared: &Shared) {
     draw_header(f, head, ui, c, shared);
     draw_tracks(f, tracks, ui, c, shared);
 
+    // Bibliothèque ouverte : elle prend la place du journal, qui garde sa dernière ligne.
+    let log = if ui.browser {
+        let [lib, last] = Layout::vertical([Constraint::Min(3), Constraint::Length(3)]).areas(log);
+        draw_browser(f, lib, ui, c, shared);
+        last
+    } else {
+        log
+    };
     let block = panel(" journal ");
     let inner = block.inner(log);
     let visible = inner.height as usize;
@@ -217,8 +436,9 @@ fn draw(f: &mut Frame, ui: &Ui, c: &Control, shared: &Shared) {
         .collect();
     f.render_widget(Paragraph::new(lines).block(block), log);
 
-    let prompt = Line::from(vec![Span::styled("> ", Style::new().fg(ACCENT)), Span::raw(ui.input.as_str()), Span::styled("█", Style::new().fg(DIM))]);
-    f.render_widget(Paragraph::new(prompt).block(panel(" commande ")), input);
+    let (mark, text, title) = if ui.browser { ("⌕ ", ui.query.as_str(), " recherche (Échap : effacer) ") } else { ("> ", ui.input.as_str(), " commande ") };
+    let prompt = Line::from(vec![Span::styled(mark, Style::new().fg(ACCENT)), Span::raw(text), Span::styled("█", Style::new().fg(DIM))]);
+    f.render_widget(Paragraph::new(prompt).block(panel(title)), input);
     f.render_widget(
         Paragraph::new(Line::styled(
             " Entrée · Alt+1-9 mute · ←/→ filtre · F3 tap · F9/F10 nudge · F6-F8 kill B/M/A · F1 aide · F2 play/stop · F5 recharger · Ctrl+C quitter",
@@ -301,6 +521,10 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
             let n = c.tracks.iter().find(|t| name_hash(&t.name) == h).map(|t| t.name.as_str()).unwrap_or("?");
             l2.push(Span::styled(format!(" · casque {n}"), Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
         }
+    }
+    if c.cue_name.is_some() && (c.cue_split || c.cue_mix > 0.01 || (c.cue_vol - 1.0).abs() > 0.01) {
+        let mix = if c.cue_split { "split".to_string() } else { format!("mix {:.0}%", c.cue_mix * 100.0) };
+        l2.push(Span::styled(format!(" ({mix}, vol {:.0}%)", c.cue_vol * 100.0), Style::new().fg(Color::LightCyan)));
     }
     l2.push(Span::styled(format!("  ·  {version}{}", c.info.join("  ·  ")), Style::new().fg(DIM)));
     let l2 = Line::from(l2);
@@ -394,6 +618,12 @@ const GRID_W: usize = 21;
 fn strip_tag(c: &Control, d: usize) -> String {
     let s = &c.strips[d];
     let mut v = Vec::new();
+    if c.trim[d].abs() > 0.05 {
+        v.push(format!("gain {:+.1} dB", c.trim[d]));
+    }
+    if c.echo[d] > 0.0 {
+        v.push(format!("écho {}", crate::live::beats_label(c.echo_beats[d]).trim_end_matches(" temps")));
+    }
     if s.vol < 0.995 {
         v.push(format!("vol {:.0}%", s.vol * 100.0));
     }
@@ -576,7 +806,9 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
     // Morceaux et entrée : une ligne par deck.
     for d in media_decks(c) {
         let v = shared.deck(d);
-        let mut spans = vec![Span::styled(format!("{} ", deck_letter(d)), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD))];
+        // Deck actif (raccourcis Alt+…) : lettre en inverse.
+        let letter = if d == ui.focus { Style::new().fg(Color::Black).bg(ACCENT) } else { Style::new().fg(ACCENT) };
+        let mut spans = vec![Span::styled(format!("{}", deck_letter(d)), letter.add_modifier(Modifier::BOLD)), Span::raw(" ")];
         if let Some(m) = &c.media[d] {
             let (icon, color) = if m.loading {
                 ("⏳", DIM)
@@ -603,8 +835,19 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                     }
                 }
                 spans.push(Span::raw(" "));
-                spans.push(Span::styled(format!("{:>5}/{:<5}", crate::live::clock(v.secs), crate::live::clock(m.secs)), Style::new().fg(DIM)));
+                // Fin de morceau : temps restant en rouge, qui clignote sous 30 s (sauf en boucle).
+                let left = m.secs - v.secs;
+                if v.playing && !v.looping && m.secs > 0.0 && left < 30.0 {
+                    let style = Style::new().fg(Color::LightRed).add_modifier(Modifier::BOLD);
+                    let style = if blink_on() || left > 15.0 { style } else { style.add_modifier(Modifier::REVERSED) };
+                    spans.push(Span::styled(format!("{:>5}/{:<5}", format!("-{}", crate::live::clock(left.ceil())), crate::live::clock(m.secs)), style));
+                } else {
+                    spans.push(Span::styled(format!("{:>5}/{:<5}", crate::live::clock(v.secs), crate::live::clock(m.secs)), Style::new().fg(DIM)));
+                }
                 spans.push(Span::styled(format!(" {:6.2} bpm ", v.bpm), Style::new().fg(Color::White)));
+                if let Some(k) = m.meta.key.as_deref() {
+                    spans.push(Span::styled(format!("{k:>3} "), Style::new().fg(key_color(c, shared, m.meta.tonality(), Some(d))).add_modifier(Modifier::BOLD)));
+                }
                 if v.sync {
                     spans.push(Span::styled("SYNC ", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));
                 } else {
@@ -615,7 +858,7 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                     spans.push(Span::styled("KEY ", Style::new().fg(Color::LightCyan)));
                 }
                 if v.looping {
-                    spans.push(Span::styled("BOUCLE ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
+                    spans.push(Span::styled(format!("BOUCLE {} ", crate::live::beats_label(v.loop_beats).trim_end_matches(" temps")), Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
                 }
                 if v.leader {
                     spans.push(Span::styled("MAÎTRE ", Style::new().fg(ACCENT).add_modifier(Modifier::BOLD)));
@@ -702,6 +945,11 @@ mod tests {
             flash: [None; SLOTS],
             cpu: 0.42,
             limiter: 2.5,
+            browser: false,
+            query: String::new(),
+            sel: 0,
+            sort: library::Sort::Name,
+            focus: 1,
         }
     }
 
@@ -748,9 +996,57 @@ mod tests {
     }
 
     #[test]
+    fn raccourcis_du_deck_actif() {
+        let mut c = crate::live::test_control(&[("kick", "perc")]);
+        let meta = crate::media::Meta { bpm: 124.0, ..Default::default() };
+        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 300.0, loading: false, wave: None });
+        let ctl = Mutex::new(c);
+        let (tx, _rx) = std::sync::mpsc::channel();
+        let sh = Shared::new();
+        let mut ui = test_ui();
+        let key = |code, m| KeyEvent::new(code, m);
+        assert_eq!(ui.focus, 1, "B par défaut");
+        on_key(key(KeyCode::Char('k'), KeyModifiers::ALT), &mut ui, &ctl, &tx, &sh);
+        assert!(!ctl.lock().unwrap().keylock[1], "Alt+K : keylock de B coupé");
+        on_key(key(KeyCode::F(1), KeyModifiers::SHIFT), &mut ui, &ctl, &tx, &sh);
+        assert!(ctl.lock().unwrap().media[1].as_ref().unwrap().meta.hot[0].is_some(), "Maj+F1 : hot cue 1 posé");
+        on_key(key(KeyCode::Left, KeyModifiers::ALT), &mut ui, &ctl, &tx, &sh);
+        assert_eq!(ui.focus, 0, "Alt+← : deck A (occupé par le set)");
+        // Pendant la saisie d'une commande, les raccourcis marchent toujours et n'écrivent rien.
+        ui.input = "bpm 1".into();
+        on_key(key(KeyCode::Char('k'), KeyModifiers::ALT), &mut ui, &ctl, &tx, &sh);
+        assert_eq!(ui.input, "bpm 1");
+        assert!(!ctl.lock().unwrap().keylock[0]);
+        crate::media::forget_meta(std::path::Path::new("x.mp3"));
+    }
+
+    #[test]
+    fn bibliotheque() {
+        let mut c = crate::live::test_control(&[("kick", "perc")]);
+        let root = std::path::Path::new("C:/musique");
+        for (f, bpm) in [("Techno/Acid Rain.mp3", Some(132.0)), ("House/Café Groove.mp3", Some(122.0)), ("House/Deep.mp3", None)] {
+            let mut e = library::Entry::new(root, root.join(f));
+            e.meta = bpm.map(|bpm| crate::media::Meta { bpm, key: Some("8A".into()), secs: Some(372.0), ..Default::default() });
+            c.library.push(e);
+        }
+        let mut ui = test_ui();
+        ui.browser = true;
+        ui.query = "groove".into();
+        let mut term = ratatui::Terminal::new(TestBackend::new(140, 30)).unwrap();
+        term.draw(|f| draw(f, &ui, &c, &Shared::new())).unwrap();
+        let buf = term.backend().buffer().clone();
+        let s: String = (0..30).map(|y| (0..140).map(|x| buf[(x, y)].symbol().to_string()).collect::<String>() + "\n").collect();
+        println!("{s}");
+        for needle in ["bibliothèque · 1/3", "▶  122.0  8A  6:12 Café Groove", "House", "⌕ groove", "journal"] {
+            assert!(s.contains(needle), "manque « {needle} »");
+        }
+        assert!(!s.contains("Acid Rain"), "filtré");
+    }
+
+    #[test]
     fn morceau_et_entree() {
         let mut c = crate::live::test_control(&[("kick", "perc")]);
-        let meta = crate::media::Meta { bpm: 124.0, first_beat: 0.1, cue: 0.1, hot: [None; 8], manual: false };
+        let meta = crate::media::Meta { bpm: 124.0, first_beat: 0.1, cue: 0.1, ..Default::default() };
         // Forme d'onde : un kick (basses) à chaque temps de 124 bpm.
         let spb = 60.0 / 124.0;
         let bins = (0..37200)

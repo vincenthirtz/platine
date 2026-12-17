@@ -221,6 +221,9 @@ pub enum MapAction {
     Eq(usize),
     Bpm(f32, f32),
     Xfade,
+    /// Casque : dosage pré-écoute / master, et volume.
+    CueMix,
+    CueVol,
     // Boutons (notes)
     Mute(String),
     Solo(String),
@@ -246,7 +249,14 @@ pub enum MapAction {
     Keylock(usize),
     Hot(usize, u8),
     Loop(usize, f32),
+    /// Boucle active ÷2 (0.5) ou ×2 (2).
+    LoopScale(usize, f32),
     Jump(usize, f32),
+    /// Écho du deck : marche / arrêt.
+    Echo(usize),
+    EchoOut(usize),
+    /// Freinage vinyle.
+    Brake(usize),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -284,6 +294,8 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::Eq(b) => format!("eq {}", band(*b)),
         MapAction::Bpm(a, b) => format!("bpm {a} {b}"),
         MapAction::Xfade => "xfade".into(),
+        MapAction::CueMix => "cuemix".into(),
+        MapAction::CueVol => "cuevol".into(),
         MapAction::Mute(t) => format!("mute {t}"),
         MapAction::Solo(t) => format!("solo {t}"),
         MapAction::Kill(b) => format!("kill {}", band(*b)),
@@ -304,7 +316,11 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::Keylock(d) => format!("keylock {}", l(*d)),
         MapAction::Hot(d, n) => format!("hot {} {n}", l(*d)),
         MapAction::Loop(d, b) => format!("loop {} {b}", l(*d)),
+        MapAction::LoopScale(d, k) => format!("loop {} {}", l(*d), if *k < 1.0 { "/2" } else { "x2" }),
         MapAction::Jump(d, b) => format!("jump {} {b}", l(*d)),
+        MapAction::Echo(d) => format!("echo {}", l(*d)),
+        MapAction::EchoOut(d) => format!("echoout {}", l(*d)),
+        MapAction::Brake(d) => format!("brake {}", l(*d)),
     };
     format!("map {src}{ch} {act}")
 }
@@ -692,7 +708,7 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     Ok(set)
 }
 
-const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | jump D -16 ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
+const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | cuemix | cuevol | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | loop D /2 | loop D x2 | jump D -16 | echo D | echoout D | brake D ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
 
 fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
     let mut i = 1;
@@ -760,6 +776,8 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
             MapAction::Bpm(lo.clamp(20.0, 400.0), hi.clamp(20.0, 400.0))
         }
         (MidiSrc::Cc(_), "xfade") => MapAction::Xfade,
+        (MidiSrc::Cc(_), "cuemix") => MapAction::CueMix,
+        (MidiSrc::Cc(_), "cuevol") => MapAction::CueVol,
         (MidiSrc::Cc(_), "vol") => MapAction::Vol(deck(&mut i)?),
         (MidiSrc::Cc(_), "pitch") => {
             let d = deck(&mut i)?;
@@ -791,8 +809,21 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
         }
         (MidiSrc::Note(_), "loop") => {
             let d = deck(&mut i)?;
-            MapAction::Loop(d, num_at(toks, &mut i, ln, "loop")?.max(0.0))
+            match toks.get(i) {
+                Some(Tok::Word(w)) if matches!(w.as_str(), "/2" | "half") => {
+                    i += 1;
+                    MapAction::LoopScale(d, 0.5)
+                }
+                Some(Tok::Word(w)) if matches!(w.as_str(), "x2" | "*2" | "double") => {
+                    i += 1;
+                    MapAction::LoopScale(d, 2.0)
+                }
+                _ => MapAction::Loop(d, num_at(toks, &mut i, ln, "loop")?.max(0.0)),
+            }
         }
+        (MidiSrc::Note(_), "echo") => MapAction::Echo(deck(&mut i)?),
+        (MidiSrc::Note(_), "echoout") => MapAction::EchoOut(deck(&mut i)?),
+        (MidiSrc::Note(_), "brake") => MapAction::Brake(deck(&mut i)?),
         (MidiSrc::Note(_), "jump") => {
             let d = deck(&mut i)?;
             MapAction::Jump(d, num_at(toks, &mut i, ln, "jump")?)
@@ -1339,12 +1370,18 @@ mod tests {
         let s = p("kick \"bd\"\nmap cc 21 filter\nmap cc 22 fader kick\nmap note 36 kill low\nmap cc 7 bpm 100 140").unwrap();
         assert_eq!(s.maps.len(), 4);
         assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), ch: None, action: MapAction::Fader("kick".into()) });
-        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b").unwrap();
+        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b\nmap note 6 loop a /2\nmap note 7 loop b x2\nmap note 8 loop a 8\nmap note 9 echo b\nmap note 10 echoout a\nmap note 12 brake b").unwrap();
         assert_eq!(d.maps[0], Mapping { src: MidiSrc::Cc(19), ch: Some(2), action: MapAction::Vol(1) });
         assert_eq!(d.maps[1].action, MapAction::DeckPlay(0));
         assert_eq!(d.maps[2], Mapping { src: MidiSrc::Bend, ch: Some(1), action: MapAction::Pitch(0, 8.0) });
         assert_eq!(d.maps[5].action, MapAction::DeckEq(1, 0));
         assert_eq!(d.maps[6].action, MapAction::Keylock(1));
+        assert_eq!(d.maps[7].action, MapAction::LoopScale(0, 0.5));
+        assert_eq!(d.maps[8].action, MapAction::LoopScale(1, 2.0));
+        assert_eq!(d.maps[9].action, MapAction::Loop(0, 8.0));
+        assert_eq!(d.maps[10].action, MapAction::Echo(1));
+        assert_eq!(d.maps[11].action, MapAction::EchoOut(0));
+        assert_eq!(d.maps[12].action, MapAction::Brake(1));
         // Réécriture fidèle (pour `learn`).
         let again = p(&d.maps.iter().map(map_line).collect::<Vec<_>>().join("\n")).unwrap();
         assert_eq!(again.maps, d.maps);

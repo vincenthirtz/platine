@@ -83,6 +83,8 @@ pub struct LiveOpts {
     pub midi_ctl: Option<String>,
     /// Sortie MIDI pour les LED du contrôleur (par défaut : même nom que `midi_ctl`).
     pub midi_led: Option<String>,
+    /// Dossier de musique (bibliothèque).
+    pub music: Option<PathBuf>,
     /// Décalage de l'horloge MIDI sortante, en ms (positif = plus tard).
     pub midi_offset: f64,
     /// Sortie casque pour la pré-écoute (numéro ou morceau de nom, voir `platine devices`).
@@ -259,7 +261,7 @@ fn wants_button(a: &lang::MapAction) -> bool {
     use lang::MapAction as A;
     matches!(
         a,
-        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::Jump(..)
+        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_)
     )
 }
 
@@ -268,6 +270,28 @@ fn describe_action(a: &lang::MapAction) -> String {
     let act = line.trim_start_matches("map cc 0 ").to_string();
     let kind = if wants_button(a) { "bouton" } else if matches!(a, lang::MapAction::Jog(_)) { "jog (tourne-le)" } else { "potard / fader" };
     format!("{act}  [{kind}]")
+}
+
+/// Longueur en temps lisible : « 1/4 », « 1 temps », « 8 temps ».
+pub fn beats_label(b: f32) -> String {
+    if b < 0.99 {
+        format!("1/{}", (1.0 / b).round() as u32)
+    } else if (b - 1.0).abs() < 0.01 {
+        "1 temps".into()
+    } else if b.fract().abs() < 0.01 {
+        format!("{} temps", b.round() as u32)
+    } else {
+        format!("{b:.2} temps")
+    }
+}
+
+/// Nombre de temps tapé : « 8 », « 0.5 », « 1/4 » (de 1/32 à 64).
+fn beats_arg(s: &str) -> Option<f32> {
+    let v = match s.split_once('/') {
+        Some((a, b)) => a.parse::<f32>().ok()? / b.parse::<f32>().ok().filter(|b| *b > 0.0)?,
+        None => s.replace(',', ".").parse().ok()?,
+    };
+    (1.0 / 32.0..=64.0).contains(&v).then_some(v)
 }
 
 /// Temps « m:ss ».
@@ -293,6 +317,33 @@ pub struct Control {
     /// Ableton Link (Rekordbox, Traktor, Serato, Ableton…).
     pub link: Option<Arc<crate::link::Link>>,
     pub link_peers: usize,
+    /// Bibliothèque : morceaux du dossier de musique (parcouru en arrière-plan).
+    pub library: Vec<crate::library::Entry>,
+    pub music_root: Option<PathBuf>,
+    pub scanning: bool,
+    /// Derniers résultats de `find` (pour `load b 3`).
+    found: Vec<PathBuf>,
+    /// Taille des sauts (Alt+↑/↓) et des boucles (Alt+L), en temps.
+    pub jump_size: f32,
+    pub loop_size: f32,
+    /// Gain automatique (sonie des morceaux ramenée au même niveau).
+    pub autogain: bool,
+    /// Réglage de gain du DJ par deck (dB), en plus du gain automatique.
+    pub trim: [f32; DECKS],
+    /// Écho de transition par deck : niveau envoyé (0 = coupé) et retard en temps.
+    pub echo: [f32; DECKS],
+    pub echo_beats: [f32; DECKS],
+    /// Morceaux passés dans la salle ce soir (et leur fichier d'historique).
+    pub tracklist: crate::session::Tracklist,
+    /// Secondes d'écoute dans la salle du morceau de chaque deck, et s'il est déjà noté.
+    heard: [f32; DECKS],
+    logged: [bool; DECKS],
+    /// Session (reprise après un plantage) : fichier, dernier état écrit, session interrompue
+    /// trouvée au lancement, et positions à retrouver une fois les morceaux chargés.
+    pub session_file: Option<PathBuf>,
+    session_saved: String,
+    pub restorable: Option<String>,
+    pending_seek: [Option<f64>; DECKS],
     /// Keylock voulu par deck (gardé quand on change de morceau).
     pub keylock: [bool; DECKS],
     /// Affectations du fichier de contrôleur (`learn`, `--map`).
@@ -325,6 +376,10 @@ pub struct Control {
     /// Pré-écoute au casque (si une sortie casque est ouverte).
     pub cue: CueTarget,
     pub cue_name: Option<String>,
+    /// Casque : dosage pré-écoute → master (0 … 1), volume, mode split.
+    pub cue_mix: f32,
+    pub cue_vol: f32,
+    pub cue_split: bool,
     /// Dernière scène lancée.
     pub scene: Option<String>,
     /// Surveillance des dossiers des fichiers chargés (un `load b` ailleurs l'étend).
@@ -345,6 +400,23 @@ impl Control {
             link: None,
             link_peers: 0,
             keylock: [true; DECKS],
+            autogain: true,
+            jump_size: 16.0,
+            loop_size: 4.0,
+            trim: [0.0; DECKS],
+            echo: [0.0; DECKS],
+            echo_beats: [0.75; DECKS],
+            tracklist: Default::default(),
+            heard: [0.0; DECKS],
+            logged: [false; DECKS],
+            session_file: None,
+            session_saved: String::new(),
+            restorable: None,
+            pending_seek: [None; DECKS],
+            library: Vec::new(),
+            music_root: None,
+            scanning: false,
+            found: Vec::new(),
             ctl_maps: Vec::new(),
             map_path: None,
             learn: None,
@@ -366,6 +438,9 @@ impl Control {
             watched: Arc::new(Mutex::new(Vec::new())),
             cue: CueTarget::Off,
             cue_name: None,
+            cue_mix: 0.0,
+            cue_vol: 1.0,
+            cue_split: false,
             scene: None,
         }
     }
@@ -436,6 +511,202 @@ impl Control {
             CueTarget::Deck(d) => format!("  casque : deck {}", deck_letter(d)),
             CueTarget::Track(_) => format!("  casque : {what}"),
         });
+    }
+
+    /// Le deck s'entend-il dans la salle (volume ouvert, crossfader de son côté) ?
+    fn audible(&self, d: usize, shared: &Shared) -> bool {
+        let s = &self.strips[d];
+        let xf = shared.xf();
+        s.vol > 0.05
+            && match s.assign {
+                SIDE_A => xf < 0.95,
+                SIDE_B => xf > 0.05,
+                _ => true,
+            }
+    }
+
+    /// Appelé régulièrement : note dans l'historique un morceau qui a joué 30 s dans la salle.
+    pub fn tick(&mut self, shared: &Shared, dt: f32) {
+        const HEARD: f32 = 30.0;
+        for d in 0..DECKS {
+            let Some(m) = self.media[d].as_ref().filter(|m| !m.loading) else { continue };
+            if self.logged[d] || !shared.deck(d).playing || !self.audible(d, shared) {
+                continue;
+            }
+            self.heard[d] += dt;
+            if self.heard[d] >= HEARD {
+                self.logged[d] = true;
+                let p = crate::session::Played { at: crate::session::clock_now(), deck: d, path: m.path.clone(), name: m.name.clone(), bpm: m.meta.bpm, key: m.meta.key.clone() };
+                if let Err(e) = self.tracklist.push(p) {
+                    say(format!("  ! historique : {e}"));
+                }
+            }
+        }
+    }
+
+    pub fn show_tracklist(&self) {
+        if self.tracklist.played.is_empty() {
+            say("  rien encore : un morceau est noté après 30 s dans la salle (volume ouvert, crossfader de son côté)");
+            return;
+        }
+        let mut out = format!("  ce soir ({}) :", self.tracklist.played.len());
+        for (i, p) in self.tracklist.played.iter().enumerate() {
+            out.push_str(&format!("\n  {:>3}. {}", i + 1, p.line()));
+        }
+        if let Some(f) = &self.tracklist.file {
+            out.push_str(&format!("\n  → {}", f.display()));
+        }
+        say(out);
+    }
+
+    // ─── Session : reprise après un plantage ────────────────────────────────
+
+    /// L'état à retrouver après un plantage (morceaux et positions, console, effets), en texte.
+    pub fn session_text(&self, shared: &Shared) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::new();
+        let l = |d: usize| deck_letter(d).to_ascii_lowercase();
+        let _ = writeln!(s, "xf {}", self.xf);
+        let _ = writeln!(s, "autogain {}", u8::from(self.autogain));
+        let _ = writeln!(s, "sizes {} {}", self.loop_size, self.jump_size);
+        if let Some(f) = &self.tracklist.file {
+            let _ = writeln!(s, "tracklist {}", f.display());
+        }
+        for d in 0..DECKS {
+            let st = &self.strips[d];
+            let _ = writeln!(s, "strip {} {} {} {} {} {} {}", l(d), st.vol, st.eq[0], st.eq[1], st.eq[2], st.filter, st.assign);
+            let _ = writeln!(s, "deck {} {} {} {} {}", l(d), u8::from(self.keylock[d]), self.trim[d], self.echo[d], self.echo_beats[d]);
+            if let Some(f) = &self.decks[d] {
+                let _ = writeln!(s, "set {} {}", l(d), f.path.display());
+            }
+            if let Some(m) = &self.media[d] {
+                let secs = if m.loading { self.pending_seek[d].unwrap_or(0.0) } else { shared.deck(d).secs };
+                let _ = writeln!(s, "track {} {secs:.3} {}", l(d), m.path.display());
+            }
+        }
+        s
+    }
+
+    /// Écrit la session si elle a changé (à côté puis renommé : jamais de fichier à moitié écrit).
+    pub fn save_session(&mut self, shared: &Shared) {
+        let Some(file) = self.session_file.clone() else { return };
+        let text = self.session_text(shared);
+        if text == self.session_saved {
+            return;
+        }
+        let tmp = file.with_extension("tmp");
+        let ok = file.parent().is_some_and(|p| std::fs::create_dir_all(p).is_ok()) && std::fs::write(&tmp, &text).is_ok() && std::fs::rename(&tmp, &file).is_ok();
+        if ok {
+            self.session_saved = text;
+        }
+    }
+
+    /// Reprend une session : morceaux à leur place (en pause), console, effets, historique.
+    pub fn restore_session(&mut self, text: &str) {
+        let num = |s: &str| s.parse::<f32>().ok();
+        let mut tracks = 0;
+        for line in text.lines() {
+            let (cmd, rest) = line.split_once(' ').unwrap_or((line, ""));
+            fn deck(r: &str) -> Option<(usize, &str)> {
+                r.split_once(' ').and_then(|(d, r)| Some((deck_of(d)?, r)))
+            }
+            match cmd {
+                "xf" => {
+                    if let Some(x) = num(rest) {
+                        self.set_xf(x, 0.0);
+                    }
+                }
+                "autogain" => self.autogain = rest == "1",
+                "sizes" => {
+                    if let Some((a, b)) = rest.split_once(' ').and_then(|(a, b)| Some((num(a)?, num(b)?))) {
+                        self.loop_size = a.clamp(1.0 / 32.0, 64.0);
+                        self.jump_size = b.clamp(1.0 / 32.0, 64.0);
+                    }
+                }
+                "tracklist" => {
+                    if let Some(t) = crate::session::Tracklist::load(Path::new(rest)) {
+                        self.tracklist = t;
+                    }
+                }
+                "strip" => {
+                    let Some((d, r)) = deck(rest) else { continue };
+                    let v: Vec<f32> = r.split(' ').filter_map(num).collect();
+                    if let [vol, e0, e1, e2, filt, assign] = v[..] {
+                        self.set_vol(d, vol);
+                        for (b, g) in [e0, e1, e2].into_iter().enumerate() {
+                            self.set_deck_eq(d, b, g);
+                        }
+                        self.set_deck_filter(d, filt);
+                        self.set_assign(d, (assign as u8).min(THRU));
+                    }
+                }
+                "deck" => {
+                    let Some((d, r)) = deck(rest) else { continue };
+                    let v: Vec<f32> = r.split(' ').filter_map(num).collect();
+                    if let [kl, trim, echo, beats] = v[..] {
+                        self.keylock[d] = kl > 0.5;
+                        self.deck_cmd(d, DeckOp::Keylock(self.keylock[d]));
+                        self.trim[d] = trim.clamp(-12.0, 12.0);
+                        self.echo[d] = echo.clamp(0.0, 1.0);
+                        self.echo_beats[d] = beats.clamp(0.125, 2.0);
+                        self.send_echo(d);
+                    }
+                }
+                "set" => {
+                    let Some((d, p)) = deck(rest) else { continue };
+                    let same = self.decks[d].as_ref().is_some_and(|f| std::fs::canonicalize(p).is_ok_and(|c| c == f.path));
+                    if !same && let Err(e) = self.load(d, Path::new(p)) {
+                        say(format!("  ✗ {} : {e}", deck_letter(d)));
+                    }
+                }
+                "track" => {
+                    let Some((d, r)) = deck(rest) else { continue };
+                    let Some((secs, p)) = r.split_once(' ').and_then(|(s, p)| Some((s.parse::<f64>().ok()?, p))) else { continue };
+                    self.pending_seek[d] = Some(secs.max(0.0));
+                    match self.load(d, Path::new(p)) {
+                        Ok(()) => tracks += 1,
+                        Err(e) => {
+                            self.pending_seek[d] = None;
+                            say(format!("  ✗ {} : {e}", deck_letter(d)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+        say(format!(
+            "  ⟲ session reprise : {tracks} morceau(x) à leur place, en pause · console et effets comme avant · {} morceau(x) dans l'historique",
+            self.tracklist.played.len()
+        ));
+    }
+
+    /// Casque : dosage pré-écoute → master (`None` : montre le réglage), mode split.
+    /// `quiet` : depuis un potard (pas de message à chaque cran).
+    pub fn set_cue_mix(&mut self, mix: Option<f32>, split: bool, quiet: bool) {
+        if let Some(m) = mix {
+            self.cue_mix = m.clamp(0.0, 1.0);
+        }
+        self.cue_split = split;
+        let _ = self.tx.send(Cmd::CueMix { mix: self.cue_mix, vol: self.cue_vol, split });
+        if quiet {
+            return;
+        }
+        if self.cue_name.is_none() {
+            say("  (pas de sortie casque : relance avec --cue <sortie>, voir `platine devices`)");
+        }
+        say(if split {
+            "  casque en split : pré-écoute à gauche, master à droite (`cuemix 0` pour revenir)".to_string()
+        } else {
+            format!("  casque : {:.0}% pré-écoute / {:.0}% master (cuemix 0 … 1, ou split)", (1.0 - self.cue_mix) * 100.0, self.cue_mix * 100.0)
+        });
+    }
+
+    pub fn set_cue_vol(&mut self, vol: f32, quiet: bool) {
+        self.cue_vol = vol.clamp(0.0, 1.5);
+        let _ = self.tx.send(Cmd::CueMix { mix: self.cue_mix, vol: self.cue_vol, split: self.cue_split });
+        if !quiet {
+            say(format!("  volume du casque : {:.0}%", self.cue_vol * 100.0));
+        }
     }
 
     /// Le deck sur lequel agissent `back`, `fwd`, `history`.
@@ -610,7 +881,9 @@ impl Control {
         }
         self.forget_deck(deck);
         self.input_deck = self.input_deck.filter(|d| *d != deck);
-        let placeholder = media::Meta { bpm: 120.0, first_beat: 0.0, cue: 0.0, hot: [None; 8], manual: false };
+        self.heard[deck] = 0.0;
+        self.logged[deck] = false;
+        let placeholder = media::Meta { bpm: 120.0, ..Default::default() };
         self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true, wave: None });
         let dl = deck_letter(deck);
         say(format!("  ⏳ {dl} : chargement de « {name} » (décodage et analyse du tempo)…"));
@@ -633,7 +906,12 @@ impl Control {
                     let secs = audio.secs();
                     let mut p = Player::new(Arc::new(audio), meta.bpm, meta.first_beat, meta.cue);
                     p.keylock = c.keylock[deck];
+                    let p = p.with_gain(c.gain_for(&meta, deck));
                     let _ = tx.send(Cmd::LoadPlayer { deck, player: Box::new(p) });
+                    // Reprise de session : le morceau revient là où il en était (en pause).
+                    if let Some(secs) = c.pending_seek[deck].take() {
+                        let _ = tx.send(Cmd::Deck { deck, op: DeckOp::Cue { secs, play: false } });
+                    }
                     let how = if fresh { format!("analysé en {:.1} s", t0.elapsed().as_secs_f32()) } else { "grille mémorisée".into() };
                     let hot = meta.hot.iter().filter(|h| h.is_some()).count();
                     say(format!(
@@ -644,6 +922,7 @@ impl Control {
                         dl.to_ascii_lowercase(),
                         dl.to_ascii_lowercase()
                     ));
+                    c.library_update(&path, &meta);
                     if let Some(m) = c.media[deck].as_mut() {
                         m.meta = meta;
                         m.secs = secs;
@@ -654,11 +933,109 @@ impl Control {
                 }
                 Err(e) => {
                     c.media[deck] = None;
+                    c.pending_seek[deck] = None;
                     say(format!("  ✗ {dl} : {e}"));
                 }
             }
         });
         Ok(())
+    }
+
+    /// Charge un fichier, sauf sur un deck dont le morceau joue (`force` pour passer outre) :
+    /// en soirée, une fausse manip ne coupe pas la musique.
+    pub fn load_checked(&mut self, deck: usize, path: &Path, shared: &Shared, force: bool) -> Result<(), String> {
+        let v = shared.deck(deck);
+        if !force && v.player && (v.playing || v.waiting) {
+            let dl = deck_letter(deck).to_ascii_lowercase();
+            return Err(format!("{} joue : `pause {dl}` d'abord (ou `load! {dl} …` pour forcer)", deck_letter(deck)));
+        }
+        self.load(deck, path)
+    }
+
+    /// Deck où charger le prochain morceau : A ou B vide, sinon A ou B arrêté, sinon C ou D.
+    pub fn free_deck(&self, shared: &Shared) -> Option<usize> {
+        let idle = |d: usize| {
+            let v = shared.deck(d);
+            self.decks[d].is_none() && self.input_deck != Some(d) && !v.playing && !v.waiting
+        };
+        (0..2).find(|&d| !self.occupied(d)).or_else(|| (0..DECKS).find(|&d| idle(d)))
+    }
+
+    /// Choisit le dossier de musique et le parcourt en arrière-plan.
+    pub fn set_music(&mut self, root: &Path, remember: bool) {
+        let root = match std::fs::canonicalize(root) {
+            Ok(r) if r.is_dir() => r,
+            _ => {
+                say(format!("  ✗ dossier introuvable : {}", root.display()));
+                return;
+            }
+        };
+        if remember {
+            let _ = std::fs::create_dir_all(media::data_dir());
+            let _ = std::fs::write(media::data_dir().join("musique.txt"), root.to_string_lossy().as_bytes());
+        }
+        self.music_root = Some(root.clone());
+        self.scanning = true;
+        let me = self.me.clone();
+        thread::spawn(move || {
+            let lib = crate::library::scan(&root);
+            let Some(ctl) = me.upgrade() else { return };
+            let mut c = ctl.lock().unwrap();
+            if c.music_root.as_ref() == Some(&root) {
+                let known = lib.iter().filter(|e| e.meta.is_some()).count();
+                say(format!(
+                    "  bibliothèque : {} morceau(x) dans {} ({known} déjà analysé(s)) — Tab pour parcourir, `find texte` en console",
+                    lib.len(),
+                    root.display().to_string().trim_start_matches(r"\\?\")
+                ));
+                c.library = lib;
+                c.scanning = false;
+            }
+        });
+    }
+
+    /// Dossier de musique au démarrage : celui donné, sinon le dernier choisi, sinon « Musique ».
+    pub fn default_music(&mut self, given: Option<&Path>) {
+        if let Some(p) = given {
+            self.set_music(p, true);
+            return;
+        }
+        let remembered = std::fs::read_to_string(media::data_dir().join("musique.txt")).ok().map(|s| PathBuf::from(s.trim()));
+        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join("Music"));
+        if let Some(p) = remembered.into_iter().chain(home).find(|p| p.is_dir()) {
+            self.set_music(&p, false);
+        }
+    }
+
+    /// `find texte` : liste les morceaux trouvés, numérotés pour `load b 3`.
+    pub fn find(&mut self, query: &str) {
+        if self.library.is_empty() {
+            say(if self.scanning { "  bibliothèque en cours de lecture…" } else { "  bibliothèque vide : `music <dossier>` (ou --music)" });
+            return;
+        }
+        let hits = crate::library::search(&self.library, query, crate::library::Sort::Name);
+        self.found = hits.iter().take(20).map(|&i| self.library[i].path.clone()).collect();
+        if hits.is_empty() {
+            say(format!("  rien ne correspond à « {query} »"));
+            return;
+        }
+        for (n, &i) in hits.iter().take(20).enumerate() {
+            let e = &self.library[i];
+            let bpm = e.bpm().map(|b| format!("{b:6.2} bpm")).unwrap_or_else(|| "   ? bpm".into());
+            let key = e.key().map(|k| format!(" {k:>3}")).unwrap_or_default();
+            say(format!("  {:>2}. {bpm}{key}  {}  ({})", n + 1, e.name, e.folder));
+        }
+        if hits.len() > 20 {
+            say(format!("  … et {} autre(s) : précise la recherche", hits.len() - 20));
+        }
+        say("  `load b 3` charge le 3e");
+    }
+
+    /// Met à jour l'entrée de la bibliothèque d'un morceau qu'on vient d'analyser.
+    fn library_update(&mut self, path: &Path, meta: &media::Meta) {
+        if let Some(e) = self.library.iter_mut().find(|e| e.path == path) {
+            e.meta = Some(meta.clone());
+        }
     }
 
     /// Branche l'entrée audio sur un deck.
@@ -817,6 +1194,121 @@ impl Control {
         let on = on.unwrap_or(!shared.deck(d).sync);
         self.deck_cmd(d, DeckOp::Sync(on));
         say(format!("  {} : sync {}", deck_letter(d), if on { "active (tempo et phase du maître)" } else { "coupée (joue au pitch)" }));
+    }
+
+    /// Saut de N temps (négatif = en arrière), sans perdre la phase.
+    /// En boucle, c'est la boucle qui se déplace (comme sur les logiciels de DJ).
+    pub fn jump(&mut self, d: usize, beats: f32, shared: &Shared) {
+        if self.track(d).is_some() {
+            let op = if shared.deck(d).looping { DeckOp::LoopMove(beats as f64) } else { DeckOp::Jump(beats as f64) };
+            self.deck_cmd(d, op);
+        }
+    }
+
+    /// Boucle active ÷2 (k = 0.5) ou ×2 (k = 2) ; sans boucle, en pose une de `loop_size`.
+    pub fn scale_loop(&mut self, d: usize, k: f32, shared: &Shared) {
+        if self.track(d).is_none() {
+            return;
+        }
+        let v = shared.deck(d);
+        if v.looping {
+            self.deck_cmd(d, DeckOp::LoopScale(k as f64));
+            let beats = (v.loop_beats * k).clamp(1.0 / 32.0, 64.0);
+            say(format!("  {} : boucle {}", deck_letter(d), beats_label(beats)));
+        } else {
+            // Pas de boucle : on règle la taille de la prochaine.
+            self.loop_size = (self.loop_size * k).clamp(1.0 / 32.0, 64.0);
+            say(format!("  taille de boucle : {} (Alt+L / loop D pour la poser)", beats_label(self.loop_size)));
+        }
+    }
+
+    /// Écho du deck : `level` 0 = coupé (la traîne finit seule), sinon niveau envoyé (0 … 1).
+    pub fn set_echo(&mut self, d: usize, level: f32) {
+        self.echo[d] = level.clamp(0.0, 1.0);
+        self.send_echo(d);
+        say(if self.echo[d] > 0.0 {
+            format!("  {} : écho {} ({:.0}%) — `echo {} off` pour le couper", deck_letter(d), beats_label(self.echo_beats[d]), self.echo[d] * 100.0, deck_letter(d).to_ascii_lowercase())
+        } else {
+            format!("  {} : écho coupé", deck_letter(d))
+        });
+    }
+
+    pub fn toggle_echo(&mut self, d: usize) {
+        self.set_echo(d, if self.echo[d] > 0.0 { 0.0 } else { 0.6 });
+    }
+
+    pub fn set_echo_time(&mut self, d: usize, beats: f32) {
+        self.echo_beats[d] = beats.clamp(0.125, 2.0);
+        self.send_echo(d);
+        say(format!("  {} : écho tous les {}", deck_letter(d), beats_label(self.echo_beats[d])));
+    }
+
+    fn send_echo(&self, d: usize) {
+        self.deck_cmd(d, DeckOp::Echo { send: self.echo[d], fb: 0.45, beats: self.echo_beats[d] });
+    }
+
+    /// Echo out : écho à fond, le morceau s'arrête sur le temps suivant, la traîne s'éteint seule.
+    pub fn echo_out(&mut self, d: usize, shared: &Shared) {
+        if self.track(d).is_none() || !shared.deck(d).playing {
+            say(format!("  {} : rien ne joue (echo out arrête un morceau en lecture)", deck_letter(d)));
+            return;
+        }
+        self.echo[d] = 0.0;
+        self.deck_cmd(d, DeckOp::EchoOut);
+        say(format!("  {} : echo out", deck_letter(d)));
+    }
+
+    /// Freinage vinyle sur N temps (le morceau s'arrête).
+    pub fn brake(&mut self, d: usize, beats: f32, shared: &Shared) {
+        if self.track(d).is_some() && shared.deck(d).playing {
+            self.deck_cmd(d, DeckOp::Brake(beats));
+            say(format!("  {} : freinage ({})", deck_letter(d), beats_label(beats)));
+        }
+    }
+
+    /// Décale la boucle active de N temps.
+    pub fn move_loop(&mut self, d: usize, beats: f32, shared: &Shared) {
+        if self.track(d).is_some() {
+            if shared.deck(d).looping {
+                self.deck_cmd(d, DeckOp::LoopMove(beats as f64));
+            } else {
+                say(format!("  {} : pas de boucle à déplacer", deck_letter(d)));
+            }
+        }
+    }
+
+    /// Gain (linéaire) d'un morceau sur le deck `d` : automatique + réglage du DJ.
+    pub fn gain_for(&self, meta: &media::Meta, d: usize) -> f32 {
+        let auto = if self.autogain { meta.gain_db.unwrap_or(0.0) } else { 0.0 };
+        10f32.powf((auto + self.trim[d]) / 20.0)
+    }
+
+    /// Renvoie au moteur le gain du morceau du deck `d`.
+    fn apply_gain(&self, d: usize) {
+        if let Some(m) = self.media[d].as_ref().filter(|m| !m.loading) {
+            self.deck_cmd(d, DeckOp::Gain(self.gain_for(&m.meta, d)));
+        }
+    }
+
+    /// `gain D +2` : réglage du DJ, en dB (-12 … +12).
+    pub fn set_trim(&mut self, d: usize, db: f32) {
+        self.trim[d] = db.clamp(-12.0, 12.0);
+        self.apply_gain(d);
+        let auto = self.media[d].as_ref().and_then(|m| m.meta.gain_db).filter(|_| self.autogain);
+        say(format!(
+            "  {} : gain {:+.1} dB{}",
+            deck_letter(d),
+            self.trim[d],
+            auto.map(|a| format!(" (+ automatique {a:+.1} dB)")).unwrap_or_default()
+        ));
+    }
+
+    pub fn set_autogain(&mut self, on: bool) {
+        self.autogain = on;
+        for d in 0..DECKS {
+            self.apply_gain(d);
+        }
+        say(if on { "  gain automatique actif : les morceaux sont ramenés au même niveau sonore" } else { "  gain automatique coupé : les morceaux jouent à leur niveau d'origine" });
     }
 
     /// Keylock : le pitch (ou la sync) change le tempo sans changer la hauteur.
@@ -1132,6 +1624,8 @@ impl Control {
                     }
                 }
                 A::Xfade => self.set_xf(x, 0.0),
+                A::CueMix => self.set_cue_mix(Some(x), false, true),
+                A::CueVol => self.set_cue_vol(x * 1.5, true),
                 A::Mute(t) => {
                     let on = !self.mutes.contains(&t);
                     self.set_mute(&t, on);
@@ -1165,11 +1659,11 @@ impl Control {
                 A::Keylock(d) => self.set_keylock(d, None),
                 A::Hot(d, n) => self.hot(d, n as usize, shared),
                 A::Loop(d, b) => self.toggle_loop(d, b, shared),
-                A::Jump(d, b) => {
-                    if self.track(d).is_some() {
-                        self.deck_cmd(d, DeckOp::Jump(b as f64));
-                    }
-                }
+                A::LoopScale(d, k) => self.scale_loop(d, k, shared),
+                A::Echo(d) => self.toggle_echo(d),
+                A::EchoOut(d) => self.echo_out(d, shared),
+                A::Brake(d) => self.brake(d, 2.0, shared),
+                A::Jump(d, b) => self.jump(d, b, shared),
             }
         }
     }
@@ -1197,7 +1691,8 @@ impl Control {
                 A::Sync(d) => loaded(*d) && shared.deck(*d).sync,
                 A::Keylock(d) => self.keylock[*d],
                 A::Hot(d, k) => self.media[*d].as_ref().is_some_and(|t| t.meta.hot[(*k as usize).clamp(1, 8) - 1].is_some()),
-                A::Loop(d, _) => shared.deck(*d).looping,
+                A::Loop(d, _) | A::LoopScale(d, _) => shared.deck(*d).looping,
+                A::Echo(d) => self.echo[*d] > 0.0,
                 A::Mute(t) => self.mutes.contains(t),
                 A::Solo(t) => self.solo.as_ref() == Some(t),
                 A::Kill(b) => self.eq[*b] < 0.01,
@@ -1287,6 +1782,8 @@ Commandes (le fichier reste la source de vérité : ce sont des « boutons » de
   xf 0.5 | xf b 16         crossfader : position 0 (A) … 1 (B) | fondu vers B en 16 mesures
   scene drop | scene all   lance une scène du set à la prochaine mesure | toutes les pistes
   cue b | cue kick | cue off  pré-écoute au casque (avec --cue <sortie>)
+  cuemix 0.3 | cuemix split dosage casque : 0 = pré-écoute seule, 1 = master | split : pré-écoute à gauche, master à droite
+  cuevol 0.8               volume du casque (0 … 1.5)
 Console (D = deck a, b, c ou d)
   vol D 0.8                volume de la tranche
   eq D low 0 | eq D reset  EQ de la tranche | kill D low : coupe / rétablit
@@ -1296,11 +1793,22 @@ Morceaux
   play D | pause D         lecture / pause (synchronisé : part sur le bon temps du maître)
   cp D                     bouton CUE : à l'arrêt pose le point de cue, en lecture y revient
   hot D 1 | hot D 1 del    hot cue : le pose s'il est libre, sinon y saute | l'efface
-  loop D 4 | loop D off    boucle de 4 temps | sortie de boucle
-  jump D 16 | jump D -16   saut de 16 temps en avant / en arrière
+  loop D 4 | loop D off    boucle de 4 temps | sortie de boucle (loop D : taille réglée, 4 au départ)
+  loop D /2 | loop D x2    boucle active divisée / doublée (sans boucle : règle la taille)
+  loop D move 4            décale la boucle de 4 temps (-4 : en arrière)
+  jump D 16 | jump D -16   saut de 16 temps en avant / en arrière (jump D | jump D - : taille réglée)
+  loopsize 8 | jumpsize 32 tailles par défaut de la boucle et du saut (Alt+L, Alt+↑/↓)
+  echo D [on|off|0.5]      écho calé sur le tempo, après le fader (la traîne continue quand on coupe)
+  echo D time 3/4          retard de l'écho en temps (1/4, 1/2, 3/4, 1…)
+  echo D out               echo out : écho à fond, le morceau s'arrête sur le temps suivant
+  brake D [2]              freinage vinyle sur 2 temps (le morceau s'arrête)
   sync D [on|off]          calé sur le tempo et la phase du maître (ou joue au pitch)
   pitch D 2.5              pitch en % (sync coupée)
   key D [on|off]           keylock : le tempo change sans changer la hauteur (actif par défaut)
+  gain D +2 | gain D 0      gain du morceau en dB, en plus du gain automatique
+  autogain on|off          gain automatique : tous les morceaux au même niveau sonore (actif)
+  tracklist                morceaux passés ce soir (notés après 30 s dans la salle, fichier dans l'historique)
+  restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
   seek D 1:30              va à 1 min 30
   grid D bpm 127.5         corrige la grille | grid D here (1er temps ici) | grid D +10 (ms) | x2 | /2
   master D | master off    le tempo de Platine suit ce morceau joué au pitch
@@ -1416,25 +1924,61 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
                 c.deck_cmd(d, DeckOp::Loop(0.0));
             }
         }
+        ["loop", _] => {
+            let b = c.loop_size;
+            c.toggle_loop(d, b, shared);
+        }
+        ["loop", _, "/2" | "half"] => c.scale_loop(d, 0.5, shared),
+        ["loop", _, "x2" | "*2" | "double"] => c.scale_loop(d, 2.0, shared),
+        ["loop", _, "move", n] => match num(n) {
+            Some(b) => c.move_loop(d, b, shared),
+            None => usage("loop D move 4 | loop D move -4"),
+        },
         ["loop", _, n] => match num(n) {
             Some(b) if b > 0.0 => {
                 if c.track(d).is_some() {
                     c.deck_cmd(d, DeckOp::Loop(b as f64));
                 }
             }
-            _ => usage("loop D 4 | loop D off"),
+            _ => usage("loop D [4] | loop D /2 | loop D x2 | loop D move 4 | loop D off"),
         },
+        ["jump", _] => {
+            let b = c.jump_size;
+            c.jump(d, b, shared);
+        }
+        ["jump", _, "-" | "back"] => {
+            let b = c.jump_size;
+            c.jump(d, -b, shared);
+        }
         ["jump", _, n] => match num(n) {
-            Some(b) => {
-                if c.track(d).is_some() {
-                    c.deck_cmd(d, DeckOp::Jump(b as f64));
-                }
-            }
-            None => usage("jump D 16 | jump D -16"),
+            Some(b) => c.jump(d, b, shared),
+            None => usage("jump D [16] | jump D - | jump D -16"),
+        },
+        ["echo", _] => c.toggle_echo(d),
+        ["echo", _, "on"] => c.set_echo(d, 0.6),
+        ["echo", _, "off"] => c.set_echo(d, 0.0),
+        ["echo", _, "out"] => c.echo_out(d, shared),
+        ["echoout", _] => c.echo_out(d, shared),
+        ["echo", _, "time", n] => match beats_arg(n) {
+            Some(b) => c.set_echo_time(d, b),
+            None => usage("echo D time 3/4 (en temps : 1/4 … 2)"),
+        },
+        ["echo", _, v] => match num(v) {
+            Some(x) => c.set_echo(d, x),
+            None => usage("echo D [on|off|0.5|out] | echo D time 3/4"),
+        },
+        ["brake" | "frein", _] => c.brake(d, 2.0, shared),
+        ["brake" | "frein", _, n] => match beats_arg(n) {
+            Some(b) => c.brake(d, b, shared),
+            None => usage("brake D [2] (en temps)"),
         },
         ["sync", _] => c.toggle_sync(d, None, shared),
         ["sync", _, "on"] => c.toggle_sync(d, Some(true), shared),
         ["sync", _, "off"] => c.toggle_sync(d, Some(false), shared),
+        ["gain", _, v] => match v.replace(',', ".").trim_end_matches("db").parse::<f32>() {
+            Ok(db) => c.set_trim(d, db),
+            Err(_) => usage("gain D +2 (dB, -12 … 12 ; 0 = neutre)"),
+        },
         ["key" | "keylock", _] => c.set_keylock(d, None),
         ["key" | "keylock", _, "on"] => c.set_keylock(d, Some(true)),
         ["key" | "keylock", _, "off"] => c.set_keylock(d, Some(false)),
@@ -1507,7 +2051,7 @@ impl Control {
                 } else {
                     let v = shared.deck(d);
                     format!(
-                        "« {} » {} {} / {} · {:.2} → {:.2} bpm{}{}{}",
+                        "« {} » {} {} / {} · {:.2} → {:.2} bpm{}{}{}{}",
                         m.name,
                         if v.playing { "▶" } else if v.waiting { "…" } else { "■" },
                         clock(v.secs),
@@ -1516,7 +2060,8 @@ impl Control {
                         v.bpm,
                         if v.sync { " · sync" } else { " · pitch" },
                         if v.looping { " · boucle" } else { "" },
-                        if v.keylock { " · keylock" } else { "" }
+                        if v.keylock { " · keylock" } else { "" },
+                        m.meta.tonality().map(|k| format!(" · {} ({})", k.camelot(), k.name())).unwrap_or_default()
                     )
                 }
             } else if self.input_deck == Some(d) {
@@ -1554,6 +2099,47 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
         ["skip" | "passer"] if c.learn.is_some() => c.learn_skip(),
         ["learn"] => c.learn_start(),
         ["learn", "stop"] => c.learn_finish(),
+        ["music" | "musique"] => match &c.music_root {
+            Some(r) => say(format!("  bibliothèque : {} morceau(x) dans {}{}", c.library.len(), r.display().to_string().trim_start_matches(r"\\?\"), if c.scanning { " (lecture en cours…)" } else { "" })),
+            None => say("  pas de dossier de musique : `music <dossier>`"),
+        },
+        ["music" | "musique", dir @ ..] => c.set_music(Path::new(dir.join(" ").trim_matches('"')), true),
+        ["find" | "cherche", q @ ..] if !q.is_empty() => c.find(&q.join(" ")),
+        ["loopsize", n] => match beats_arg(n) {
+            Some(b) => {
+                c.loop_size = b;
+                say(format!("  taille de boucle : {}", beats_label(b)));
+            }
+            None => say("  usage : loopsize 4 (temps, de 1/32 à 64 ; 1/4 accepté)"),
+        },
+        ["jumpsize", n] => match beats_arg(n) {
+            Some(b) => {
+                c.jump_size = b;
+                say(format!("  taille de saut : {}", beats_label(b)));
+            }
+            None => say("  usage : jumpsize 16 (temps, de 1/32 à 64)"),
+        },
+        ["cuemix" | "cuemixe"] => c.set_cue_mix(None, false, false),
+        ["cuemix" | "cuemixe", "split"] => c.set_cue_mix(None, true, false),
+        ["cuemix" | "cuemixe", v] => match v.replace(',', ".").parse::<f32>() {
+            Ok(x) => c.set_cue_mix(Some(x), false, false),
+            Err(_) => say("  usage : cuemix 0.3 (0 = pré-écoute seule, 1 = master seul) | cuemix split"),
+        },
+        ["cuevol", v] => match v.replace(',', ".").parse::<f32>() {
+            Ok(x) => c.set_cue_vol(x, false),
+            Err(_) => say("  usage : cuevol 0.8 (0 … 1.5)"),
+        },
+        ["tracklist" | "setlist" | "joues"] => c.show_tracklist(),
+        ["restore" | "reprendre"] => match c.restorable.take() {
+            Some(t) => c.restore_session(&t),
+            None => say("  pas de session interrompue à reprendre"),
+        },
+        ["restore" | "reprendre", "no" | "non"] => {
+            c.restorable = None;
+            say("  session précédente oubliée");
+        }
+        ["autogain", "on"] => c.set_autogain(true),
+        ["autogain", "off"] => c.set_autogain(false),
         ["decks" | "d"] => c.list_decks(shared),
         ["master", "off"] => c.set_leader(None),
         ["follow"] => {
@@ -1615,11 +2201,17 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
                 _ => say("  usage : xf 0..1 | xf a|b [mesures]"),
             }
         }
-        ["load", deck, file @ ..] if !file.is_empty() => match deck_index(deck) {
+        [verb @ ("load" | "load!"), deck, file @ ..] if !file.is_empty() => match deck_index(deck) {
             Some(d) if file == ["input"] || file == ["entree"] => c.load_input(d),
             Some(d) => {
                 let file = file.join(" ");
                 let mut p = PathBuf::from(file.trim_matches('"'));
+                // Numéro d'un résultat de `find`.
+                if let Ok(n) = file.parse::<usize>()
+                    && (1..=c.found.len()).contains(&n)
+                {
+                    p = c.found[n - 1].clone();
+                }
                 // Chemin relatif : d'abord à côté du fichier du deck A, sinon le dossier courant.
                 if p.is_relative()
                     && let Some(dir) = c.decks[0].as_ref().and_then(|d| d.path.parent())
@@ -1627,11 +2219,11 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
                 {
                     p = dir.join(&p);
                 }
-                if let Err(e) = c.load(d, &p) {
+                if let Err(e) = c.load_checked(d, &p, shared, *verb == "load!") {
                     say(format!("  ✗ {e}"));
                 }
             }
-            None => say("  usage : load a|b|c|d fichier.dj | morceau.mp3 | input"),
+            None => say("  usage : load a|b|c|d fichier.dj | morceau.mp3 | N (résultat de find) | input"),
         },
         ["scene"] => {
             let names = c.scene_names();
@@ -1739,10 +2331,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 51] = [
+            const CMDS: [&str; 65] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -1764,7 +2356,6 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
 
     let device = pick_device(opts.device)?;
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
-    let format = supported.sample_format();
     let config: StreamConfig = supported.into();
     let sr = config.sample_rate as f32;
     let dev_name = device.description().map(|d| d.to_string()).unwrap_or_default();
@@ -1846,14 +2437,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         None => None,
     };
 
-    let stream = match format {
-        SampleFormat::F32 => build::<f32>(&device, config, engine, cmd_rx, producer, shared.clone()),
-        SampleFormat::I16 => build::<i16>(&device, config, engine, cmd_rx, producer, shared.clone()),
-        SampleFormat::U16 => build::<u16>(&device, config, engine, cmd_rx, producer, shared.clone()),
-        SampleFormat::I32 => build::<i32>(&device, config, engine, cmd_rx, producer, shared.clone()),
-        SampleFormat::F64 => build::<f64>(&device, config, engine, cmd_rx, producer, shared.clone()),
-        f => return Err(format!("format audio non géré : {f}")),
-    }?;
+    let core = Arc::new(Mutex::new(AudioCore { engine, rx: cmd_rx, rec: producer, buf: vec![0f32; 1024] }));
 
     let mut info = vec![format!("sortie : {dev_name} · {} Hz", sr as u32)];
     if let Some(n) = &cue_name {
@@ -1894,7 +2478,16 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     if let Some(r) = &opts.rec {
         info.push(format!("● enregistrement : {}", r.display()));
     }
-    stream.play().map_err(|e| e.to_string())?;
+    // La sortie principale, tenue par son gardien (qui la rouvre si la carte son décroche).
+    let keeper_stop = Arc::new(AtomicBool::new(false));
+    let keeper = {
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let (core, shared, stop) = (core.clone(), shared.clone(), keeper_stop.clone());
+        let (spec, want) = (opts.device, config.sample_rate);
+        let h = thread::spawn(move || audio_keeper(spec, want, core, shared, stop, ready_tx));
+        ready_rx.recv().map_err(|_| "sortie audio : échec à l'ouverture".to_string())??;
+        h
+    };
 
     let ctl = Arc::new(Mutex::new(Control::new(cmd_tx.clone(), opts.midi_in.is_some(), info.clone())));
     {
@@ -1974,6 +2567,16 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         if opts.link {
             c.enable_link(&shared);
         }
+        c.default_music(opts.music.as_deref());
+        // Session : la précédente ne s'est pas fermée normalement (plantage, coupure de courant) ?
+        let file = media::data_dir().join("session.txt");
+        if let Ok(text) = std::fs::read_to_string(&file)
+            && text.lines().any(|l| l.starts_with("track ") || l.starts_with("set "))
+        {
+            c.restorable = Some(text);
+            say("  ⟲ la dernière session s'est arrêtée brutalement : `restore` pour retrouver morceaux, positions, console et historique (en pause) — `restore no` pour l'oublier");
+        }
+        c.session_file = Some(file);
     }
     let ctl_w = ctl.clone();
     thread::spawn(move || {
@@ -1991,6 +2594,10 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         let (ctl, shared, tx, stop) = (ctl.clone(), shared.clone(), cmd_tx.clone(), stop.clone());
         thread::spawn(move || follow_loop(&ctl, &shared, &tx, tap, sr, &stop));
     }
+    {
+        let (ctl, shared, stop) = (ctl.clone(), shared.clone(), stop.clone());
+        thread::spawn(move || session_loop(&ctl, &shared, &stop));
+    }
 
     if tui {
         crate::tui::run(&ctl, &cmd_tx, &shared, log_rx).map_err(|e| e.to_string())?;
@@ -1998,7 +2605,12 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         repl(&ctl, &cmd_tx, &shared);
     }
 
-    drop(stream);
+    // Sortie normale : pas de session à reprendre.
+    if let Some(f) = ctl.lock().unwrap().session_file.take() {
+        let _ = std::fs::remove_file(f);
+    }
+    keeper_stop.store(true, Ordering::Relaxed);
+    let _ = keeper.join(); // ferme la sortie principale
     drop(cue_stream);
     drop(input_stream);
     {
@@ -2101,6 +2713,23 @@ fn link_loop(ctl: &Mutex<Control>, shared: &Shared, tx: &Sender<Cmd>, stop: &Ato
         if peers > 0 && last_phase.elapsed() > Duration::from_millis(250) {
             last_phase = now;
             let _ = tx.send(Cmd::LinkPhase { beat: link.beat_at(host(now)), at: now });
+        }
+    }
+}
+
+/// La soirée, deux fois par seconde : historique des morceaux joués ; toutes les 5 s, la session.
+fn session_loop(ctl: &Mutex<Control>, shared: &Shared, stop: &AtomicBool) {
+    let mut last = Instant::now();
+    let mut n = 0u32;
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(500));
+        let dt = last.elapsed().as_secs_f32();
+        last = Instant::now();
+        let mut c = ctl.lock().unwrap();
+        c.tick(shared, dt);
+        n += 1;
+        if n.is_multiple_of(10) {
+            c.save_session(shared);
         }
     }
 }
@@ -2248,21 +2877,96 @@ fn find_input(spec: &str) -> Result<(Device, String), String> {
     devs.into_iter().find(|(_, n)| n.to_lowercase().contains(&s)).ok_or_else(|| format!("aucune entrée audio ne contient '{spec}' (voir `platine devices`)"))
 }
 
-fn build<T>(
-    device: &Device,
-    config: StreamConfig,
-    mut engine: Engine,
+/// Ce que possède le thread audio. Le verrou n'est jamais disputé : seul le flux en cours le
+/// prend (`try_lock`, sans attente) ; après une coupure, un nouveau flux le reprend.
+struct AudioCore {
+    engine: Engine,
     rx: Receiver<Cmd>,
-    mut rec: Option<rtrb::Producer<f32>>,
-    shared: Arc<Shared>,
-) -> Result<Stream, String>
+    rec: Option<rtrb::Producer<f32>>,
+    buf: Vec<f32>,
+}
+
+/// Ouvre la sortie (numéro `spec`, sinon celle par défaut) à la fréquence du moteur.
+fn open_output(spec: Option<usize>, want_sr: u32, core: &Arc<Mutex<AudioCore>>, shared: &Arc<Shared>, lost: &Arc<AtomicBool>) -> Result<(Stream, String), String> {
+    let device = pick_device(spec)?;
+    let name = device.description().map(|d| d.to_string()).unwrap_or_default();
+    let sup = device.default_output_config().map_err(|e| e.to_string())?;
+    if sup.sample_rate() != want_sr {
+        return Err(format!("« {name} » est à {} Hz, Platine tourne à {want_sr} Hz", sup.sample_rate()));
+    }
+    let format = sup.sample_format();
+    let config: StreamConfig = sup.into();
+    let (c, s, l) = (core.clone(), shared.clone(), lost.clone());
+    let stream = match format {
+        SampleFormat::F32 => build::<f32>(&device, config, c, s, l),
+        SampleFormat::I16 => build::<i16>(&device, config, c, s, l),
+        SampleFormat::U16 => build::<u16>(&device, config, c, s, l),
+        SampleFormat::I32 => build::<i32>(&device, config, c, s, l),
+        SampleFormat::F64 => build::<f64>(&device, config, c, s, l),
+        f => return Err(format!("format audio non géré : {f}")),
+    }?;
+    stream.play().map_err(|e| e.to_string())?;
+    Ok((stream, name))
+}
+
+/// Garde la sortie audio en vie : si la carte son décroche (erreur, ou plus aucun bloc
+/// demandé pendant 2 s), on rouvre la même sortie dès qu'elle revient. Le set continue
+/// d'avancer dans le moteur : on retombe dans la musique là où elle en est.
+fn audio_keeper(spec: Option<usize>, want_sr: u32, core: Arc<Mutex<AudioCore>>, shared: Arc<Shared>, stop: Arc<AtomicBool>, ready: Sender<Result<(), String>>) {
+    let lost = Arc::new(AtomicBool::new(false));
+    let mut stream = match open_output(spec, want_sr, &core, &shared, &lost) {
+        Ok((s, _)) => {
+            let _ = ready.send(Ok(()));
+            Some(s)
+        }
+        Err(e) => {
+            let _ = ready.send(Err(e));
+            return;
+        }
+    };
+    let (mut seen, mut still) = (shared.callbacks.load(Ordering::Relaxed), 0u32);
+    while !stop.load(Ordering::Relaxed) {
+        thread::sleep(Duration::from_millis(250));
+        let n = shared.callbacks.load(Ordering::Relaxed);
+        if n != seen {
+            (seen, still) = (n, 0);
+        } else {
+            still += 1;
+        }
+        if !lost.swap(false, Ordering::Relaxed) && still < 8 {
+            continue;
+        }
+        say("  ! sortie audio perdue : reconnexion… (le set continue)");
+        drop(stream.take());
+        let mut tries = 0u32;
+        while !stop.load(Ordering::Relaxed) {
+            match open_output(spec, want_sr, &core, &shared, &lost) {
+                Ok((s, name)) => {
+                    say(format!("  ✓ son rétabli sur « {name} »"));
+                    stream = Some(s);
+                    break;
+                }
+                Err(e) => {
+                    if tries.is_multiple_of(10) {
+                        say(format!("  … sortie audio indisponible ({e}) : nouvel essai chaque seconde"));
+                    }
+                    tries += 1;
+                    thread::sleep(Duration::from_secs(1));
+                }
+            }
+        }
+        (seen, still) = (shared.callbacks.load(Ordering::Relaxed), 0);
+    }
+    drop(stream);
+}
+
+fn build<T>(device: &Device, config: StreamConfig, core: Arc<Mutex<AudioCore>>, shared: Arc<Shared>, lost: Arc<AtomicBool>) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
 {
     let ch = config.channels as usize;
     let sr = config.sample_rate as f32;
     const BLOCK: usize = 512;
-    let mut buf = vec![0f32; BLOCK * 2];
     device
         .build_output_stream(
             config,
@@ -2270,6 +2974,12 @@ where
                 let t0 = Instant::now();
                 let frames = data.len() / ch;
                 shared.block.store(frames as u32, Ordering::Relaxed);
+                shared.callbacks.fetch_add(1, Ordering::Relaxed);
+                let Ok(mut core) = core.try_lock() else {
+                    data.fill(T::EQUILIBRIUM);
+                    return;
+                };
+                let AudioCore { engine, rx, rec, buf } = &mut *core;
                 while let Ok(c) = rx.try_recv() {
                     engine.handle(c);
                 }
@@ -2300,7 +3010,14 @@ where
                     shared.report_cpu(t0.elapsed().as_secs_f32() * sr / frames as f32);
                 }
             },
-            |e| say(format!("  ! audio : {e}")),
+            move |e| {
+                // Carte débranchée ou changée : le gardien rouvre la sortie.
+                if matches!(e.kind(), cpal::ErrorKind::DeviceNotAvailable | cpal::ErrorKind::DeviceChanged) {
+                    lost.store(true, Ordering::Relaxed);
+                } else {
+                    say(format!("  ! audio : {e}"));
+                }
+            },
             None,
         )
         .map_err(|e| e.to_string())
@@ -2586,6 +3303,160 @@ mod tests {
     }
 
     #[test]
+    fn chargement_protege_et_deck_libre() {
+        let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+        let sh = Shared::new();
+        let track = |name: &str| Some(TrackDeck { path: name.into(), name: name.into(), meta: media::Meta::default(), secs: 100.0, loading: false, wave: None });
+        assert_eq!(c.free_deck(&sh), Some(0), "A vide");
+        c.media[0] = track("a.mp3");
+        sh.test_playing(0, true);
+        assert_eq!(c.free_deck(&sh), Some(1), "A joue : B");
+        c.media[1] = track("b.mp3");
+        sh.test_playing(1, true);
+        assert_eq!(c.free_deck(&sh), Some(2), "A et B jouent : C");
+        sh.test_playing(1, false);
+        assert_eq!(c.free_deck(&sh), Some(1), "B est arrêté : on le remplace");
+        // Un morceau qui joue n'est pas remplacé par erreur.
+        let err = c.load_checked(0, Path::new("ailleurs.mp3"), &sh, false).unwrap_err();
+        assert!(err.contains("pause a") && err.contains("load!"), "{err}");
+        assert!(c.media[0].as_ref().is_some_and(|m| m.name == "a.mp3"));
+    }
+
+    #[test]
+    fn gain_automatique_et_reglage() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let meta = media::Meta { bpm: 128.0, gain_db: Some(-3.0), ..Default::default() };
+        assert!((c.gain_for(&meta, 1) - 10f32.powf(-3.0 / 20.0)).abs() < 1e-6, "gain automatique");
+        c.media[1] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta: meta.clone(), secs: 100.0, loading: false, wave: None });
+        c.set_trim(1, 1.0);
+        assert!((c.gain_for(&meta, 1) - 10f32.powf(-2.0 / 20.0)).abs() < 1e-6, "automatique + réglage");
+        assert!(rx.try_iter().any(|cmd| matches!(cmd, Cmd::Deck { deck: 1, op: DeckOp::Gain(g) } if (g - 10f32.powf(-0.1)).abs() < 1e-6)));
+        c.set_autogain(false);
+        assert!((c.gain_for(&meta, 1) - 10f32.powf(1.0 / 20.0)).abs() < 1e-6, "réglage seul");
+        c.set_trim(1, 40.0);
+        assert_eq!(c.trim[1], 12.0, "borné");
+    }
+
+    #[test]
+    fn boucles_et_sauts_reglables() {
+        assert_eq!(beats_arg("1/4"), Some(0.25));
+        assert_eq!(beats_arg("8"), Some(8.0));
+        assert_eq!(beats_arg("0,5"), Some(0.5));
+        assert_eq!(beats_arg("128"), None);
+        assert_eq!(beats_arg("1/0"), None);
+        assert_eq!(beats_label(0.25), "1/4");
+        assert_eq!(beats_label(1.0), "1 temps");
+        assert_eq!(beats_label(16.0), "16 temps");
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        exec("loopsize 1/2", &ctl, &tx, &sh);
+        exec("jumpsize 32", &ctl, &tx, &sh);
+        {
+            let mut c = ctl.lock().unwrap();
+            assert_eq!((c.loop_size, c.jump_size), (0.5, 32.0));
+            c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta: media::Meta { bpm: 128.0, ..Default::default() }, secs: 100.0, loading: false, wave: None });
+            // Sans boucle : ÷2 règle la taille de la prochaine.
+            c.scale_loop(0, 0.5, &sh);
+            assert_eq!(c.loop_size, 0.25);
+        }
+        rx.try_iter().count();
+        exec("loop a", &ctl, &tx, &sh);
+        exec("jump a -", &ctl, &tx, &sh);
+        exec("loop a x2", &ctl, &tx, &sh);
+        exec("loop a move -4", &ctl, &tx, &sh);
+        let ops: Vec<DeckOp> = rx.try_iter().filter_map(|c| if let Cmd::Deck { deck: 0, op } = c { Some(op) } else { None }).collect();
+        // Le moteur ne tourne pas : le deck ne boucle pas, donc x2 règle la taille et move ne fait rien.
+        assert!(matches!(ops.as_slice(), [DeckOp::Loop(l), DeckOp::Jump(j)] if *l == 0.25 && *j == -32.0), "{ops:?}");
+        assert_eq!(ctl.lock().unwrap().loop_size, 0.5);
+    }
+
+    #[test]
+    fn session_sauvee_et_reprise() {
+        let dir = std::env::temp_dir().join(format!("platine-session-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let wav = dir.join("Mon morceau.wav");
+        let spec = hound::WavSpec { channels: 2, sample_rate: 44100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(&wav, spec).unwrap();
+        for _ in 0..4410 {
+            w.write_sample(0i16).unwrap();
+            w.write_sample(0i16).unwrap();
+        }
+        w.finalize().unwrap();
+        let wav = std::fs::canonicalize(&wav).unwrap();
+        let sh = Shared::new();
+        let mut a = Control::new(mpsc::channel().0, false, Vec::new());
+        a.session_file = Some(dir.join("session.txt"));
+        a.media[1] = Some(TrackDeck { path: wav.clone(), name: "Mon morceau".into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 0.1, loading: true, wave: None });
+        a.pending_seek[1] = Some(83.25);
+        a.set_xf(0.3, 0.0);
+        a.set_vol(1, 0.7);
+        a.set_deck_eq(1, 0, 0.0);
+        a.set_deck_filter(1, -0.25);
+        a.keylock[1] = false;
+        a.trim[1] = -2.5;
+        a.echo[0] = 0.6;
+        a.echo_beats[0] = 0.5;
+        a.loop_size = 8.0;
+        a.save_session(&sh);
+        let text = std::fs::read_to_string(dir.join("session.txt")).unwrap();
+        assert!(text.contains(&format!("track b 83.250 {}", wav.display())), "{text}");
+
+        let mut b = Control::new(mpsc::channel().0, false, Vec::new());
+        b.restore_session(&text);
+        assert_eq!(b.xf, 0.3);
+        assert_eq!((b.strips[1].vol, b.strips[1].eq[0], b.strips[1].filter), (0.7, 0.0, -0.25));
+        assert!(!b.keylock[1] && b.keylock[0]);
+        assert_eq!((b.trim[1], b.echo[0], b.echo_beats[0], b.loop_size), (-2.5, 0.6, 0.5, 8.0));
+        // Le morceau se recharge, et retrouvera sa position une fois décodé.
+        assert!(b.media[1].as_ref().is_some_and(|m| m.loading && m.path == wav));
+        assert_eq!(b.pending_seek[1], Some(83.25));
+        // Même état → rien de neuf à écrire.
+        b.session_file = Some(dir.join("session.txt"));
+        b.session_saved = b.session_text(&sh);
+        assert_eq!(b.session_saved, text);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn historique_de_la_soiree() {
+        let dir = std::env::temp_dir().join(format!("platine-soiree-{}", std::process::id()));
+        let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+        c.tracklist.file = Some(dir.join("soiree.txt"));
+        let sh = Shared::new();
+        let meta = media::Meta { bpm: 126.0, key: Some("8A".into()), ..Default::default() };
+        c.media[0] = Some(TrackDeck { path: "C:/m/Acid Rain.mp3".into(), name: "Acid Rain".into(), meta: meta.clone(), secs: 300.0, loading: false, wave: None });
+        c.media[1] = Some(TrackDeck { path: "C:/m/Deep.mp3".into(), name: "Deep".into(), meta, secs: 300.0, loading: false, wave: None });
+        sh.test_playing(0, true);
+        sh.test_playing(1, true);
+        // B joue mais au volume 0 (pré-écoute) : il ne compte pas.
+        c.strips[1].vol = 0.0;
+        for _ in 0..50 {
+            c.tick(&sh, 0.5);
+        }
+        assert!(c.tracklist.played.is_empty(), "pas encore 30 s");
+        for _ in 0..20 {
+            c.tick(&sh, 0.5);
+        }
+        assert_eq!(c.tracklist.played.len(), 1, "noté une seule fois");
+        assert_eq!(c.tracklist.played[0].name, "Acid Rain");
+        assert!(c.tracklist.contains(Path::new("C:/m/Acid Rain.mp3")));
+        assert!(std::fs::read_to_string(dir.join("soiree.txt")).unwrap().contains("Acid Rain  (126.0 bpm · 8A)"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recherche_numerotee() {
+        let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+        let root = Path::new("C:/musique");
+        c.library = ["Techno/Acid Rain.mp3", "House/Acid House.mp3", "House/Deep.mp3"].iter().map(|f| crate::library::Entry::new(root, root.join(f))).collect();
+        c.find("acid");
+        assert_eq!(c.found.len(), 2);
+        assert!(c.found[0].ends_with("Acid Rain.mp3"));
+    }
+
+    #[test]
     fn led_du_controleur() {
         let dir = std::env::temp_dir().join(format!("platine-led-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -2601,7 +3472,7 @@ mod tests {
         assert_eq!(led(&s, 0x90, 11), Some(false), "pas de morceau : play éteint");
         assert_eq!(led(&s, 0x91, 13), Some(false), "canal 2");
         // Un morceau chargé, à l'arrêt sur son point de cue, avec un hot cue.
-        let mut meta = media::Meta { bpm: 120.0, first_beat: 0.0, cue: 0.0, hot: [None; 8], manual: false };
+        let mut meta = media::Meta { bpm: 120.0, ..Default::default() };
         meta.hot[0] = Some(32.0);
         c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 200.0, loading: false, wave: None });
         c.toggle_kill(0);

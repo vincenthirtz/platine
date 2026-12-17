@@ -152,7 +152,7 @@ pub fn mono(a: &Audio) -> Vec<f32> {
 }
 
 /// Ce qu'on retient d'un morceau d'une session à l'autre.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Default)]
 pub struct Meta {
     pub bpm: f64,
     /// Premier temps de mesure, en secondes.
@@ -163,11 +163,17 @@ pub struct Meta {
     pub hot: [Option<f64>; 8],
     /// Vrai si la grille a été corrigée à la main (pas de nouvelle analyse).
     pub manual: bool,
+    /// Tonalité, en notation Camelot (« 8A » = la mineur).
+    pub key: Option<String>,
+    /// Gain qui amène le morceau au niveau commun (dB), d'après sa sonie.
+    pub gain_db: Option<f32>,
+    /// Durée (secondes), pour la bibliothèque.
+    pub secs: Option<f64>,
 }
 
 impl Meta {
     pub fn from_grid(g: analysis::Grid) -> Meta {
-        Meta { bpm: g.bpm, first_beat: g.first_beat, cue: g.first_beat, hot: [None; 8], manual: false }
+        Meta { bpm: g.bpm, first_beat: g.first_beat, cue: g.first_beat, ..Meta::default() }
     }
 
     /// Battement (temps) du morceau à `secs` ; 0 = premier temps de mesure.
@@ -177,6 +183,16 @@ impl Meta {
     pub fn secs_at(&self, beat: f64) -> f64 {
         self.first_beat + beat * 60.0 / self.bpm
     }
+    /// Tout est déjà analysé (rien à recalculer au chargement).
+    pub fn is_complete(&self) -> bool {
+        self.secs.is_some() && self.gain_db.is_some() && self.key.is_some()
+    }
+
+    /// Tonalité, si elle est connue.
+    pub fn tonality(&self) -> Option<crate::key::Key> {
+        self.key.as_deref().and_then(crate::key::Key::from_camelot)
+    }
+
     /// Instant ramené sur le temps le plus proche de la grille.
     pub fn snap(&self, secs: f64) -> f64 {
         self.secs_at(self.beat_at(secs).round()).max(0.0)
@@ -192,11 +208,20 @@ impl Meta {
         if self.manual {
             s.push_str("manual\n");
         }
+        if let Some(k) = &self.key {
+            s.push_str(&format!("key {k}\n"));
+        }
+        if let Some(g) = self.gain_db {
+            s.push_str(&format!("gain {g:.2}\n"));
+        }
+        if let Some(d) = self.secs {
+            s.push_str(&format!("secs {d:.2}\n"));
+        }
         s
     }
 
     fn from_text(t: &str) -> Option<Meta> {
-        let mut m = Meta { bpm: 0.0, first_beat: 0.0, cue: 0.0, hot: [None; 8], manual: false };
+        let mut m = Meta::default();
         for line in t.lines() {
             let w: Vec<&str> = line.split_whitespace().collect();
             let num = |i: usize| w.get(i).and_then(|x| x.parse::<f64>().ok());
@@ -211,6 +236,9 @@ impl Meta {
                     }
                 }
                 Some("manual") => m.manual = true,
+                Some("key") => m.key = w.get(1).map(|k| k.to_string()),
+                Some("gain") => m.gain_db = num(1).map(|g| g as f32),
+                Some("secs") => m.secs = num(1),
                 _ => {}
             }
         }
@@ -218,14 +246,19 @@ impl Meta {
     }
 }
 
-/// Dossier où Platine range ses analyses (rien n'est écrit à côté de ta musique).
-fn cache_dir() -> PathBuf {
+/// Dossier de données de Platine (analyses, réglages).
+pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
         .map(PathBuf::from)
         .or_else(|| std::env::var_os("XDG_CACHE_HOME").map(PathBuf::from))
         .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".cache")))
         .unwrap_or_else(std::env::temp_dir);
-    base.join("platine").join("pistes")
+    base.join("platine")
+}
+
+/// Dossier où Platine range ses analyses (rien n'est écrit à côté de ta musique).
+fn cache_dir() -> PathBuf {
+    data_dir().join("pistes")
 }
 
 /// Fichier d'analyse d'un morceau : nommé d'après son chemin et sa taille.
@@ -257,13 +290,135 @@ pub fn save_meta(track: &Path, m: &Meta) {
 /// Décode et analyse (ou relit l'analyse gardée). Long : à appeler hors du thread audio et de l'interface.
 pub fn open(path: &Path) -> Result<(Audio, Meta, bool), String> {
     let audio = decode(path)?;
-    if let Some(m) = load_meta(path) {
+    if let Some(mut m) = load_meta(path) {
+        // Analyse gardée par une version plus ancienne : on complète ce qui manque.
+        if complete(&mut m, &audio) {
+            save_meta(path, &m);
+        }
         return Ok((audio, m, false));
     }
     let grid = analysis::analyze(&mono(&audio), audio.sr).ok_or("tempo introuvable (morceau sans rythme ?) — règle-le avec « grid D bpm 128 »")?;
-    let m = Meta::from_grid(grid);
+    let mut m = Meta::from_grid(grid);
+    complete(&mut m, &audio);
     save_meta(path, &m);
     Ok((audio, m, true))
+}
+
+/// Pré-analyse d'un morceau, sans garder le son : tempo, gain, durée… Sans `force`,
+/// un morceau déjà complet n'est pas relu. Les cues et une grille corrigée à la main sont gardés.
+pub fn prepare(path: &Path, force: bool) -> Result<(Meta, bool), String> {
+    let old = load_meta(path);
+    if !force
+        && let Some(m) = old.as_ref().filter(|m| m.is_complete())
+    {
+        return Ok((m.clone(), false));
+    }
+    let audio = decode(path)?;
+    let mut m = match old {
+        Some(m) if m.manual || !force => m,
+        old => {
+            let grid = analysis::analyze(&mono(&audio), audio.sr).ok_or("tempo introuvable")?;
+            let mut m = Meta::from_grid(grid);
+            if let Some(o) = old {
+                (m.cue, m.hot) = (o.cue, o.hot);
+            }
+            m
+        }
+    };
+    if force {
+        (m.key, m.gain_db, m.secs) = (None, None, None);
+    }
+    complete(&mut m, &audio);
+    save_meta(path, &m);
+    Ok((m, true))
+}
+
+/// Niveau commun visé par le gain automatique (LUFS) : sous les masters de club,
+/// ce qui laisse de la marge au limiteur.
+pub const TARGET_LUFS: f32 = -11.0;
+
+/// Gain (dB) qui amène un morceau de sonie `lufs` au niveau commun, borné : on ne pousse
+/// pas un morceau très calme de plus de 9 dB.
+pub fn auto_gain(lufs: f32) -> f32 {
+    (TARGET_LUFS - lufs).clamp(-12.0, 9.0)
+}
+
+/// Sonie intégrée d'un morceau (LUFS, norme EBU R128 / BS.1770) : pondération K,
+/// blocs de 400 ms tous les 100 ms, porte absolue à -70 LUFS puis relative à -10 LU.
+/// None si le morceau est silencieux.
+pub fn loudness(a: &Audio) -> Option<f32> {
+    let fs = a.sr as f64;
+    // Pondération K : étage « tête » (plateau aigu) puis passe-haut (coefficients de BS.1770, recalculés pour `fs`).
+    let shelf = {
+        let (f0, g, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
+        let k = (std::f64::consts::PI * f0 / fs).tan();
+        let vh = 10f64.powf(g / 20.0);
+        let vb = vh.powf(0.4996667741545416);
+        let a0 = 1.0 + k / q + k * k;
+        [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
+    };
+    let hp = {
+        let (f0, q) = (38.13547087602444, 0.5003270373238773);
+        let k = (std::f64::consts::PI * f0 / fs).tan();
+        let a0 = 1.0 + k / q + k * k;
+        [1.0, -2.0, 1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
+    };
+    // Biquad (forme directe II transposée).
+    fn run(c: &[f64; 5], s: &mut [f64; 2], x: f64) -> f64 {
+        let y = c[0] * x + s[0];
+        s[0] = c[1] * x - c[3] * y + s[1];
+        s[1] = c[2] * x - c[4] * y;
+        y
+    }
+    let hop = (fs * 0.1) as usize;
+    if hop == 0 {
+        return None;
+    }
+    let mut st = [[[0f64; 2]; 2]; 2]; // [canal][étage]
+    let mut sub = Vec::with_capacity(a.frames() / hop + 1); // énergie moyenne de chaque tranche de 100 ms
+    let mut acc = 0f64;
+    for (i, fr) in a.data.as_chunks::<2>().0.iter().enumerate() {
+        for ch in 0..2 {
+            let k = run(&shelf, &mut st[ch][0], fr[ch] as f64);
+            let y = run(&hp, &mut st[ch][1], k);
+            acc += y * y;
+        }
+        if (i + 1) % hop == 0 {
+            sub.push(acc / hop as f64);
+            acc = 0.0;
+        }
+    }
+    let lufs = |e: f64| -0.691 + 10.0 * e.max(1e-20).log10();
+    let blocks: Vec<f64> = sub.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).filter(|&e| lufs(e) > -70.0).collect();
+    if blocks.is_empty() {
+        return None;
+    }
+    let mean = |v: &mut dyn Iterator<Item = f64>| {
+        let (s, n) = v.fold((0.0, 0usize), |(s, n), e| (s + e, n + 1));
+        s / n.max(1) as f64
+    };
+    let gate = lufs(mean(&mut blocks.iter().copied())) - 10.0;
+    let loud = mean(&mut blocks.iter().copied().filter(|&e| lufs(e) > gate));
+    Some(lufs(loud) as f32)
+}
+
+/// Remplit les champs absents de l'analyse (durée…). Renvoie vrai si quelque chose a changé.
+fn complete(m: &mut Meta, audio: &Audio) -> bool {
+    let mut changed = false;
+    if m.secs.is_none() {
+        m.secs = Some(audio.secs());
+        changed = true;
+    }
+    if m.key.is_none() {
+        // « ? » : morceau sans tonalité nette (percussions…), pour ne pas le réanalyser à chaque fois.
+        m.key = Some(crate::key::detect(&mono(audio), audio.sr).map_or_else(|| "?".to_string(), |k| k.camelot()));
+        changed = true;
+    }
+    if m.gain_db.is_none() {
+        m.gain_db = Some(loudness(audio).map_or(0.0, auto_gain));
+        changed = true;
+    }
+    changed
 }
 
 #[cfg(test)]
@@ -273,7 +428,7 @@ mod tests {
     #[test]
     fn meta_aller_retour() {
         let _cpu = crate::heavy_test();
-        let mut m = Meta { bpm: 127.98, first_beat: 0.372, cue: 12.5, hot: [None; 8], manual: true };
+        let mut m = Meta { bpm: 127.98, first_beat: 0.372, cue: 12.5, manual: true, key: Some("8A".into()), gain_db: Some(-3.25), secs: Some(371.5), ..Meta::default() };
         m.hot[2] = Some(64.25);
         assert_eq!(Meta::from_text(&m.to_text()), Some(m.clone()));
         assert!(Meta::from_text("bpm 0").is_none());
@@ -299,6 +454,32 @@ mod tests {
         assert_eq!(a.data[200], a.data[201], "mono dupliqué en stéréo");
         assert!(is_media(&p) && !is_media(Path::new("set.dj")));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn sonie_ebu_r128() {
+        let _cpu = crate::heavy_test();
+        // Référence EBU : sinus 1 kHz à -23 dBFS sur les deux canaux = -23 LUFS.
+        let sine = |db: f32, secs: usize, sr: f32| {
+            let a = 10f32.powf(db / 20.0);
+            let data = (0..(sr as usize * secs)).flat_map(|i| {
+                let v = (std::f32::consts::TAU * 1000.0 * i as f32 / sr).sin() * a;
+                [v, v]
+            });
+            Audio { data: data.collect(), sr }
+        };
+        for sr in [44100.0, 48000.0] {
+            let l = loudness(&sine(-23.0, 5, sr)).unwrap();
+            assert!((l + 23.0).abs() < 0.1, "{sr} Hz : {l} LUFS");
+        }
+        // 6 dB plus fort = 6 LU de plus ; le silence est ignoré (porte).
+        let mut loud = sine(-17.0, 5, 48000.0);
+        assert!((loudness(&loud).unwrap() + 17.0).abs() < 0.1);
+        loud.data.extend(std::iter::repeat_n(0.0, 48000 * 2 * 10));
+        assert!((loudness(&loud).unwrap() + 17.0).abs() < 0.2, "10 s de silence ne baissent pas la sonie");
+        assert!(loudness(&Audio { data: vec![0.0; 96000], sr: 48000.0 }).is_none());
+        assert_eq!(auto_gain(-8.0), -3.0);
+        assert_eq!(auto_gain(-40.0), 9.0, "borné");
     }
 
     #[test]

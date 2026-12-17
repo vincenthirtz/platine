@@ -981,6 +981,7 @@ mod tests {
 
     #[test]
     fn two_peers_over_multicast() {
+        let _rt = crate::realtime_test(); // mesure du temps : seul face aux tests lourds
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Link>();
         let (ca, cb) = (clock(0), clock(12_345_678)); // horloges décalées

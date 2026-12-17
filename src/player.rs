@@ -16,10 +16,11 @@ const XFADE: u32 = 256;
 
 /// Keylock : longueur d'un grain (secondes) ; deux grains se chevauchent à moitié.
 const GRAIN: f64 = 0.03;
-/// Keylock : un nouveau grain peut s'écarter de ± 5 ms de sa place pour se raccorder au précédent.
-const SEEK: f64 = 0.005;
+/// Keylock : un nouveau grain peut s'écarter de ± 12 ms de sa place pour se raccorder au
+/// précédent (plus qu'une demi-période de basse, sinon les grains de basse s'annulent).
+const SEEK: f64 = 0.012;
 /// Keylock : longueur comparée pour trouver ce raccord.
-const MATCH: f64 = 0.010;
+const MATCH: f64 = 0.015;
 
 /// Un grain du keylock : lu à vitesse normale (donc à la bonne hauteur) depuis `s`.
 #[derive(Clone, Copy, Default)]
@@ -65,6 +66,12 @@ pub struct Player {
     kl_n: u32,
     /// Pas de lecture à hauteur normale (fréquence du fichier / fréquence de sortie).
     step: f64,
+    /// Gain du morceau (linéaire) : gain automatique + réglage du DJ ; suivi en douceur.
+    pub gain: f32,
+    gain_cur: f32,
+    /// Freinage vinyle en cours : vitesse relative (1 → 0) et ce qu'elle perd par échantillon.
+    brake_speed: f64,
+    brake_step: f64,
 }
 
 impl Player {
@@ -91,6 +98,10 @@ impl Player {
             kl_live: false,
             kl_n: 0,
             step: 1.0,
+            gain: 1.0,
+            gain_cur: 1.0,
+            brake_speed: 0.0,
+            brake_step: 0.0,
         }
     }
 
@@ -173,6 +184,56 @@ impl Player {
         self.looping = Some((self.frame_of_beat(start), self.frame_of_beat(start + beats)));
     }
 
+    /// Trames par temps du morceau (au tempo d'origine).
+    fn beat_frames(&self) -> f64 {
+        60.0 / self.bpm * self.sr()
+    }
+
+    /// Longueur de la boucle en temps (0 = pas de boucle).
+    pub fn loop_beats(&self) -> f64 {
+        self.looping.map_or(0.0, |(a, b)| (b - a) / self.beat_frames())
+    }
+
+    /// Boucle ÷2 (k = 0.5) ou ×2 (k = 2) : le départ reste ; si la tête sort de la
+    /// boucle raccourcie, elle y revient à la même place dans la boucle (on reste en rythme).
+    pub fn scale_loop(&mut self, k: f64) {
+        let Some((a, b)) = self.looping else { return };
+        let bf = self.beat_frames();
+        let len = ((b - a) * k).clamp(bf / 32.0, bf * 64.0);
+        let end = a + len;
+        if end > self.audio.frames().saturating_sub(2) as f64 {
+            return;
+        }
+        self.looping = Some((a, end));
+        if self.pos >= end {
+            self.jump_to(a + (self.pos - a) % len);
+        }
+    }
+
+    /// Décale la boucle (et la tête) de N temps : même groove, un peu plus loin.
+    pub fn move_loop(&mut self, beats: f64) {
+        let Some((a, b)) = self.looping else { return };
+        let d = beats * self.beat_frames();
+        if a + d < 0.0 || b + d > self.audio.frames().saturating_sub(2) as f64 {
+            return;
+        }
+        self.looping = Some((a + d, b + d));
+        self.jump_to(self.pos + d);
+    }
+
+    /// Freinage vinyle : la vitesse (et la hauteur) descend jusqu'à l'arrêt en `samples`
+    /// échantillons de sortie, puis le morceau se met en pause.
+    pub fn brake(&mut self, samples: f64) {
+        if !self.playing || self.brake_speed > 0.0 {
+            return;
+        }
+        if self.keylock {
+            self.begin_xfade(); // on quitte le keylock : fondu depuis la position entendue
+        }
+        self.brake_speed = 1.0;
+        self.brake_step = 1.0 / samples.max(1.0);
+    }
+
     pub fn nudge(&mut self, amount: f64) {
         self.bend = (self.bend + amount).clamp(-0.5, 0.5);
     }
@@ -186,11 +247,13 @@ impl Player {
     pub fn play(&mut self) {
         self.playing = true;
         self.start_at = None;
+        self.brake_speed = 0.0;
     }
 
     pub fn pause(&mut self) {
         self.playing = false;
         self.start_at = None;
+        self.brake_speed = 0.0;
     }
 
     /// Démarrage quantifié : premier temps du maître dont la place dans la mesure
@@ -221,6 +284,7 @@ impl Player {
         // en jouant au plus 3 % plus vite / plus lentement.
         if self.sync
             && self.playing
+            && self.brake_speed == 0.0
             && let Some(mb) = master_beat
         {
             let err = wrap(mb + self.offset - self.beat());
@@ -231,8 +295,23 @@ impl Player {
         self.bend *= 0.9995; // ≈ 40 ms
         let tempo = self.tempo(master_bpm) / self.bpm;
         self.step = self.sr() / out_sr;
-        let rate = self.step * tempo * (1.0 + self.corr + self.bend);
-        let (mut l, mut r) = if self.keylock { self.stretch(out_sr) } else { read(&self.audio.data, self.pos) };
+        let braking = self.brake_speed > 0.0;
+        let mut speed = 1.0;
+        if braking {
+            self.brake_speed -= self.brake_step;
+            if self.brake_speed <= 0.0 {
+                // Arrêté : le volume a suivi la vitesse jusqu'à zéro, on coupe sans clic.
+                self.pause();
+                self.env = 0.0;
+                self.old_left = 0;
+                self.kl_live = false;
+                return (0.0, 0.0);
+            }
+            speed = self.brake_speed;
+        }
+        let rate = self.step * tempo * (1.0 + self.corr + self.bend) * speed;
+        // Pendant le freinage, pas de keylock : la hauteur descend avec la vitesse, comme un disque.
+        let (mut l, mut r) = if self.keylock && !braking { self.stretch(out_sr) } else { read(&self.audio.data, self.pos) };
         if self.old_left > 0 {
             let a = self.old_left as f32 / XFADE as f32;
             let (ol, or) = read(&self.audio.data, self.old);
@@ -255,7 +334,17 @@ impl Player {
             self.pos = end.max(0.0);
             self.playing = false;
         }
-        (l * self.env, r * self.env)
+        self.gain_cur += (self.gain - self.gain_cur) * 0.001; // ≈ 20 ms : pas de saut
+        // Freinage : le niveau baisse avec la vitesse (comme la sortie d'une cellule de platine).
+        let g = self.env * self.gain_cur * if braking { speed.sqrt() as f32 } else { 1.0 };
+        (l * g, r * g)
+    }
+
+    /// Gain de départ (au chargement) : appliqué tout de suite, sans fondu.
+    pub fn with_gain(mut self, g: f32) -> Player {
+        self.gain = g;
+        self.gain_cur = g;
+        self
     }
 
     /// Keylock (WSOLA) : des grains lus à vitesse normale, fenêtrés et superposés à moitié.
@@ -299,32 +388,34 @@ impl Player {
         let (tol, len) = ((sr * SEEK) as isize, (sr * MATCH) as isize);
         let (n0, t0) = (natural.round() as isize, target.round() as isize);
         let mut ref_e = 0.0f32;
-        for j in (0..len).step_by(2) {
+        for j in (0..len).step_by(4) {
             ref_e += x(n0 + j) * x(n0 + j);
         }
         if ref_e < 1e-6 {
             return target; // silence : rien à raccorder
         }
-        let score = |o: isize| {
+        let score = |o: isize, stride: usize| {
             let (mut c, mut e) = (0.0f32, 0.0f32);
-            for j in (0..len).step_by(2) {
+            for j in (0..len).step_by(stride) {
                 let b = x(t0 + o + j);
                 c += x(n0 + j) * b;
                 e += b * b;
             }
             c / (e + 1e-9).sqrt()
         };
-        // Recherche grossière (pas de 2), puis affinée ; à score égal, on reste à la place exacte.
-        let (mut best, mut best_s) = (0isize, score(0));
-        for o in (-tol..=tol).step_by(2) {
-            let s = score(o);
+        // Recherche grossière (décalages et échantillons de 4 en 4), puis affinée au pas de 1
+        // autour du meilleur ; à score égal, on reste à la place exacte.
+        let (mut coarse, mut best_s) = (0isize, score(0, 4));
+        for o in (-tol..=tol).step_by(4) {
+            let s = score(o, 4);
             if s > best_s {
-                (best, best_s) = (o, s);
+                (coarse, best_s) = (o, s);
             }
         }
-        for o in [best - 1, best + 1] {
-            let s = score(o);
-            if s > best_s {
+        let (mut best, mut best_s) = (coarse, score(coarse, 2));
+        for o in (coarse - 3)..=(coarse + 3) {
+            let s = score(o, 2);
+            if s > best_s || (s == best_s && o == 0) {
                 (best, best_s) = (o, s);
             }
         }
@@ -423,6 +514,73 @@ mod tests {
         // Sans sync, le pitch change la vitesse.
         p.pitch = 0.1;
         assert!((p.tempo(140.0) - 132.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn boucle_divisee_doublee_deplacee() {
+        let _cpu = crate::heavy_test();
+        let mut p = Player::new(clicks(120.0, 0.0, 20.0, 48000.0), 120.0, 0.0, 2.0);
+        p.sync = false;
+        p.play();
+        p.set_loop(4.0); // temps 4 à 8 = 2 s à 4 s
+        assert!((p.loop_beats() - 4.0).abs() < 1e-9);
+        for _ in 0..(48000 * 3 / 2) {
+            p.render(120.0, None, 48000.0);
+        }
+        // Tête à 3.5 s (temps 7) : la boucle ÷2 (temps 4 à 6) la ramène au temps 5.
+        p.scale_loop(0.5);
+        assert!((p.loop_beats() - 2.0).abs() < 1e-9);
+        assert!((p.secs() - 2.5).abs() < 0.01, "ramenée dans la boucle, en rythme : {}", p.secs());
+        p.scale_loop(0.5);
+        p.scale_loop(0.5);
+        assert!((p.loop_beats() - 0.5).abs() < 1e-9);
+        p.scale_loop(8.0);
+        assert!((p.loop_beats() - 4.0).abs() < 1e-9);
+        // Déplacement : même longueur, 4 temps plus loin, et la tête suit.
+        let before = p.secs();
+        p.move_loop(4.0);
+        assert!((p.secs() - before - 2.0).abs() < 0.01);
+        assert_eq!(p.looping.map(|(a, _)| (a / 48000.0 * 100.0).round()), Some(400.0));
+        // Pas au-delà du début du morceau.
+        p.move_loop(-64.0);
+        assert_eq!(p.looping.map(|(a, _)| (a / 48000.0 * 100.0).round()), Some(400.0));
+        // Sans boucle : rien ne se passe.
+        p.set_loop(0.0);
+        p.scale_loop(2.0);
+        assert_eq!(p.looping, None);
+    }
+
+    #[test]
+    fn freinage_vinyle() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        let mut p = Player::new(sine(440.0, 10.0, sr as f32), 120.0, 0.0, 0.0);
+        p.sync = false;
+        p.play();
+        for _ in 0..4800 {
+            p.render(120.0, None, sr);
+        }
+        let start = p.secs();
+        p.brake(sr * 0.5); // arrêt en 0,5 s
+        let mut out = Vec::new();
+        for _ in 0..(sr as usize) {
+            out.push(p.render(120.0, None, sr).0);
+        }
+        assert!(!p.playing, "arrêté");
+        // Vitesse qui descend linéairement : on a lu la moitié de 0,5 s.
+        assert!((p.secs() - start - 0.25).abs() < 0.01, "{}", p.secs() - start);
+        // La hauteur descend (keylock contourné) : moins de passages à zéro en fin de freinage.
+        let early = freq(&out[0..2400], sr);
+        let late = freq(&out[16800..19200], sr);
+        assert!(early > 400.0 && late < early * 0.5, "{early} → {late}");
+        // Et ça finit en silence, sans clic.
+        assert!(out[23990..].iter().all(|v| v.abs() < 0.02));
+        // Reprise normale ensuite.
+        p.play();
+        for _ in 0..4800 {
+            p.render(120.0, None, sr);
+        }
+        assert!(p.secs() > start + 0.3);
     }
 
     fn sine(hz: f64, secs: f64, sr: f32) -> Arc<Audio> {

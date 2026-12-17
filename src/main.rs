@@ -3,13 +3,16 @@
 mod analysis;
 mod dsp;
 mod engine;
+mod key;
 mod lang;
+mod library;
 mod link;
 mod live;
 mod media;
 mod midi;
 mod pattern;
 mod player;
+mod session;
 mod samples;
 mod tui;
 mod voice;
@@ -95,6 +98,58 @@ fn cmd_tuto(args: &[String]) -> Result<(), String> {
     cmd_live(&[first.to_string_lossy().into_owned()].into_iter().chain(args.iter().skip_while(|a| !a.starts_with('-')).cloned()).collect::<Vec<_>>())
 }
 
+/// `platine analyse dossier` : tempo, gain… de tous les morceaux, sur plusieurs cœurs.
+fn cmd_analyse(args: &[String]) -> Result<(), String> {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let dir = args.iter().find(|a| !a.starts_with("--")).ok_or("usage : platine analyse <dossier> [--force]")?;
+    let force = args.iter().any(|a| a == "--force");
+    let root = std::fs::canonicalize(dir).map_err(|_| format!("dossier introuvable : {dir}"))?;
+    let shown = root.display().to_string().trim_start_matches(r"\\?\").to_string();
+    let all = library::scan(&root);
+    let todo: Vec<PathBuf> = all.iter().filter(|e| force || !e.meta.as_ref().is_some_and(media::Meta::is_complete)).map(|e| e.path.clone()).collect();
+    println!("{} morceau(x) dans {shown}, {} à analyser", all.len(), todo.len());
+    if todo.is_empty() {
+        return Ok(());
+    }
+    let t0 = std::time::Instant::now();
+    // Chaque cœur décode un morceau entier en mémoire : 4 au plus.
+    let threads = std::thread::available_parallelism().map_or(2, |n| n.get()).clamp(1, 4);
+    let (next, errors) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    std::thread::scope(|s| {
+        for _ in 0..threads {
+            s.spawn(|| {
+                loop {
+                    let i = next.fetch_add(1, Ordering::Relaxed);
+                    let Some(p) = todo.get(i) else { break };
+                    let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+                    match media::prepare(p, force) {
+                        Ok((m, _)) => println!(
+                            "  [{:>4}/{}] {:6.2} bpm {:>3} {:+5.1} dB  {name}",
+                            i + 1,
+                            todo.len(),
+                            m.bpm,
+                            m.key.as_deref().unwrap_or(""),
+                            m.gain_db.unwrap_or(0.0)
+                        ),
+                        Err(e) => {
+                            errors.fetch_add(1, Ordering::Relaxed);
+                            println!("  [{:>4}/{}] ✗ {name} : {e}", i + 1, todo.len());
+                        }
+                    }
+                }
+            });
+        }
+    });
+    let e = errors.load(Ordering::Relaxed);
+    println!(
+        "Terminé en {:.0} s : {} analysé(s){}. La bibliothèque de Platine les affiche avec leur tempo.",
+        t0.elapsed().as_secs_f32(),
+        todo.len() - e,
+        if e > 0 { format!(", {e} illisible(s) ou sans tempo (samples ?)") } else { String::new() }
+    );
+    Ok(())
+}
+
 const USAGE: &str = "\
 Platine — DJ live coding
 
@@ -108,6 +163,7 @@ Platine — DJ live coding
       --midi-offset <ms>                décale l'horloge sortante (+ = plus tard)
       --midi-ctl <port>                 contrôleur MIDI (affectations « map » du set)
       --midi-led <port>                 sortie MIDI des LED du contrôleur (par défaut : celle de --midi-ctl)
+      --music <dossier>                 dossier de musique pour la bibliothèque (gardé pour les fois suivantes)
       --cue <sortie>                    casque de pré-écoute (commande `cue`, voir `devices`)
       --input <entrée>                  entrée audio sur un deck (platine vinyle… ; pc:<sortie> = ce que joue le PC)
       --link                            Ableton Link (Rekordbox, Traktor, Serato, Ableton…)
@@ -117,6 +173,7 @@ Platine — DJ live coding
       --stems                           + une piste par fichier (dossier <nom>-pistes/)
       --normalize                       crête à -1 dBFS (même gain pour toutes les pistes)
   platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
+  platine analyse <dossier> [--force]  pré-analyse tes morceaux (tempo, tonalité, gain) : rien à attendre en soirée
   platine devices                       liste les sorties et les entrées audio
   platine midi                          liste les ports MIDI (numéro ou morceau de nom)
 
@@ -136,6 +193,7 @@ fn main() {
         Some("tuto" | "tutoriel") => cmd_tuto(&args[1..]),
         Some("devices") => live::list_devices(),
         Some("midi") => midi::list(),
+        Some("analyse" | "analyze") => cmd_analyse(&args[1..]),
         Some(p) if p.ends_with(".dj") || media::is_media(Path::new(p)) => cmd_live(&args),
         Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
     };
@@ -195,6 +253,7 @@ fn cmd_live(args: &[String]) -> Result<(), String> {
             midi_out: opt(args, &["--midi-out"]),
             midi_ctl: opt(args, &["--midi-ctl"]),
             midi_led: opt(args, &["--midi-led"]),
+            music: opt(args, &["--music"]).map(PathBuf::from),
             cue: opt(args, &["--cue"]),
             midi_offset,
             plain: args.iter().any(|a| a == "--plain"),
