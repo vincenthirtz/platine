@@ -488,6 +488,49 @@ platine stems "D:\Musique\morceau.flac" --wav stems  # et exporte « morceau - v
 - **Mémoire** : environ 200 Mo par morceau de 6 minutes chargé avec ses stems. Seuls la voix, la batterie et la basse sont gardées ; la mélodie est *le reste* (morceau − les trois), donc tous les stems à fond redonnent exactement le fichier d'origine.
 - **Qualité** : c'est un modèle, pas les pistes du studio. Une voix isolée garde souvent un peu de réverbération ou de nappe, et un instrument proche de la voix peut se retrouver dans la mauvaise couche. Écoute au casque avant de lancer une acapella.
 
+### Remix : capturer, mashup, du morceau au code
+
+Trois outils qui lisent le fichier du morceau et ses [stems](#stems--voix-batterie-basse-mélodie) pour en faire autre chose : une boucle, un mashup, un set `.dj`. Quand il faut des stems qui ne sont pas encore prêts, Platine les prépare en priorité (« ⏳ … ») puis fait l'action toute seule. Un autre morceau chargé entre-temps annule l'action.
+
+**Capture de boucles** : la phrase en cours (les 4 mesures où se trouve la tête de lecture, prises dans le fichier, pas au micro) devient une boucle calée sur le tempo.
+
+| | |
+|---|---|
+| **⤓ CAPT 4m** sous les stems d'un deck | clic : vers le premier pad libre · clic droit : dans le set `.dj` chargé · molette : 1, 2, 4, 8 ou 16 mesures |
+| `capture a` · `capture a 8` | la phrase de 4 (ou 8) mesures de A, avec le dosage des stems du moment, vers un pad |
+| `capture a 4 voix` · `capture a acapella pad 5` | une couche seule (`voix`, `batterie`, `basse`, `melodie`, `acapella`, `instru`), et le pad de ton choix |
+| `capture a 4 batterie set` | dans le set `.dj` chargé : `samples/batteriea.wav` et une piste `batteriea "batteriea" slow 4 stretch 4 gain 0.8` ajoutée au code, qui entre à la mesure suivante |
+
+Les pads capturés sont gardés dans `%LOCALAPPDATA%\platine\pads\capture N.wav` et rechargés au démarrage.
+
+**Mashup automatique** : la voix d'un morceau sur l'instrumental d'un autre, en un geste.
+
+| | |
+|---|---|
+| **◆ MASHUP** dans le mixer, ou `mashup` | les deux morceaux chargés : la voix vient du plus chanté (Platine mesure la part de voix dans ses stems) |
+| `mashup a b` | la voix de A sur l'instru de B |
+| clic droit sur ◆ MASHUP, ou `mashup ?` | les 12 morceaux de ta bibliothèque qui collent le mieux au deck en cours (tempo et tonalité), avec « ◆ stems prêts » pour ceux déjà séparés |
+| reclic, ou `mashup off` | les stems reviennent à fond |
+
+Ce que fait Platine : SYNC sur les deux decks, KEYLOCK sur la voix, transposition de la voix (±2 demi-tons) vers la tonalité de l'instru quand ça sonne mieux, voix seule d'un côté, instru de l'autre. Si un seul deck joue, l'autre démarre sur sa prochaine phrase de 16 temps, et la voix est calée sur l'entrée du chant (première mesure où la voix est vraiment là). Le crossfader passe au centre.
+
+**Du morceau au code** : Platine écoute la batterie et la basse d'une phrase et les écrit en set `.dj`, que tu modifies ensuite en direct.
+
+| | |
+|---|---|
+| **→ CODE** sous les stems d'un deck, ou `transcris a` | la phrase de 4 mesures en cours (`transcris a 8` : 8 mesures) devient « *morceau* (transcrit).dj », chargé sur un deck libre et calé sur le morceau |
+| `stem a batterie off` · `stem a basse off` | le code prend le relais du groove d'origine ; la voix et la mélodie continuent |
+
+```powershell
+platine transcris "D:\Musique\morceau.flac"                       # le premier drop
+platine transcris "D:\Musique\morceau.flac" --mesure 33 --mesures 8 --dossier mes-sets
+```
+
+Le fichier contient quatre pistes : `kick`, `clap`, `hats` et `bass` (une basse `saw` avec ses notes, ramenées dans la gamme du morceau). Un motif qui se répète est écrit une seule fois, sinon les mesures sont alternées avec `<[…] […]>`. Le set démarre aligné sur le morceau : la phrase transcrite tombe en même temps que celle qui joue.
+
+- **C'est une esquisse, pas une partition** : la grosse caisse et la basse sont en général justes. Les lignes `clap` et `hats` ramassent aussi les autres percussions (congas, shaker, clave). Une note de basse peut tomber un pas trop tôt ou manquer. Le code est fait pour être retouché : clic sur un pas dans ◉ DIRECT.
+- La qualité dépend des stems (voir plus haut), et la transcription d'une phrase prend moins d'une seconde une fois les stems prêts.
+
 ### Effets rythmiques et pads
 
 | | |
@@ -1047,6 +1090,7 @@ src/
   publier.rs  mix prêt à publier : silences coupés, sonie, limiteur à anticipation, dither, FLAC (flacenc)
   stems.rs    stems : HT-Demucs par ONNX Runtime (moteur téléchargé et vérifié au premier usage, chargé dynamiquement), file de préparation, cache FLAC
   vj.rs       visuels de l'écran public : palettes d'ambiance, tunnel, étoiles, flash de drop, code du set en action (pistes, pas joués, lignes modifiées)
+  remix.rs    remix : capture de boucles et mashup (rendu depuis le fichier et ses stems), transcription batterie et basse (bandes, attaques, YIN) écrite en set .dj
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL

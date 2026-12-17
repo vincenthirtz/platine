@@ -252,6 +252,48 @@ impl DeckFile {
 }
 
 /// Un morceau sur un deck.
+/// Le son décodé d'un morceau chargé, et ses stems s'il les a (capture, mashup, transcription).
+pub struct Sound {
+    pub path: PathBuf,
+    pub audio: Arc<media::Audio>,
+    pub stems: Option<Arc<media::Stems>>,
+}
+
+/// Où va une capture.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum CaptureTo {
+    /// Un pad (None : le premier libre).
+    Pad(Option<usize>),
+    /// Le dossier samples/ du set .dj chargé, avec une piste ajoutée au set.
+    Set,
+}
+
+/// Une capture demandée : la phrase qui commence au temps `start` de la grille du deck.
+#[derive(Clone, Copy, Debug)]
+pub struct Capture {
+    pub deck: usize,
+    pub start: f64,
+    pub bars: u32,
+    /// Stems demandés (None : ce qu'on entend sur le deck).
+    pub gains: Option<([f32; 4], &'static str)>,
+    pub to: CaptureTo,
+}
+
+/// Ce qu'on fera quand les stems seront là.
+#[derive(Clone, Copy, Debug)]
+pub enum Then {
+    /// Mashup entre `a` et `b` ; `voc` : le deck qui donne la voix (None : celui qui en a le plus).
+    Mashup { voc: Option<usize>, a: usize, b: usize },
+    Transcribe { deck: usize, start: f64, bars: u32 },
+    Capture(Capture),
+}
+
+/// Une action qui attend les stems de certains morceaux.
+pub struct AfterStems {
+    pub need: Vec<(usize, PathBuf)>,
+    pub then: Then,
+}
+
 pub struct TrackDeck {
     pub path: PathBuf,
     pub name: String,
@@ -586,6 +628,17 @@ pub fn transition_kind(kind: &str) -> Option<&'static str> {
 /// « voix ● · batterie ○ · basse ● · mélodie 50 % ».
 /// Le texte avec la ligne `line` remplacée, si elle vaut toujours `seen` (tabulations comptées
 /// comme deux espaces, comme dans la vue code). Les fins de ligne sont gardées.
+/// WAV stéréo 32 bits flottants.
+fn write_wav(path: &Path, buf: &[f32], sr: f32) -> Result<(), String> {
+    std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+    let spec = hound::WavSpec { channels: 2, sample_rate: sr as u32, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+    let mut w = hound::WavWriter::create(path, spec).map_err(|e| e.to_string())?;
+    for x in buf {
+        w.write_sample(*x).map_err(|e| e.to_string())?;
+    }
+    w.finalize().map_err(|e| e.to_string())
+}
+
 pub fn replace_line(src: &str, line: usize, seen: &str, new: &str) -> Option<String> {
     let mut out = String::with_capacity(src.len() + new.len());
     let mut found = false;
@@ -755,6 +808,12 @@ pub struct Control {
     pub achats: crate::achats::Achats,
     /// Séparation des stems : morceaux en attente (un seul calcul à la fois, dans un thread).
     pub stems_q: Arc<Mutex<crate::stems::Queue>>,
+    /// Son décodé et stems des morceaux chargés (capture, mashup, transcription).
+    pub sound: [Option<Sound>; DECKS],
+    /// Mashup en cours : (deck qui donne la voix, deck qui donne l'instru).
+    pub mashup: Option<(usize, usize)>,
+    /// Actions qui attendent des stems (relancées dès qu'ils arrivent).
+    pub after_stems: Vec<AfterStems>,
     /// Import automatique : surveillance de Téléchargements (None : coupé), son dossier, derniers rangés.
     inbox: Option<notify::RecommendedWatcher>,
     pub inbox_dir: Option<PathBuf>,
@@ -912,6 +971,9 @@ impl Control {
             coach_last: None,
             achats: Default::default(),
             stems_q: Default::default(),
+            sound: Default::default(),
+            mashup: None,
+            after_stems: Vec::new(),
             inbox: None,
             inbox_dir: None,
             imported: std::collections::VecDeque::new(),
@@ -1132,6 +1194,7 @@ impl Control {
         self.now_tick(shared);
         self.night_tick(shared, dt);
         self.crowd_tick(shared);
+        self.after_stems_tick(shared);
         const HEARD: f32 = 30.0;
         let mut logged = Vec::new();
         for d in 0..DECKS {
@@ -1596,6 +1659,10 @@ impl Control {
         self.forget_deck(deck);
         self.input_deck = self.input_deck.filter(|d| *d != deck);
         self.heard[deck] = 0.0;
+        self.sound[deck] = None;
+        if self.mashup.is_some_and(|(v, i)| v == deck || i == deck) {
+            self.mashup = None;
+        }
         self.semis[deck] = 0;
         self.auto_cues[deck] = [None; 8];
         self.logged[deck] = false;
@@ -1627,16 +1694,24 @@ impl Control {
                 Ok((audio, meta, fresh, wave, parts)) => {
                     let secs = audio.secs();
                     let frames = audio.frames();
-                    let mut p = Player::new(Arc::new(audio), meta.bpm, meta.first_beat, meta.cue);
+                    let audio = Arc::new(audio);
+                    c.sound[deck] = Some(Sound { path: path.clone(), audio: audio.clone(), stems: None });
+                    let mut p = Player::new(audio, meta.bpm, meta.first_beat, meta.cue);
                     p.keylock = c.keylock[deck];
                     let p = p.with_gain(c.gain_for(&meta, deck));
                     let _ = tx.send(Cmd::LoadPlayer { deck, player: Box::new(p) });
                     // Stems déjà calculés : chargés à côté, puis rattachés (le moteur vérifie qu'ils vont avec).
                     if crate::stems::cached(&path) {
-                        let (tx, path) = (tx.clone(), path.clone());
+                        let (tx, path, me) = (tx.clone(), path.clone(), me.clone());
                         thread::spawn(move || {
                             if let Some(s) = crate::stems::load(&path, frames) {
-                                let _ = tx.send(Cmd::Stems { deck, stems: Some(Arc::new(s)) });
+                                let s = Arc::new(s);
+                                if let Some(ctl) = me.upgrade()
+                                    && let Some(snd) = ctl.lock().unwrap().sound[deck].as_mut().filter(|x| x.path == path)
+                                {
+                                    snd.stems = Some(s.clone());
+                                }
+                                let _ = tx.send(Cmd::Stems { deck, stems: Some(s) });
                             }
                         });
                     }
@@ -4215,9 +4290,12 @@ impl Control {
         let tx = self.tx.clone();
         crate::stems::run(&self.stems_q, say, move |path, s| {
             let Some(ctl) = me.upgrade() else { return };
-            let c = ctl.lock().unwrap();
+            let mut c = ctl.lock().unwrap();
             for d in 0..DECKS {
                 if c.media[d].as_ref().is_some_and(|m| !m.loading && m.path == path) {
+                    if let Some(snd) = c.sound[d].as_mut().filter(|x| x.path == path) {
+                        snd.stems = Some(s.clone());
+                    }
                     let _ = tx.send(Cmd::Stems { deck: d, stems: Some(s.clone()) });
                     let l = deck_letter(d).to_ascii_lowercase();
                     say(format!("  ✓ {} : stems en place — `stem {l} acapella`, `stem {l} instru`, `stem {l} voix off`, `tr stems`", deck_letter(d)));
@@ -4262,6 +4340,7 @@ impl Control {
     }
 
     pub fn stems_stop(&mut self) {
+        self.after_stems.clear();
         let mut q = self.stems_q.lock().unwrap();
         let n = q.waiting.len();
         q.stop = true;
@@ -4319,6 +4398,387 @@ impl Control {
             let mut want = [None; 4];
             want[k] = Some(if g[k] > 0.5 { 0.0 } else { 1.0 });
             self.set_stems(d, want, shared);
+        }
+    }
+
+    // ─── Remix : capture, mashup, du morceau au code ────────────────────────
+
+    /// Le son décodé du morceau d'un deck (None : rien, ou pas fini de charger).
+    pub fn sound(&self, d: usize) -> Option<&Sound> {
+        let m = self.media[d].as_ref().filter(|m| !m.loading)?;
+        self.sound[d].as_ref().filter(|s| s.path == m.path)
+    }
+
+    /// Lance les stems qui manquent (en tête de file) et garde l'action pour quand ils arrivent.
+    /// Rend vrai si tout est déjà là.
+    fn with_stems(&mut self, decks: &[usize], then: Then, shared: &Shared) -> bool {
+        let missing: Vec<usize> = decks.iter().copied().filter(|&d| shared.deck(d).stems.is_none()).collect();
+        if missing.is_empty() {
+            return true;
+        }
+        let paths: Vec<PathBuf> = missing.iter().filter_map(|&d| self.media[d].as_ref().map(|m| m.path.clone())).collect();
+        self.stems_want(paths, true);
+        let need = decks.iter().filter_map(|&d| self.media[d].as_ref().map(|m| (d, m.path.clone()))).collect();
+        self.after_stems.push(AfterStems { need, then });
+        let who: Vec<String> = missing.iter().map(|d| deck_letter(*d).to_string()).collect();
+        say(format!("  ⏳ stems de {} en préparation (`stems` pour l'avancée) : je m'y mets dès qu'ils sont prêts", who.join(" et ")));
+        false
+    }
+
+    /// Relance ce qui attendait des stems, dès qu'ils sont rattachés (abandonné si le morceau a changé).
+    fn after_stems_tick(&mut self, shared: &Shared) {
+        if self.after_stems.is_empty() {
+            return;
+        }
+        for w in std::mem::take(&mut self.after_stems) {
+            if w.need.iter().any(|(d, p)| self.media[*d].as_ref().is_none_or(|m| m.path != *p)) {
+                say("  ✗ action en attente des stems abandonnée : le morceau a changé");
+                continue;
+            }
+            if w.need.iter().all(|(d, _)| shared.deck(*d).stems.is_some() && self.sound(*d).is_some_and(|s| s.stems.is_some())) {
+                match w.then {
+                    Then::Mashup { voc, a, b } => self.mashup_go(voc, a, b, shared),
+                    Then::Transcribe { deck, start, bars } => self.transcribe_go(deck, start, bars, shared),
+                    Then::Capture(c) => self.capture_go(c, shared),
+                }
+            } else {
+                self.after_stems.push(w);
+            }
+        }
+    }
+
+    /// `capture a 4 voix` : la phrase de 4 mesures en cours sur A (ici la voix seule), prise dans
+    /// le fichier, tout de suite, vers un pad (boucle calée) ou dans le set .dj (`set`).
+    pub fn capture(&mut self, d: usize, bars: u32, stem: Option<&str>, to: CaptureTo, shared: &Shared) {
+        let Some(m) = self.track(d) else { return };
+        let gains = match stem {
+            None => None,
+            Some(w) => match crate::remix::gains_of(w) {
+                Some(g) => Some(g),
+                None => {
+                    say(format!("  capture : « {w} » ? — voix, batterie, basse, melodie, acapella ou instru"));
+                    return;
+                }
+            },
+        };
+        let bars = bars.clamp(1, 16);
+        let start = crate::remix::phrase_start(&m.meta, shared.deck(d).secs, bars);
+        let req = Capture { deck: d, start, bars, gains, to };
+        if gains.is_some() && !self.with_stems(&[d], Then::Capture(req), shared) {
+            return;
+        }
+        self.capture_go(req, shared);
+    }
+
+    fn capture_go(&mut self, r: Capture, shared: &Shared) {
+        let dl = deck_letter(r.deck);
+        let (Some(s), Some(m)) = (self.sound(r.deck), self.media[r.deck].as_ref()) else {
+            say(format!("  capture : le morceau de {dl} n'est pas prêt"));
+            return;
+        };
+        let g = r.gains.map(|g| g.0).or(shared.deck(r.deck).stems).unwrap_or([1.0; 4]);
+        let (from, to) = (m.meta.secs_at(r.start), m.meta.secs_at(r.start + 4.0 * r.bars as f64));
+        let buf = crate::remix::render(&s.audio, s.stems.as_deref(), g, from, to);
+        let sr = s.audio.sr;
+        if buf.len() < 2 * (sr as usize / 20) {
+            say(format!("  ✗ capture : rien à prendre à cet endroit de « {} »", m.name));
+            return;
+        }
+        let bar0 = (r.start / 4.0).round() as i64 + 1;
+        let what = r.gains.map_or("boucle", |g| g.1);
+        let label = format!("« {} », mesures {bar0} à {}{}", m.name, bar0 + r.bars as i64 - 1, r.gains.map(|g| format!(" ({})", g.1)).unwrap_or_default());
+        match r.to {
+            CaptureTo::Pad(n) => {
+                let Some(pad) = n.or_else(|| self.pads.iter().position(Option::is_none)) else {
+                    say(format!("  capture : les 8 pads sont pris — `capture {} {} pad 5` remplace le pad 5", dl.to_ascii_lowercase(), r.bars));
+                    return;
+                };
+                let path = media::data_dir().join("pads").join(format!("capture {}.wav", pad + 1));
+                if let Err(e) = write_wav(&path, &buf, sr) {
+                    say(format!("  ⚠ pad {} : pas gardé sur le disque ({e}), mais jouable ce soir", pad + 1));
+                } else {
+                    self.pads[pad] = Some(crate::pads::Source::Loop { path, bars: r.bars });
+                    crate::pads::save(&self.pads);
+                }
+                let audio = Arc::new(media::Audio { data: buf, sr });
+                let _ = self.tx.send(Cmd::PadLoad { n: pad, audio: Some(audio), bars: r.bars as f32 });
+                say(format!("  ✓ pad {} : {label} — boucle calée sur le tempo : `pad {}` (Ctrl+F{}) la lance et l'arrête", pad + 1, pad + 1, pad + 1));
+            }
+            CaptureTo::Set => {
+                let Some(k) = (0..DECKS).find(|&k| self.decks[k].is_some()) else {
+                    say("  capture vers un set : aucun set .dj chargé (`load c monset.dj`) — sans `set`, elle va sur un pad");
+                    return;
+                };
+                let (dir, file) = match self.decks[k].as_ref() {
+                    Some(f) => (f.samples_dir.clone(), f.path.clone()),
+                    None => return,
+                };
+                let src = std::fs::read_to_string(&file).unwrap_or_default();
+                let tracks: Vec<String> = crate::steps::rows(&src).into_iter().map(|r| r.name).collect();
+                let base = format!("{}{}", crate::library::fold(what), dl.to_ascii_lowercase());
+                let name = crate::remix::sample_name(&base, &|n| dir.join(format!("{n}.wav")).exists() || tracks.iter().any(|t| t == n));
+                if let Err(e) = std::fs::create_dir_all(&dir).map_err(|e| e.to_string()).and_then(|_| write_wav(&dir.join(format!("{name}.wav")), &buf, sr)) {
+                    say(format!("  ✗ capture : {e}"));
+                    return;
+                }
+                if let Some(f) = self.decks[k].as_mut() {
+                    let (bank, warns) = SampleBank::load(&dir);
+                    for w in warns {
+                        say(format!("  ! sample ignoré : {w}"));
+                    }
+                    f.bank = Arc::new(bank);
+                }
+                let sep = if src.is_empty() || src.ends_with('\n') { "" } else { "\n" };
+                let b = r.bars;
+                let new = format!("{src}{sep}\n// capturé de {label}\n{name:<6} \"{name}\" slow {b} stretch {b} gain 0.8\n");
+                match self.save_set_src(k, &new) {
+                    Ok(()) => say(format!(
+                        "  ✓ {label} → sample « {name} » du set {} (deck {}) : la piste `{name}` entre à la prochaine mesure — clic sur son nom dans ◉ DIRECT pour la couper",
+                        file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default(),
+                        deck_letter(k)
+                    )),
+                    Err(e) => say(format!("  ✗ capture : {e}")),
+                }
+            }
+        }
+    }
+
+    /// `mashup a b` : la voix de A sur l'instru de B. Sans decks : les deux morceaux chargés, la
+    /// voix venant de celui qui en a le plus. Les stems manquants sont lancés, le mashup suit.
+    pub fn mashup(&mut self, voc: Option<usize>, base: Option<usize>, shared: &Shared) {
+        let loaded = |d: usize| self.media[d].as_ref().is_some_and(|m| !m.loading);
+        let a = voc.or_else(|| self.mix_target(shared).map(|(d, _)| d)).or_else(|| (0..DECKS).find(|&d| loaded(d)));
+        let Some(a) = a else {
+            say("  mashup : charge deux morceaux (un sur chaque deck)");
+            return;
+        };
+        let b = base.or_else(|| self.other_deck(a, shared)).or_else(|| (0..DECKS).find(|&d| d != a && loaded(d)));
+        let Some(b) = b.filter(|b| *b != a) else {
+            say("  mashup : il faut un deuxième morceau sur un autre deck");
+            return;
+        };
+        if self.track(a).is_none() || self.track(b).is_none() {
+            return;
+        }
+        let voc = voc.map(|_| a);
+        if self.with_stems(&[a, b], Then::Mashup { voc, a, b }, shared) {
+            self.mashup_go(voc, a, b, shared);
+        }
+    }
+
+    fn mashup_go(&mut self, voc: Option<usize>, a: usize, b: usize, shared: &Shared) {
+        let share = |d: usize| self.sound(d).and_then(|s| Some(crate::remix::vocal_share(&s.audio, s.stems.as_deref()?))).unwrap_or(0.0);
+        let (v, i) = match voc {
+            Some(v) => (v, if v == a { b } else { a }),
+            None if share(b) > share(a) => (b, a),
+            None => (a, b),
+        };
+        let (vl, il) = (deck_letter(v), deck_letter(i));
+        let name = |d: usize| self.media[d].as_ref().map(|m| m.name.clone()).unwrap_or_default();
+        let (vn, inn) = (name(v), name(i));
+        let mut notes = Vec::new();
+        if share(v) < 0.02 {
+            notes.push(format!("peu de voix dans « {vn} » : le mashup risque d'être creux"));
+        }
+        // Tempo : les deux sur le maître ; la voix garde sa hauteur.
+        for d in [v, i] {
+            if !shared.deck(d).sync {
+                self.deck_cmd(d, DeckOp::Sync(true));
+            }
+        }
+        if !self.keylock[v] {
+            self.keylock[v] = true;
+            self.deck_cmd(v, DeckOp::Keylock(true));
+        }
+        // Tonalité : la voix suit l'instru (au plus deux demi-tons).
+        let orig = self.media[v].as_ref().and_then(|m| m.meta.tonality());
+        if let (Some(kv), Some(ki)) = (orig, self.deck_key(i)) {
+            let (shift, _) = kv.best_shift(&ki);
+            if shift != self.semis[v] {
+                self.semis[v] = shift;
+                self.deck_cmd(v, DeckOp::Transpose(shift));
+            }
+            let now = kv.transpose(shift);
+            notes.push(if shift == 0 { format!("tonalités {} et {}", now.camelot(), ki.camelot()) } else { format!("{vl} transposé de {shift:+} → {} sur {} ({})", now.camelot(), ki.camelot(), ki.name()) });
+        }
+        // Les couches : la voix d'un côté, tout le reste de l'autre.
+        for (k, x) in [1.0, 0.0, 0.0, 0.0].into_iter().enumerate() {
+            self.deck_cmd(v, DeckOp::Stem(k, x));
+        }
+        for (k, x) in [0.0, 1.0, 1.0, 1.0].into_iter().enumerate() {
+            self.deck_cmd(i, DeckOp::Stem(k, x));
+        }
+        // Placement : ce qui ne joue pas encore part sur la prochaine phrase de ce qui joue.
+        let mb = shared.pos_now() * 4.0;
+        let (bv, bi) = {
+            let beat = |d: usize| self.media[d].as_ref().map_or(0.0, |m| m.meta.beat_at(shared.deck(d).secs));
+            (beat(v), beat(i))
+        };
+        let (pv, pi) = (shared.deck(v).playing || shared.deck(v).waiting, shared.deck(i).playing || shared.deck(i).waiting);
+        let anchor = if pi { Some(i) } else if pv { Some(v) } else { None };
+        let at = match anchor {
+            Some(d) => {
+                let ab = if d == v { bv } else { bi };
+                let mut np = ((ab / 16.0).floor() + 1.0) * 16.0;
+                if np - ab < 1.5 {
+                    np += 16.0;
+                }
+                mb + (np - ab)
+            }
+            None => {
+                let mut at = (mb / 4.0).ceil() * 4.0;
+                if at - mb < 1.5 {
+                    at += 4.0;
+                }
+                at
+            }
+        };
+        if !pv {
+            let m = self.media[v].as_ref();
+            let entry = self.sound(v).and_then(|s| Some((s.stems.clone()?, s.audio.sr))).and_then(|(st, sr)| m.and_then(|m| crate::remix::vocal_entry(&m.meta, &st, sr, 4)));
+            if let (Some(e), Some(m)) = (entry, m) {
+                let secs = m.meta.secs_at(e);
+                self.deck_cmd(v, DeckOp::Cue { secs, play: false });
+                notes.push(format!("la voix de {vl} part de la mesure {} (là où elle entre)", (e / 4.0) as i64 + 1));
+            }
+            self.plan_start(v, at, shared);
+        }
+        if !pi {
+            if let Some(m) = self.media[i].as_ref() {
+                let secs = m.meta.secs_at(crate::remix::phrase_start(&m.meta, shared.deck(i).secs, 4));
+                self.deck_cmd(i, DeckOp::Cue { secs, play: false });
+            }
+            self.plan_start(i, at, shared);
+        }
+        if pv && pi {
+            let off = (bi.rem_euclid(16.0) - bv.rem_euclid(16.0)).round() as i64;
+            let off = if off > 8 { off - 16 } else if off < -8 { off + 16 } else { off };
+            if off != 0 && off % 4 == 0 {
+                notes.push(format!("phrases décalées de {off:+} temps : `jump {} {off}` les aligne", vl.to_ascii_lowercase()));
+            }
+        } else {
+            notes.push(format!("départ mesure {} sur la phrase", (at / 4.0).round() as i64 + 1));
+        }
+        if matches!((self.strips[v].assign, self.strips[i].assign), (SIDE_A, SIDE_B) | (SIDE_B, SIDE_A)) {
+            self.set_xf(0.5, 1.0);
+        }
+        self.mashup = Some((v, i));
+        say(format!("  ✓ mashup : la voix de {vl} « {vn} » sur l'instru de {il} « {inn} » · {} — `mashup off` pour revenir", notes.join(" · ")));
+    }
+
+    /// `mashup off` : chaque morceau retrouve toutes ses couches.
+    pub fn mashup_off(&mut self) {
+        let Some((v, i)) = self.mashup.take() else {
+            say("  mashup : aucun en cours");
+            return;
+        };
+        for d in [v, i] {
+            for k in 0..4 {
+                self.deck_cmd(d, DeckOp::Stem(k, 1.0));
+            }
+        }
+        say(format!("  mashup fini : {} et {} retrouvent toutes leurs couches", deck_letter(v), deck_letter(i)));
+    }
+
+    /// `mashup ?` : les morceaux de la bibliothèque qui iraient sous la voix du deck (tempo et
+    /// tonalité, transposition comprise), ceux dont les stems sont prêts d'abord.
+    pub fn mashup_ideas(&mut self, d: Option<usize>, shared: &Shared) {
+        let Some(d) = d.or_else(|| self.mix_target(shared).map(|(d, _)| d)).or_else(|| (0..DECKS).find(|&k| self.media[k].is_some())) else {
+            say("  idées de mashup : charge d'abord le morceau qui donne la voix");
+            return;
+        };
+        let Some(m) = self.track(d) else { return };
+        let bpm = match shared.deck(d).bpm as f64 {
+            b if b > 0.0 => b,
+            _ => m.meta.bpm,
+        };
+        let me = m.path.clone();
+        let t = crate::library::Target { bpm, key: self.deck_key(d) };
+        let mut v: Vec<(f32, usize)> = self.library.iter().enumerate().filter(|(_, e)| e.path != me).filter_map(|(i, e)| crate::library::score(e, &t).map(|s| (s, i))).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.truncate(30);
+        let mut v: Vec<(f32, usize, bool)> = v.into_iter().map(|(s, i)| (s, i, crate::stems::cached(&self.library[i].path))).map(|(s, i, r)| (s + if r { 0.08 } else { 0.0 }, i, r)).collect();
+        v.sort_by(|a, b| b.0.total_cmp(&a.0));
+        v.truncate(12);
+        if v.is_empty() {
+            say(if self.library.is_empty() { "  bibliothèque vide : `music <dossier>`" } else { "  idées de mashup : rien d'analysé qui s'en approche (`analyse`)" });
+            return;
+        }
+        let dl = deck_letter(d);
+        say(format!("  sous la voix de {dl} « {} » ({bpm:.1} bpm{}) :", m.name, t.key.map(|k| format!(", {}", k.camelot())).unwrap_or_default()));
+        self.found = v.iter().map(|(_, i, _)| self.library[*i].path.clone()).collect();
+        for (n, (s, i, ready)) in v.iter().enumerate() {
+            let e = &self.library[*i];
+            let bpm = e.bpm().map(|b| format!("{b:6.2} bpm")).unwrap_or_else(|| "   ? bpm".into());
+            let key = e.key().map(|k| format!(" {k:>3}")).unwrap_or_default();
+            say(format!("  {:>2}. {bpm}{key}  {}  {:.0} %{}", n + 1, e.name, s.min(1.0) * 100.0, if *ready { "  ◆ stems prêts" } else { "" }));
+        }
+        let o = self.other_deck(d, shared).unwrap_or(if d == 0 { 1 } else { 0 });
+        let (l, ol) = (dl.to_ascii_lowercase(), deck_letter(o).to_ascii_lowercase());
+        say(format!("  `load {ol} 3` puis `mashup {l} {ol}` : la voix de {dl} sur l'instru du 3e"));
+    }
+
+    /// `transcris a 4` : la batterie et la basse de la phrase en cours sur A, écrites en set .dj
+    /// calé sur le morceau et chargé sur un deck libre.
+    pub fn transcribe(&mut self, d: usize, bars: u32, shared: &Shared) {
+        let Some(m) = self.track(d) else { return };
+        let bars = bars.clamp(1, 16);
+        let start = crate::remix::phrase_start(&m.meta, shared.deck(d).secs, bars);
+        if self.with_stems(&[d], Then::Transcribe { deck: d, start, bars }, shared) {
+            self.transcribe_go(d, start, bars, shared);
+        }
+    }
+
+    fn transcribe_go(&mut self, d: usize, start: f64, bars: u32, shared: &Shared) {
+        let dl = deck_letter(d);
+        let (Some(s), Some(m)) = (self.sound(d), self.media[d].as_ref()) else { return };
+        let Some(stems) = s.stems.clone() else { return };
+        let mut t = crate::remix::transcribe(&m.meta, &stems, s.audio.sr, start, bars, m.meta.tonality());
+        // Le deck transposé : la basse est écrite comme on l'entend.
+        for n in t.bass.iter_mut().flatten() {
+            n.0 += self.semis[d];
+        }
+        let v = shared.deck(d);
+        let n = bars as i64 * 16;
+        // Mesures du set = mesures du maître : décalage entre elles et celles du morceau.
+        let rot = if v.playing { ((m.meta.beat_at(v.secs) - shared.pos_now() * 4.0 - start) * 4.0).round() as i64 } else { 0 };
+        let rot = rot.rem_euclid(n) as usize;
+        let name = m.name.clone();
+        let first_bar = (start / 4.0).round() as i64 + 1;
+        let src = crate::remix::to_dj(&t, &crate::remix::DjInfo { name: &name, deck: dl, first_bar, bpm: shared.bpm() as f64, rot });
+        let dir = (0..DECKS)
+            .find_map(|k| self.decks[k].as_ref().and_then(|f| f.path.parent().map(Path::to_path_buf)))
+            .or_else(|| std::env::current_dir().ok().map(|c| c.join("mes-sets")).filter(|p| p.is_dir()))
+            .unwrap_or_else(|| media::data_dir().join("sets"));
+        let file = dir.join(format!("{} (transcrit).dj", crate::remix::file_safe(&name)));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, &src)) {
+            say(format!("  ✗ transcription : {} : {e}", file.display()));
+            return;
+        }
+        let count = |v: &[bool]| v.iter().filter(|x| **x).count();
+        let notes = t.bass.iter().flatten().filter(|n| n.1).count();
+        say(format!(
+            "  ✓ « {name} », mesures {first_bar} à {} : {} kick, {} clap, {} charleston, {} notes de basse → {}",
+            first_bar + bars as i64 - 1,
+            count(&t.kick),
+            count(&t.snare),
+            count(&t.hats),
+            notes,
+            file.display()
+        ));
+        if v.playing && !v.sync {
+            say(format!("  ⚠ {dl} joue au pitch : `sync {}` pour que le code reste calé dessus", dl.to_ascii_lowercase()));
+        }
+        let free = |k: usize| self.media[k].is_none() && self.decks[k].as_ref().is_none_or(|f| f.path == file) && self.input_deck != Some(k);
+        match [d ^ 1, d ^ 2, d ^ 3].into_iter().find(|&k| free(k)) {
+            Some(k) => match self.load(k, &file) {
+                Ok(()) => {
+                    let l = dl.to_ascii_lowercase();
+                    say(format!("  → sur le deck {}, calé sur {dl} : `stem {l} batterie off` et `stem {l} basse off` pour que le code prenne le relais", deck_letter(k)));
+                }
+                Err(e) => say(format!("  ✗ {e}")),
+            },
+            None => say(format!("  aucun deck libre : `load c \"{}\"`", file.display())),
         }
     }
 
@@ -5392,6 +5852,9 @@ Morceaux
   stems a | stems file       sépare le morceau de A en voix, batterie, basse, mélodie (en fond, gardé en cache) | prépare la file d'attente
   stem a acapella|instru|tout  voix seule | sans la voix | tout le morceau
   stem a voix off|on|solo|0.5  un stem coupé, rétabli, seul ou dosé (batterie, basse, melodie aussi) | `stems` : état, `stems stop`, `stems vider`
+  capture a [4] [voix] [pad 5|set]  la phrase en cours de A (ou un seul stem), prise dans le fichier : boucle calée sur un pad, ou sample + piste du set .dj
+  mashup [a b] | mashup ? | off la voix de A sur l'instru de B (tempo, tonalité, phrase calés) | idées dans la bibliothèque | retour
+  transcris a [4]          batterie et basse de la phrase en cours écrites en set .dj calé sur le morceau, chargé sur un deck libre
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
   publier [FICHIER] [lufs N]  mix prêt à publier : silences coupés, fondus, sonie -11 LUFS, crêtes -1 dB, FLAC (+ MP3 si ffmpeg)
   publier auto on|off      publie seul à chaque `rec off` (activé par défaut)
@@ -6145,6 +6608,43 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             c.analysing.store(false, Ordering::Relaxed);
             say("  analyse : arrêt demandé (le morceau en cours se termine)");
         }
+        ["capture", w, rest @ ..] if deck_of(w).is_some() => {
+            let d = deck_of(w).unwrap_or(0);
+            let (mut bars, mut stem, mut to, mut bad) = (4u32, None, CaptureTo::Pad(None), false);
+            let mut it = rest.iter();
+            while let Some(x) = it.next() {
+                match *x {
+                    "pad" => match it.next().and_then(|n| n.parse::<usize>().ok()) {
+                        Some(n @ 1..=8) => to = CaptureTo::Pad(Some(n - 1)),
+                        _ => bad = true,
+                    },
+                    "set" | "dj" | "code" => to = CaptureTo::Set,
+                    n if n.parse::<u32>().is_ok_and(|b| (1..=16).contains(&b)) => bars = n.parse().unwrap_or(4),
+                    w => stem = Some(w),
+                }
+            }
+            if bad {
+                say("  usage : capture a [4] [voix|batterie|basse|melodie|acapella|instru] [pad 1..8|set]");
+            } else {
+                c.capture(d, bars, stem, to, shared);
+            }
+        }
+        ["capture", ..] => say("  usage : capture a [4] [voix|batterie|basse|melodie|acapella|instru] [pad 1..8|set]"),
+        ["mashup"] => c.mashup(None, None, shared),
+        ["mashup", "off" | "stop" | "fin"] => c.mashup_off(),
+        ["mashup", "?" | "idees" | "idées" | "ideas" | "suggest", rest @ ..] if rest.len() <= 1 => c.mashup_ideas(rest.first().and_then(|w| deck_of(w)), shared),
+        ["mashup", a] => match deck_of(a) {
+            Some(a) => c.mashup(Some(a), None, shared),
+            None => say("  usage : mashup [a b] (la voix de A sur l'instru de B) | mashup ? | mashup off"),
+        },
+        ["mashup", a, b] => match (deck_of(a), deck_of(b)) {
+            (Some(a), Some(b)) if a != b => c.mashup(Some(a), Some(b), shared),
+            _ => say("  usage : mashup a b — la voix de A sur l'instru de B"),
+        },
+        ["transcris" | "transcrire" | "transcribe", w, rest @ ..] if rest.len() <= 1 => match (deck_of(w), rest.first().map_or(Some(4), |n| n.parse::<u32>().ok())) {
+            (Some(d), Some(b)) => c.transcribe(d, b, shared),
+            _ => say("  usage : transcris a [4] — batterie et basse de la phrase en cours écrites en set .dj"),
+        },
         ["stems"] => c.stems_show(shared),
         ["stems", "file" | "queue" | "prepare" | "prepa"] => c.stems_prepare_queue(),
         ["stems", "stop"] => c.stems_stop(),
@@ -6390,10 +6890,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 104] = [
+            const CMDS: [&str; 107] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -7993,6 +8493,100 @@ mod tests {
         assert!(replace_line(src, 2, "  hats \"~ hh\"", "  hats \"hh*8\"").is_some());
         assert!(replace_line(src, 1, "kick \"bd*2\"", "x").is_none());
         assert!(replace_line(src, 9, "", "x").is_none());
+    }
+
+    /// Capture vers un set, mashup, transcription, et action qui attend des stems — sur deux
+    /// morceaux fabriqués (aucun fichier de l'utilisateur touché : tout va dans un dossier temporaire).
+    #[test]
+    fn capture_mashup_et_transcription() {
+        let dir = std::env::temp_dir().join(format!("platine-remix-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let mut c = ctl.lock().unwrap();
+        // 16 mesures à 120 bpm (32 s), 8 kHz : A chante (voix 0,25) sur un kick à chaque temps, B n'a pas de voix.
+        let (sr, frames) = (8000.0f32, 32 * 8000usize);
+        let kick: Vec<i16> = (0..frames).flat_map(|f| {
+            let k = f % 4000;
+            let x = if k < 1600 { 0.8 * (-(k as f32) / 400.0).exp() * (std::f32::consts::TAU * 55.0 * k as f32 / sr).sin() } else { 0.0 };
+            [(x * 32767.0) as i16; 2]
+        }).collect();
+        for (d, name, key, voice) in [(0usize, "a", "8A", 8192i16), (1, "b", "3A", 0)] {
+            let path = dir.join(format!("{name}.wav"));
+            let meta = media::Meta { bpm: 120.0, key: Some(key.into()), ..Default::default() };
+            c.media[d] = Some(TrackDeck { path: path.clone(), name: name.into(), meta, secs: 32.0, loading: false, wave: None, parts: None });
+            let stems = media::Stems { data: [vec![voice; frames * 2], kick.clone(), vec![0; frames * 2]] };
+            c.sound[d] = Some(Sound { path, audio: Arc::new(media::Audio { data: vec![0.5; frames * 2], sr }), stems: Some(Arc::new(stems)) });
+            sh.test_stems(d, [1.0; 4]);
+        }
+        let set = dir.join("set.dj");
+        std::fs::write(&set, "bpm 120\nkick \"bd*4\"\n").unwrap();
+        c.load(2, &set).unwrap();
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_deck(0, 120.0, true, true);
+        sh.test_stems(0, [1.0; 4]);
+        sh.test_secs(0, 9.0);
+        sh.test_pos(4.5);
+        let _ = rx.try_iter().count();
+
+        // Capture de la voix de A vers le set : sample + piste ajoutée, le set se recompile.
+        c.capture(0, 4, Some("voix"), CaptureTo::Set, &sh);
+        let src = std::fs::read_to_string(&set).unwrap();
+        assert!(src.contains("voixa  \"voixa\" slow 4 stretch 4"), "{src}");
+        let wav = hound::WavReader::open(dir.join("samples").join("voixa.wav")).unwrap();
+        assert_eq!(wav.duration(), 8 * 8000, "4 mesures à 120 bpm = 8 s");
+        let first: f32 = hound::WavReader::open(dir.join("samples").join("voixa.wav")).unwrap().samples::<f32>().next().unwrap().unwrap();
+        assert!((first - 0.25).abs() < 1e-3, "la voix seule : {first}");
+        let f = c.decks[2].as_ref().unwrap();
+        assert!(f.error.is_none(), "{:?}", f.error);
+        assert!(f.tracks.iter().any(|t| t.name == "c.voixa"));
+        // Une deuxième capture ne réutilise pas le nom.
+        c.capture(0, 4, Some("voix"), CaptureTo::Set, &sh);
+        assert!(std::fs::read_to_string(&set).unwrap().contains("voixa2 \"voixa2\""));
+
+        // Mashup automatique : A chante, donc la voix vient de A ; B part sur la prochaine phrase de A.
+        let _ = rx.try_iter().count();
+        c.mashup(None, None, &sh);
+        assert_eq!(c.mashup, Some((0, 1)));
+        let all: Vec<Cmd> = rx.try_iter().collect();
+        let stems = |d: usize| all.iter().filter_map(|m| if let Cmd::Deck { deck, op: DeckOp::Stem(k, g) } = m { (*deck == d).then_some((*k, *g)) } else { None }).collect::<Vec<_>>();
+        assert_eq!(stems(0), [(0, 1.0), (1, 0.0), (2, 0.0), (3, 0.0)], "A : la voix seule");
+        assert_eq!(stems(1), [(0, 0.0), (1, 1.0), (2, 1.0), (3, 1.0)], "B : l'instru");
+        assert!(all.iter().any(|m| matches!(m, Cmd::Deck { deck: 0, op: DeckOp::Transpose(1) })), "8A monté d'un demi-ton sur 3A");
+        assert!(c.keylock[0], "la voix garde sa hauteur");
+        // A est au temps 18 de sa grille : prochaine phrase au temps 32, soit 14 temps plus loin (maître : 18 → 32,
+        // lancé un demi-temps avant ; l'horloge du maître avance pendant le test).
+        assert!(all.iter().any(|m| matches!(m, Cmd::At { beat, what: Timed::Deck(1, DeckOp::Toggle) } if (31.5..31.9).contains(beat))));
+        c.mashup_off();
+        assert_eq!(rx.try_iter().filter(|m| matches!(m, Cmd::Deck { op: DeckOp::Stem(_, g), .. } if *g == 1.0)).count(), 8);
+        assert!(c.mashup.is_none());
+
+        // Transcription : le kick de A, écrite à côté du set, chargée sur le deck libre (D).
+        // (Horloge du maître arrêtée : dans le test, la position du morceau ne la suit pas.)
+        sh.running.store(false, Ordering::SeqCst);
+        c.transcribe(0, 4, &sh);
+        let file = dir.join("a (transcrit).dj");
+        let src = std::fs::read_to_string(&file).unwrap();
+        assert!(src.contains("kick  \"bd*4\""), "{src}");
+        assert_eq!(c.decks[3].as_ref().map(|f| f.path.clone()), Some(std::fs::canonicalize(&file).unwrap()));
+        assert!(c.decks[3].as_ref().unwrap().error.is_none());
+
+        // Sans stems : l'action attend, puis part dès qu'ils sont là ; abandonnée si le morceau change.
+        let sh2 = Shared::new();
+        c.after_stems.push(AfterStems { need: vec![(0, dir.join("a.wav"))], then: Then::Capture(Capture { deck: 0, start: 16.0, bars: 4, gains: Some(([1.0, 0.0, 0.0, 0.0], "voix")), to: CaptureTo::Set }) });
+        c.after_stems_tick(&sh2);
+        assert_eq!(c.after_stems.len(), 1, "pas encore de stems sur le moteur : on attend");
+        sh2.test_stems(0, [1.0; 4]);
+        c.after_stems_tick(&sh2);
+        assert!(c.after_stems.is_empty());
+        assert!(std::fs::read_to_string(&set).unwrap().contains("voixa3"));
+        c.after_stems.push(AfterStems { need: vec![(0, dir.join("autre.wav"))], then: Then::Transcribe { deck: 0, start: 0.0, bars: 4 } });
+        c.after_stems_tick(&sh2);
+        assert!(c.after_stems.is_empty(), "morceau changé : abandonnée");
+        drop(c);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

@@ -454,6 +454,11 @@ impl Shared {
     pub fn test_playing(&self, d: usize, on: bool) {
         self.deck_flags[d].store(if on { F_PLAYER | F_PLAYING } else { F_PLAYER }, SeqCst);
     }
+    /// Tests : position (secondes) du morceau du deck `d`.
+    #[cfg(test)]
+    pub fn test_secs(&self, d: usize, secs: f64) {
+        self.deck_secs[d].store(secs.to_bits(), SeqCst);
+    }
     /// Tests : place le maître à `pos` mesures.
     #[cfg(test)]
     pub fn test_pos(&self, pos: f64) {

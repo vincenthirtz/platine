@@ -217,6 +217,8 @@ struct Snap {
     requests: Option<(String, Vec<ReqSnap>)>,
     /// Écran public ouvert : les sets qui jouent, pour la vue « code ».
     code: Vec<crate::vj::CodeDeck>,
+    /// Mashup en cours (voix, instru).
+    mashup: Option<(usize, usize)>,
     /// Pads du sampler : nom du son (None : vide), en boucle ?
     pads: Vec<Option<(String, bool)>>,
     pads_on: u32,
@@ -528,6 +530,8 @@ struct Gui {
     code_edit: Option<CodeEdit>,
     code_wheel: f32,
     code_solo: Option<String>,
+    /// Longueur des captures et transcriptions (mesures).
+    capture_bars: u32,
     steps_src: [Option<(PathBuf, String, Instant)>; DECKS],
     /// Planificateur : fenêtre ouverte, durée (minutes), courbe, liste source.
     plan_open: bool,
@@ -613,6 +617,7 @@ impl Gui {
             code_edit: None,
             code_wheel: 0.0,
             code_solo: None,
+            capture_bars: 4,
             steps_src: Default::default(),
             plan_open: false,
             plan_minutes: 120.0,
@@ -777,6 +782,7 @@ impl Gui {
             lib_len: c.library.len(),
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
+            mashup: c.mashup,
             loop_size: c.loop_size,
             code: if c.screen || self.code_live.iter().any(|x| *x) {
                 (0..DECKS)
@@ -2601,6 +2607,37 @@ impl Gui {
                         }
                     }
                 });
+                // Capture de la phrase en cours (pad ou set .dj) et transcription en code.
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    let bars = self.capture_bars;
+                    let r = ui.add_sized(Vec2::new(84.0, 22.0), pill(&format!("⤓ CAPT {bars}m"), false, TEAL)).on_hover_text(format!(
+                        "Capture la phrase de {bars} mesure(s) en cours, prise dans le fichier (avec les stems tels que tu les entends) :\nclic : boucle calée sur le premier pad libre · clic droit : sample et piste du set .dj chargé\nmolette : longueur (1 à 16 mesures) · en console : `capture {} {bars} voix`",
+                        deck_letter(d).to_ascii_lowercase()
+                    ));
+                    if r.hovered() {
+                        let wheel: f32 = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None }).sum());
+                        const LENS: [u32; 5] = [1, 2, 4, 8, 16];
+                        let i = LENS.iter().position(|l| *l == bars).unwrap_or(2);
+                        if wheel > 0.0 {
+                            self.capture_bars = LENS[(i + 1).min(LENS.len() - 1)];
+                        } else if wheel < 0.0 {
+                            self.capture_bars = LENS[i.saturating_sub(1)];
+                        }
+                    }
+                    if r.clicked() {
+                        acts.op(move |c, sh| c.capture(d, bars, None, crate::live::CaptureTo::Pad(None), sh));
+                    } else if r.secondary_clicked() {
+                        acts.op(move |c, sh| c.capture(d, bars, None, crate::live::CaptureTo::Set, sh));
+                    }
+                    if ui
+                        .add_sized(Vec2::new(61.0, 22.0), pill("→ CODE", false, GOLD))
+                        .on_hover_text(format!("Du morceau au code : la batterie et la basse de la phrase en cours ({bars} mesures) écrites en set .dj, calé sur ce morceau et chargé sur un deck libre (stems calculés au besoin)"))
+                        .clicked()
+                    {
+                        acts.op(move |c, sh| c.transcribe(d, bars, sh));
+                    }
+                });
             });
             // Pitch.
             let pct = if t.meta.bpm > 0.0 {
@@ -2957,6 +2994,17 @@ impl Gui {
                     self.tr_bars = LENS[(i + 1) % LENS.len()];
                 } else if r.secondary_clicked() {
                     self.tr_bars = LENS[(i + LENS.len() - 1) % LENS.len()];
+                }
+                let on = s.mashup.is_some();
+                let r = ui.add(pill_sized("◆ MASHUP", on, GOLD, 10.5)).on_hover_text(if on {
+                    "Mashup en cours — clic : chaque morceau retrouve toutes ses couches".to_string()
+                } else {
+                    "La voix d'un morceau sur l'instru de l'autre : tempo, tonalité et phrase calés (stems calculés au besoin) — clic droit : idées dans la bibliothèque".to_string()
+                });
+                if r.clicked() {
+                    acts.op(move |c, sh| if on { c.mashup_off() } else { c.mashup(None, None, sh) });
+                } else if r.secondary_clicked() {
+                    acts.op(|c, sh| c.mashup_ideas(None, sh));
                 }
                 if s.mixing && ui.add(pill("✕ ANNULER", true, RED)).on_hover_text("Arrête la transition en cours").clicked() {
                     acts.op(|c, _| c.mix_cancel());

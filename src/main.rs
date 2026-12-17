@@ -25,6 +25,7 @@ mod player;
 mod session;
 mod spotify;
 mod steps;
+mod remix;
 mod stems;
 mod structure;
 mod samples;
@@ -221,6 +222,52 @@ fn cmd_stems(args: &[String]) -> Result<(), String> {
     stems::separate_file(Path::new(file.ok_or(usage)?), wav.as_deref())
 }
 
+/// `platine transcris morceau.flac [--mesure 33] [--mesures 4] [--dossier sets]` : la batterie et la
+/// basse d'une phrase (par défaut le début du premier drop) écrites en set .dj.
+fn cmd_transcribe(args: &[String]) -> Result<(), String> {
+    let usage = "usage : platine transcris <fichier> [--mesure N] [--mesures 4] [--dossier <dossier>]";
+    let (mut file, mut bar, mut bars, mut dir, mut it) = (None, None, 4u32, None, args.iter());
+    while let Some(a) = it.next() {
+        let mut val = || it.next().ok_or(usage);
+        match a.as_str() {
+            "--mesure" | "--bar" => bar = Some(val()?.parse::<u32>().map_err(|_| usage)?.max(1)),
+            "--mesures" | "--bars" => bars = val()?.parse::<u32>().map_err(|_| usage)?.clamp(1, 16),
+            "--dossier" | "--out" => dir = Some(PathBuf::from(val()?)),
+            _ if file.is_none() => file = Some(PathBuf::from(a)),
+            _ => return Err(usage.into()),
+        }
+    }
+    let file = file.ok_or(usage)?;
+    let file = std::fs::canonicalize(&file).map_err(|_| format!("fichier introuvable : {}", file.display()))?;
+    let (audio, meta, _) = media::open(&file)?;
+    if !stems::cached(&file) {
+        eprintln!("stems pas encore calculés : séparation d'abord");
+        stems::separate_file(&file, None)?;
+    }
+    let st = stems::load(&file, audio.frames()).ok_or("stems illisibles")?;
+    // Sans --mesure : le premier drop (sinon le premier quart du morceau), sur une phrase.
+    let start = match bar {
+        Some(b) => (b - 1) as f64 * 4.0,
+        None => {
+            let parts = structure::analyse(&media::wave(&audio), &meta, audio.secs());
+            let drop = parts.sections.iter().find(|s| s.part == structure::Part::Drop).map(|s| s.bar);
+            let b = drop.unwrap_or((meta.beat_at(audio.secs() * 0.25) / 4.0).max(0.0) as u32);
+            (b / bars * bars) as f64 * 4.0
+        }
+    };
+    let t = remix::transcribe(&meta, &st, audio.sr, start, bars, meta.tonality());
+    let name = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+    let first_bar = (start / 4.0).round() as i64 + 1;
+    let src = remix::to_dj(&t, &remix::DjInfo { name: &name, deck: 'A', first_bar, bpm: meta.bpm, rot: 0 });
+    let dir = dir.unwrap_or_else(|| PathBuf::from("."));
+    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let out = dir.join(format!("{} (transcrit).dj", remix::file_safe(&name)));
+    std::fs::write(&out, &src).map_err(|e| format!("{} : {e}", out.display()))?;
+    println!("{src}");
+    println!("→ {} (mesures {first_bar} à {})", out.display(), first_bar + bars as i64 - 1);
+    Ok(())
+}
+
 fn cmd_analyse(args: &[String]) -> Result<(), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = args.iter().find(|a| !a.starts_with("--")).ok_or("usage : platine analyse <dossier> [--force]")?;
@@ -301,6 +348,7 @@ Platine — DJ live coding
   platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
   platine analyse <dossier> [--force]  pré-analyse tes morceaux (tempo, tonalité, gain) : rien à attendre en soirée
   platine stems <fichier> [--wav <dossier>]  sépare un morceau en voix, batterie, basse, mélodie (gardé pour le live) ; --wav les écrit en WAV
+  platine transcris <fichier> [--mesure N] [--mesures 4] [--dossier D]  batterie et basse d'une phrase (le premier drop par défaut) écrites en set .dj
   platine devices                       liste les sorties et les entrées audio
   platine midi                          liste les ports MIDI (numéro ou morceau de nom)
   platine spotify login <client-id>     connecte Platine à ton compte Spotify (titres seulement, jamais le son)
@@ -330,6 +378,7 @@ fn main() {
         Some("analyse" | "analyze") => cmd_analyse(&args[1..]),
         Some("spotify") => cmd_spotify(&args[1..]),
         Some("stems") => cmd_stems(&args[1..]),
+        Some("transcris" | "transcribe") => cmd_transcribe(&args[1..]),
         Some(p) if p.ends_with(".dj") || media::is_media(Path::new(p)) => cmd_live(&args),
         Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
     };
