@@ -58,15 +58,25 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 
 `platine live` ouvre une fenêtre de mixage avec de vrais boutons, à la souris :
 
-- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, SPOTIFY LIVE, DEMANDES et ⏺ REC ;
-- **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et zoom sur 8 temps avec la grille, les cues et les hot cues ;
+- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, DEMANDES et ⏺ REC ;
+- **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : à l'arrêt elle déplace la lecture au temps près, en lecture elle pousse ou retient le morceau (pitch bend, comme le disque ; ce n'est pas un vrai scratch) ;
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (attrape-le pour pousser, retenir ou te déplacer), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
 - **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
-- **bibliothèque** (redimensionnable) : recherche, tris, Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck ;
+- **bibliothèque** (redimensionnable), en quatre onglets :
+  - MORCEAUX : recherche, tris, Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck ;
+  - SPOTIFY : tes playlists (Importer en fait une liste Platine, Voir l'ouvre), titres likés, synchro, export de la soirée et playlist de la soirée en direct avec son QR code. Pas encore connecté : colle le Client ID de ton appli et clique Se connecter ;
+  - DEMANDES : ouvre ou ferme la page du public ; les demandes, les plus votées d'abord, avec → A / → B pour charger celle qui est dans ta bibliothèque, ✓ (jouée), × (retirée) et le QR code à montrer ;
+  - SAMPLER : les 8 pads (clic : joue, une boucle se lance et s'arrête) ; clic droit : enregistrer 1 à 8 mesures du master, corne de brume, sirène, le morceau sélectionné (coup unique ou boucle), vider ; un morceau glissé sur un pad devient son son ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
 
 Les decks d'un set `.dj` montrent ses versions et ses pistes (clic : coupe / rétablit) ; une entrée audio a son bouton FOLLOW.
+
+Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
+
+**⚙ Réglages** : dossier de musique, sorties audio (le numéro pour `--device`), casque (dosage, volume, split), gain et cues automatiques, quantize, automix, longueur des transitions MIX et des sauts, formes d'onde, apprentissage du contrôleur, moniteur MIDI, Ableton Link, page « en ce moment ».
+
+La fenêtre retient sa taille, sa position, la hauteur de la bibliothèque, l'onglet ouvert, les decks affichés, le zoom et le mode des pads (`%APPDATA%\Platine`).
 
 ### Interface du terminal (`--tui`)
 
@@ -789,7 +799,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.10.0.vsix --force
+code --install-extension platine-dj-0.11.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 

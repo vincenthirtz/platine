@@ -57,6 +57,23 @@ impl Wave {
         let sum = (e[0] + e[1] + e[2]).max(1e-9);
         Some((level.min(1.0), e.map(|x| x / sum)))
     }
+
+    /// Crête de chaque bande (basses, médiums, aigus ; 0 … 1) entre deux instants. None hors du morceau.
+    pub fn bands(&self, from: f64, to: f64) -> Option<[f32; 3]> {
+        let i0 = (from * self.rate).floor();
+        if i0 < 0.0 || i0 as usize >= self.bins.len() {
+            return None;
+        }
+        let i0 = i0 as usize;
+        let i1 = ((to * self.rate).floor() as usize).clamp(i0 + 1, self.bins.len());
+        let mut m = [0u8; 3];
+        for b in &self.bins[i0..i1] {
+            for k in 0..3 {
+                m[k] = m[k].max(b[k]);
+            }
+        }
+        Some(m.map(|x| x as f32 / 255.0))
+    }
 }
 
 /// Calcule la forme d'onde (trois bandes) d'un morceau décodé.
@@ -424,6 +441,15 @@ fn complete(m: &mut Meta, audio: &Audio) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bandes_de_la_forme_d_onde() {
+        let w = Wave { rate: 100.0, bins: vec![[255, 0, 0], [0, 128, 0], [0, 0, 51]] };
+        assert_eq!(w.bands(0.0, 0.03), Some([1.0, 128.0 / 255.0, 0.2]));
+        assert_eq!(w.bands(0.015, 0.016), Some([0.0, 128.0 / 255.0, 0.0]), "au moins une colonne");
+        assert_eq!(w.bands(0.05, 0.06), None, "après la fin");
+        assert_eq!(w.bands(-1.0, 0.0), None, "avant le début");
+    }
 
     #[test]
     fn meta_aller_retour() {

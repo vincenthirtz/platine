@@ -64,9 +64,13 @@ pub fn run(
     eframe::run_native(
         "Platine",
         opts,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             style(&cc.egui_ctx);
             symbol_font(&cc.egui_ctx);
+            let mut app = app;
+            if let Some(p) = cc.storage.and_then(|s| s.get_string(PREFS)) {
+                app.load_prefs(&p);
+            }
             Ok(Box::new(app))
         }),
     )
@@ -76,6 +80,8 @@ pub fn run(
 }
 
 fn style(ctx: &egui::Context) {
+    // Toujours sombre, même si Windows est en thème clair (en salle, l'écran ne doit pas éblouir).
+    ctx.options_mut(|o| o.theme_preference = egui::ThemePreference::Dark);
     let mut v = egui::Visuals::dark();
     v.panel_fill = BG;
     v.window_fill = PANEL;
@@ -190,12 +196,49 @@ struct Snap {
     rec: bool,
     crowd: bool,
     live_url: Option<String>,
+    live: Option<crate::spotify::LiveState>,
     link: Option<usize>,
     crates: Vec<String>,
     lib_len: usize,
     scanning: bool,
     mixing: bool,
     loop_size: f32,
+    /// Page des demandes ouverte : adresse et demandes (les plus votées d'abord).
+    requests: Option<(String, Vec<ReqSnap>)>,
+    /// Pads du sampler : nom du son (None : vide), en boucle ?
+    pads: Vec<Option<(String, bool)>>,
+    pads_on: u32,
+    pad_vol: f32,
+    spotify: bool,
+    set: Settings,
+}
+
+#[derive(Clone)]
+struct ReqSnap {
+    id: u32,
+    text: String,
+    votes: u32,
+    at: String,
+    played: bool,
+    found: Option<String>,
+}
+
+/// Réglages affichés dans la fenêtre « Réglages ».
+#[derive(Clone)]
+struct Settings {
+    music: Option<PathBuf>,
+    cue_name: Option<String>,
+    cue_mix: f32,
+    cue_vol: f32,
+    cue_split: bool,
+    autogain: bool,
+    autocue: bool,
+    quantize: bool,
+    mix_bars: f32,
+    jump_size: f32,
+    now: bool,
+    map: Option<PathBuf>,
+    automix: bool,
 }
 
 /// Une ligne de la bibliothèque.
@@ -233,6 +276,25 @@ impl Acts {
     }
 }
 
+/// Onglets sous les decks.
+#[derive(Clone, Copy, PartialEq)]
+enum Tab {
+    Tracks,
+    Spotify,
+    Requests,
+    Sampler,
+}
+
+/// Panneau Spotify : playlists lues en arrière-plan (le réseau ne bloque jamais la fenêtre).
+#[derive(Default)]
+struct SpotPanel {
+    busy: bool,
+    lists: Option<Result<Vec<(String, u64)>, String>>,
+}
+
+/// Clé des préférences de la fenêtre (taille et panneaux : gardés par eframe).
+const PREFS: &str = "platine";
+
 #[derive(Clone, Copy, PartialEq)]
 enum PadMode {
     Hot,
@@ -240,6 +302,47 @@ enum PadMode {
     Roll,
     Fx,
 }
+
+impl PadMode {
+    fn key(self) -> &'static str {
+        match self {
+            PadMode::Hot => "hot",
+            PadMode::Loop => "loop",
+            PadMode::Roll => "roll",
+            PadMode::Fx => "fx",
+        }
+    }
+    fn from_key(s: &str) -> PadMode {
+        match s {
+            "loop" => PadMode::Loop,
+            "roll" => PadMode::Roll,
+            "fx" => PadMode::Fx,
+            _ => PadMode::Hot,
+        }
+    }
+}
+
+impl Tab {
+    fn key(self) -> &'static str {
+        match self {
+            Tab::Tracks => "morceaux",
+            Tab::Spotify => "spotify",
+            Tab::Requests => "demandes",
+            Tab::Sampler => "sampler",
+        }
+    }
+    fn from_key(s: &str) -> Tab {
+        match s {
+            "spotify" => Tab::Spotify,
+            "demandes" => Tab::Requests,
+            "sampler" => Tab::Sampler,
+            _ => Tab::Tracks,
+        }
+    }
+}
+
+/// Largeurs possibles des formes d'onde défilantes (temps), molette pour passer de l'une à l'autre.
+const ZOOMS: [f32; 6] = [2.0, 4.0, 8.0, 16.0, 32.0, 64.0];
 
 struct Gui {
     ctl: Arc<Mutex<Control>>,
@@ -269,6 +372,28 @@ struct Gui {
     rolling: Option<usize>,
     /// Platine attrapée : dernier angle du pointeur.
     jog: [Option<f32>; DECKS],
+    /// Deck actif pour le clavier (Espace, 1…8, Alt+lettre…).
+    focus: usize,
+    /// Largeur des formes d'onde défilantes, en temps (commune aux deux decks : les grilles s'alignent).
+    zoom: f32,
+    /// Formes d'onde en trois couches (basses, médiums, aigus) au lieu d'une couleur mêlée.
+    bands3: bool,
+    /// Glisser sur la forme d'onde : pixels pas encore envoyés.
+    scrub: [f32; DECKS],
+    tab: Tab,
+    settings: bool,
+    help: bool,
+    spot: Arc<Mutex<SpotPanel>>,
+    spot_ok: (bool, Instant),
+    client_id: String,
+    music_edit: String,
+    /// Sampler qui enregistre : (pad 0 … 7, fin prévue).
+    sampling: Option<(usize, Instant)>,
+    /// Alt+R tenu : roll en cours depuis le clavier.
+    roll_key: bool,
+    devices: Option<Vec<String>>,
+    /// Mesures enregistrées par le sampler (menu des pads).
+    sample_bars: f32,
 }
 
 impl Gui {
@@ -302,7 +427,56 @@ impl Gui {
             overview: Default::default(),
             rolling: None,
             jog: [None; DECKS],
+            focus: 0,
+            zoom: 8.0,
+            bands3: true,
+            scrub: [0.0; DECKS],
+            tab: Tab::Tracks,
+            settings: false,
+            help: false,
+            spot: Arc::default(),
+            spot_ok: (false, Instant::now() - Duration::from_secs(10)),
+            client_id: String::new(),
+            music_edit: String::new(),
+            sampling: None,
+            roll_key: false,
+            devices: None,
+            sample_bars: 4.0,
         }
+    }
+
+    /// Préférences de la fenêtre, en texte (`clé=valeur` par ligne).
+    fn prefs(&self) -> String {
+        let pads: Vec<&str> = self.pads.iter().map(|m| m.key()).collect();
+        format!(
+            "left={}\nright={}\nzoom={}\nbands3={}\ntab={}\npads={}\n",
+            self.left,
+            self.right,
+            self.zoom,
+            self.bands3,
+            self.tab.key(),
+            pads.join(",")
+        )
+    }
+
+    fn load_prefs(&mut self, text: &str) {
+        for line in text.lines() {
+            let Some((k, v)) = line.split_once('=') else { continue };
+            match k {
+                "left" => self.left = v.parse().ok().filter(|d| [0, 2].contains(d)).unwrap_or(0),
+                "right" => self.right = v.parse().ok().filter(|d| [1, 3].contains(d)).unwrap_or(1),
+                "zoom" => self.zoom = v.parse().ok().filter(|z| ZOOMS.contains(z)).unwrap_or(8.0),
+                "bands3" => self.bands3 = v != "false",
+                "tab" => self.tab = Tab::from_key(v),
+                "pads" => {
+                    for (d, m) in v.split(',').take(DECKS).enumerate() {
+                        self.pads[d] = PadMode::from_key(m);
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.focus = self.left;
     }
 
     /// Journal et vumètres.
@@ -327,6 +501,10 @@ impl Gui {
     }
 
     fn snapshot(&mut self) -> Snap {
+        // Connexion Spotify : un fichier sur le disque, relu toutes les 2 s seulement.
+        if self.spot_ok.1.elapsed() > Duration::from_secs(2) {
+            self.spot_ok = (crate::spotify::connected(), Instant::now());
+        }
         let shared = self.shared.clone();
         let c = self.ctl.lock().unwrap();
         let playing_keys: Vec<(usize, Key)> = (0..DECKS)
@@ -394,6 +572,7 @@ impl Gui {
             has_cue: c.cue_name.is_some(),
             rec: c.rec.is_some(),
             crowd: c.crowd.is_some(),
+            live: c.spotify_live.as_ref().map(|l| l.snapshot()),
             live_url: c
                 .spotify_live
                 .as_ref()
@@ -405,6 +584,45 @@ impl Gui {
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
             loop_size: c.loop_size,
+            requests: c.crowd.as_ref().map(|srv| {
+                let reqs = srv
+                    .board
+                    .lock()
+                    .map(|b| {
+                        b.ranked()
+                            .into_iter()
+                            .map(|r| ReqSnap {
+                                id: r.id,
+                                text: r.text.clone(),
+                                votes: r.votes,
+                                at: r.at.clone(),
+                                played: r.played,
+                                found: r.found.as_ref().map(|p| p.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default();
+                (srv.url(), reqs)
+            }),
+            pads: c.pads.iter().map(|p| p.as_ref().map(|s| (s.label(), s.bars() > 0.0))).collect(),
+            pads_on: shared.pads_on.load(std::sync::atomic::Ordering::Relaxed),
+            pad_vol: c.pad_vol,
+            spotify: self.spot_ok.0,
+            set: Settings {
+                music: c.music_root.clone(),
+                cue_name: c.cue_name.clone(),
+                cue_mix: c.cue_mix,
+                cue_vol: c.cue_vol,
+                cue_split: c.cue_split,
+                autogain: c.autogain,
+                autocue: c.autocue,
+                quantize: c.quantize,
+                mix_bars: c.mix_bars,
+                jump_size: c.jump_size,
+                now: c.now.is_some(),
+                map: c.map_path.clone(),
+                automix: c.automix.is_some(),
+            },
         };
         // Bibliothèque : recalculée quand la recherche change, sinon toutes les 2 s.
         let key = (
@@ -462,6 +680,7 @@ impl eframe::App for Gui {
         self.pump();
         let snap = self.snapshot();
         let mut acts = Acts::default();
+        self.keys(&ctx, &snap, &mut acts);
         let bar = egui::Frame::new()
             .fill(PANEL)
             .inner_margin(egui::Margin::symmetric(12, 6));
@@ -502,6 +721,16 @@ impl eframe::App for Gui {
                     .inner_margin(egui::Margin::symmetric(8, 4)),
             )
             .show(ui, |ui| self.decks_and_mixer(ui, &snap, &mut acts));
+        if self.help {
+            self.help_window(&ctx);
+        }
+        if self.settings {
+            self.settings_window(&ctx, &snap, &mut acts);
+        }
+        // Sampler : fin de l'enregistrement prévue (ou le pad a reçu son son).
+        if self.sampling.is_some_and(|(_, end)| Instant::now() > end) {
+            self.sampling = None;
+        }
         // Roll relâché (bouton lâché n'importe où).
         if let Some(d) = self.rolling
             && !ctx.input(|i| i.pointer.any_down())
@@ -511,6 +740,353 @@ impl eframe::App for Gui {
         }
         self.apply(acts, &ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        storage.set_string(PREFS, self.prefs());
+    }
+}
+
+// ─── Clavier ────────────────────────────────────────────────────────────────
+
+/// Aide des raccourcis de la fenêtre (F1).
+const KEYS_HELP: [(&str, &str); 24] = [
+    ("Espace", "lecture / pause du deck actif"),
+    ("1 … 8", "hot cues du deck actif (touches du haut du clavier, AZERTY ou QWERTY)"),
+    ("Alt+← / Alt+→", "change de deck actif (cadre lumineux) ; un clic sur un deck aussi"),
+    ("Alt+P / Alt+C", "lecture / CUE"),
+    ("Alt+S / Alt+K", "SYNC / KEYLOCK"),
+    ("Alt+T", "KEY SYNC : s'accorde au morceau qui joue"),
+    ("Alt+L · Alt+, · Alt+.", "boucle (taille réglée) · ÷2 · ×2"),
+    ("Alt+R (tenu)", "roll, retour en place au lâcher"),
+    ("Alt+↑ / Alt+↓", "saut en avant / en arrière (jumpsize)"),
+    ("Alt+G", "SLIP"),
+    ("Alt+E / Alt+O", "écho / echo out"),
+    ("Alt+B / Alt+W", "brake / spinback"),
+    ("Alt+F", "effet : gate → flanger → rien"),
+    ("Alt+M", "MIX : transition vers le deck actif"),
+    ("Alt+H", "pré-écoute du deck actif au casque"),
+    ("Maj+F1 … F8", "hot cues du deck actif"),
+    ("Ctrl+F1 … F8", "pads du sampler"),
+    ("Ctrl+Maj+F1 … F8", "sampler : enregistre 4 mesures dans le pad"),
+    ("← / →  ·  Échap", "filtre master  ·  filtre au neutre"),
+    ("PgPréc / PgSuiv", "crossfader vers A / vers B ; Début / Fin : tout A / tout B"),
+    ("F3", "tap tempo"),
+    ("F6 F7 F8", "kill basses / médiums / aigus du master"),
+    ("F9 / F10", "nudge -5 / +5 ms"),
+    ("F1 · F5", "cette aide · relire le set .dj"),
+];
+
+impl Gui {
+    /// Raccourcis : ceux du mode terminal (Alt+lettre, Maj/Ctrl+F1…F8), plus Espace, 1…8 et les flèches
+    /// quand aucun champ de texte n'a la main.
+    fn keys(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
+        use egui::Key;
+        let typing = ctx.egui_wants_keyboard_input();
+        let events = ctx.input(|i| i.events.clone());
+        let d = self.focus;
+        for ev in events {
+            let egui::Event::Key { key, physical_key, pressed, repeat, modifiers: m } = ev else {
+                continue;
+            };
+            if !pressed {
+                if key == Key::R && self.roll_key {
+                    self.roll_key = false;
+                    acts.op(move |c, sh| c.roll(d, 0.0, sh));
+                }
+                continue;
+            }
+            // AltGr (Ctrl+Alt) sert à taper des caractères : jamais un raccourci.
+            let alt = m.alt && !m.ctrl;
+            if let Some(n) = fkey(key) {
+                match n {
+                    1..=8 if m.ctrl && m.shift => self.start_sample(n, 4.0, s.bpm, acts),
+                    1..=8 if m.shift => acts.op(move |c, sh| c.hot(d, n, sh)),
+                    1..=8 if m.ctrl => acts.op(move |c, _| c.pad(n)),
+                    1 => self.help = !self.help,
+                    3 => acts.op(|c, sh| c.tap(sh)),
+                    5 => acts.cmd("reload"),
+                    6..=8 => acts.op(move |c, _| c.toggle_kill(n - 6)),
+                    9 => acts.op(|c, sh| c.nudge(-5.0, sh)),
+                    10 => acts.op(|c, sh| c.nudge(5.0, sh)),
+                    _ => {}
+                }
+                continue;
+            }
+            match key {
+                Key::ArrowLeft | Key::ArrowRight if alt => {
+                    let n = if key == Key::ArrowLeft { (d + DECKS - 1) % DECKS } else { (d + 1) % DECKS };
+                    self.set_focus(n);
+                }
+                Key::ArrowUp | Key::ArrowDown if alt => {
+                    let up = key == Key::ArrowUp;
+                    acts.op(move |c, sh| {
+                        let size = c.jump_size;
+                        c.jump(d, if up { size } else { -size }, sh);
+                    });
+                }
+                Key::PageUp | Key::PageDown => {
+                    let x = ((s.xf + if key == Key::PageUp { -0.1 } else { 0.1 }) * 10.0).round() / 10.0;
+                    acts.op(move |c, _| c.set_xf(x.clamp(0.0, 1.0), 0.0));
+                }
+                _ if alt => {
+                    if repeat && key != Key::R {
+                        continue;
+                    }
+                    match key {
+                        Key::P => acts.op(move |c, sh| c.play_deck(d, sh)),
+                        Key::C => acts.op(move |c, sh| c.cue_point(d, sh)),
+                        Key::S => acts.op(move |c, sh| c.toggle_sync(d, None, sh)),
+                        Key::K => acts.op(move |c, _| c.set_keylock(d, None)),
+                        Key::T => acts.op(move |c, sh| c.key_match(d, sh)),
+                        Key::L => acts.op(move |c, sh| {
+                            let beats = c.loop_size;
+                            c.toggle_loop(d, beats, sh);
+                        }),
+                        Key::Comma => acts.op(move |c, sh| c.scale_loop(d, 0.5, sh)),
+                        Key::Period => acts.op(move |c, sh| c.scale_loop(d, 2.0, sh)),
+                        Key::G => acts.op(move |c, _| c.set_slip(d, None)),
+                        Key::E => acts.op(move |c, _| c.toggle_echo(d)),
+                        Key::O => acts.op(move |c, sh| c.echo_out(d, sh)),
+                        Key::B => acts.op(move |c, sh| c.brake(d, 2.0, sh)),
+                        Key::W => acts.op(move |c, sh| c.spinback(d, 1.0, sh)),
+                        Key::F => acts.op(move |c, _| c.cycle_fx(d)),
+                        Key::M => acts.op(move |c, sh| mix_into(c, d, sh)),
+                        Key::H => {
+                            let letter = deck_letter(d).to_ascii_lowercase().to_string();
+                            acts.op(move |c, _| c.cue(&letter));
+                        }
+                        Key::R if !self.roll_key => {
+                            self.roll_key = true;
+                            acts.op(move |c, sh| {
+                                let b = c.roll_size;
+                                c.roll(d, b, sh);
+                            });
+                        }
+                        _ => {}
+                    }
+                }
+                // Le reste : seulement quand on ne tape pas une commande ou une recherche.
+                _ if typing || m.ctrl || m.alt || repeat => {}
+                Key::Space => acts.op(move |c, sh| c.play_deck(d, sh)),
+                Key::ArrowLeft | Key::ArrowRight => {
+                    let step = if key == Key::ArrowLeft { -0.05 } else { 0.05 };
+                    acts.op(move |c, _| {
+                        let f = ((c.filter + step) * 20.0).round() / 20.0;
+                        c.set_filter(f.clamp(-1.0, 1.0));
+                    });
+                }
+                Key::Escape => acts.op(|c, _| c.set_filter(0.0)),
+                Key::Home => acts.op(|c, _| c.set_xf(0.0, 0.0)),
+                Key::End => acts.op(|c, _| c.set_xf(1.0, 0.0)),
+                _ => {
+                    if let Some(n) = physical_key.and_then(digit) {
+                        acts.op(move |c, sh| c.hot(d, n, sh));
+                    }
+                }
+            }
+        }
+    }
+
+    /// Deck actif ; s'il n'est pas affiché, il prend la place de son voisin (A/C à gauche, B/D à droite).
+    fn set_focus(&mut self, d: usize) {
+        self.focus = d;
+        if d.is_multiple_of(2) {
+            self.left = d;
+        } else {
+            self.right = d;
+        }
+    }
+
+    fn help_window(&mut self, ctx: &egui::Context) {
+        let mut open = self.help;
+        egui::Window::new("Raccourcis clavier")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(ctx.content_rect().center() - Vec2::new(260.0, 260.0))
+            .show(ctx, |ui| {
+                ui.label(RichText::new(format!("Deck actif : {} — un clic sur un deck le rend actif.", deck_letter(self.focus))).color(DECK[self.focus]));
+                ui.add_space(4.0);
+                egui::Grid::new("raccourcis").striped(true).spacing([18.0, 4.0]).show(ui, |ui| {
+                    for (k, what) in KEYS_HELP {
+                        ui.label(RichText::new(k).monospace().strong());
+                        ui.label(what);
+                        ui.end_row();
+                    }
+                });
+                ui.add_space(4.0);
+                ui.label(RichText::new("Les raccourcis Alt et F marchent même pendant la saisie d'une commande.").small().color(DIM));
+            });
+        self.help = open;
+    }
+}
+
+// ─── Réglages ───────────────────────────────────────────────────────────────
+
+impl Gui {
+    fn settings_window(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
+        let set = &s.set;
+        let mut open = self.settings;
+        egui::Window::new("Réglages")
+            .open(&mut open)
+            .collapsible(false)
+            .default_width(520.0)
+            .default_pos(ctx.content_rect().center() - Vec2::new(260.0, 300.0))
+            .show(ctx, |ui| {
+                egui::ScrollArea::vertical().max_height(ctx.content_rect().height() - 160.0).show(ui, |ui| {
+                    section(ui, "Musique");
+                    let shown = set.music.as_ref().map(|p| p.display().to_string().trim_start_matches(r"\\?\").to_string());
+                    ui.label(RichText::new(shown.unwrap_or_else(|| "aucun dossier choisi".into())).monospace());
+                    ui.horizontal(|ui| {
+                        ui.add(egui::TextEdit::singleline(&mut self.music_edit).hint_text("D:\\mix").desired_width(300.0));
+                        if ui.add_enabled(!self.music_edit.trim().is_empty(), egui::Button::new("Changer de dossier")).clicked() {
+                            acts.cmd(format!("music {}", self.music_edit.trim()));
+                            self.music_edit.clear();
+                        }
+                    });
+                    ui.label(RichText::new("Gardé pour les prochaines fois ; la bibliothèque est relue aussitôt.").small().color(DIM));
+
+                    section(ui, "Sortie audio");
+                    let devices = self.devices.get_or_insert_with(output_devices);
+                    for (i, name) in devices.iter().enumerate() {
+                        ui.label(RichText::new(format!("{i} : {name}")).monospace());
+                    }
+                    ui.label(RichText::new("La sortie se choisit au lancement : `platine live set.dj --device N` (sinon celle par défaut de Windows).").small().color(DIM));
+
+                    section(ui, "Casque (pré-écoute)");
+                    match &set.cue_name {
+                        Some(name) => {
+                            ui.label(format!("sortie casque : {name}"));
+                            let mut mix = set.cue_mix;
+                            if ui.add(egui::Slider::new(&mut mix, 0.0..=1.0).text("dosage (0 : pré-écoute, 1 : master)")).changed() {
+                                acts.op(move |c, _| c.set_cue_mix(Some(mix), false, true));
+                            }
+                            let mut vol = set.cue_vol;
+                            if ui.add(egui::Slider::new(&mut vol, 0.0..=1.5).text("volume du casque")).changed() {
+                                acts.op(move |c, _| c.set_cue_vol(vol, true));
+                            }
+                            let mut split = set.cue_split;
+                            if ui.checkbox(&mut split, "split : pré-écoute à gauche, master à droite").changed() {
+                                acts.op(move |c, _| c.set_cue_mix(None, split, true));
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("Pas de casque : lance avec `--cue <sortie>` (le nom d'une sortie ci-dessus, ex. --cue Casque).").color(DIM));
+                        }
+                    }
+
+                    section(ui, "Mix");
+                    let mut v = set.autogain;
+                    if ui.checkbox(&mut v, "gain automatique : tous les morceaux au même niveau").changed() {
+                        acts.cmd(format!("autogain {}", on_off(v)));
+                    }
+                    let mut v = set.autocue;
+                    if ui.checkbox(&mut v, "cues automatiques au chargement (un par section)").changed() {
+                        acts.cmd(format!("autocue {}", on_off(v)));
+                    }
+                    let mut v = set.quantize;
+                    if ui.checkbox(&mut v, "quantize : cues posés sur le temps le plus proche").changed() {
+                        acts.cmd(format!("quantize {}", on_off(v)));
+                    }
+                    let mut v = set.automix;
+                    if ui.checkbox(&mut v, "automix : enchaîne seul (suggestions) pendant une pause").changed() {
+                        acts.cmd(format!("automix {}", on_off(v)));
+                    }
+                    ui.horizontal(|ui| {
+                        ui.label("transition MIX :");
+                        for bars in [4.0, 8.0, 16.0, 32.0] {
+                            if ui.add(pill(&format!("{bars} mes."), set.mix_bars == bars, ORANGE)).clicked() {
+                                acts.cmd(format!("mixbars {bars}"));
+                            }
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        ui.label("saut (◀◀ ▶▶, Alt+↑/↓) :");
+                        for beats in [4.0, 8.0, 16.0, 32.0, 64.0] {
+                            if ui.add(pill(&format!("{beats} t"), set.jump_size == beats, BLUE)).clicked() {
+                                acts.cmd(format!("jumpsize {beats}"));
+                            }
+                        }
+                    });
+
+                    section(ui, "Formes d'onde");
+                    ui.checkbox(&mut self.bands3, "trois couches : basses (rouge), médiums (ambre), aigus (bleu)");
+                    ui.label(RichText::new("Molette sur une forme d'onde : zoom (les deux decks gardent la même échelle, les grilles s'alignent).").small().color(DIM));
+
+                    section(ui, "Contrôleur et partage");
+                    ui.label(match &set.map {
+                        Some(p) => format!("affectations : {}", p.display()),
+                        None => "pas de fichier d'affectations (controleur.map)".into(),
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.button("Apprendre mon contrôleur").on_hover_text("Bouton par bouton, suivi dans le journal (learn)").clicked() {
+                            acts.cmd("learn");
+                        }
+                        if ui.button("Moniteur MIDI").clicked() {
+                            acts.cmd("midi monitor");
+                        }
+                    });
+                    let mut v = s.link.is_some();
+                    if ui.checkbox(&mut v, "Ableton Link (Rekordbox, Traktor, Serato, Ableton… sur le même réseau)").changed() {
+                        acts.cmd(if v { "link" } else { "link off" });
+                    }
+                    let mut v = set.now;
+                    if ui.checkbox(&mut v, "page « en ce moment » pour OBS ou un écran (sur ce PC)").changed() {
+                        acts.cmd(if v { "now on" } else { "now off" });
+                    }
+                });
+            });
+        self.settings = open;
+    }
+}
+
+fn section(ui: &mut Ui, title: &str) {
+    ui.add_space(8.0);
+    ui.label(RichText::new(title.to_uppercase()).small().strong().color(DECK[0]));
+    ui.separator();
+}
+
+fn on_off(v: bool) -> &'static str {
+    if v { "on" } else { "off" }
+}
+
+/// Noms des sorties audio, dans l'ordre de `--device N`.
+fn output_devices() -> Vec<String> {
+    use cpal::traits::{DeviceTrait, HostTrait};
+    let host = cpal::default_host();
+    let default = host.default_output_device().and_then(|d| d.description().ok()).map(|d| d.to_string());
+    host.output_devices()
+        .map(|it| {
+            it.map(|d| {
+                let name = d.description().map(|d| d.to_string()).unwrap_or_else(|_| "?".into());
+                if Some(&name) == default.as_ref() { format!("{name}  (par défaut)") } else { name }
+            })
+            .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// F1 … F12 → 1 … 12.
+fn fkey(k: egui::Key) -> Option<usize> {
+    use egui::Key::*;
+    [F1, F2, F3, F4, F5, F6, F7, F8, F9, F10, F11, F12].iter().position(|f| *f == k).map(|i| i + 1)
+}
+
+/// Touches 1 … 8 du haut du clavier (position physique : marche aussi en AZERTY, sans Maj).
+fn digit(k: egui::Key) -> Option<usize> {
+    use egui::Key::*;
+    [Num1, Num2, Num3, Num4, Num5, Num6, Num7, Num8].iter().position(|n| *n == k).map(|i| i + 1)
+}
+
+/// MIX / Alt+M : transition vers `d` depuis le deck qui joue.
+fn mix_into(c: &mut Control, d: usize, sh: &Shared) {
+    match c.mix_target(sh).map(|(f, _)| f).filter(|f| *f != d) {
+        Some(from) => {
+            let bars = c.mix_bars;
+            c.mix(from, d, bars, sh);
+        }
+        None => say("  MIX : lance d'abord un morceau sur un autre deck"),
     }
 }
 
@@ -600,6 +1176,12 @@ impl Gui {
                         "spotify live"
                     });
                 }
+                if ui.add(pill("?", self.help, DIM)).on_hover_text("Raccourcis clavier (F1)").clicked() {
+                    self.help = !self.help;
+                }
+                if ui.add(pill("⚙ RÉGLAGES", self.settings, DIM)).clicked() {
+                    self.settings = !self.settings;
+                }
                 if ui.add(pill("BILAN", false, DIM)).clicked() {
                     acts.cmd("bilan");
                 }
@@ -681,7 +1263,8 @@ impl Gui {
         let over = Rect::from_min_size(inner.min, Vec2::new(inner.width(), 18.0));
         let zoom = Rect::from_min_max(Pos2::new(inner.left(), over.bottom() + 4.0), inner.max);
         self.draw_overview(&p, over, d, t, w, ds.view.secs);
-        draw_zoom(&p, zoom, t, w, ds);
+        draw_zoom(&p, zoom, t, w, ds, self.zoom, self.bands3);
+        p.text(zoom.right_top() + Vec2::new(-6.0, 3.0), Align2::RIGHT_TOP, format!("{} temps", self.zoom), FontId::proportional(10.0), DIM);
         // Clic sur l'aperçu : on y va.
         let resp = ui.interact(over, ui.scope_id().with(("apercu", d)), Sense::click());
         if let Some(pos) = resp.interact_pointer_pos()
@@ -691,8 +1274,39 @@ impl Gui {
             let secs = ((pos.x - over.left()) / over.width()).clamp(0.0, 1.0) as f64 * t.secs;
             acts.op(move |c, _| c.deck_cmd(d, DeckOp::Seek(secs)));
         }
-        let zr = ui.interact(zoom, ui.scope_id().with(("zoom", d)), Sense::hover());
+        let zr = ui.interact(zoom, ui.scope_id().with(("zoom", d)), Sense::click_and_drag());
         drop_track(&zr, d, acts);
+        // Molette : zoom commun aux deux decks.
+        if zr.hovered() {
+            let wheel: f32 = ui.input(|i| i.events.iter().filter_map(|e| if let egui::Event::MouseWheel { delta, .. } = e { Some(delta.y) } else { None }).sum());
+            if wheel != 0.0 {
+                let i = ZOOMS.iter().position(|z| *z == self.zoom).unwrap_or(2);
+                let i = if wheel > 0.0 { i.saturating_sub(1) } else { (i + 1).min(ZOOMS.len() - 1) };
+                self.zoom = ZOOMS[i];
+            }
+        }
+        // Glisser la forme d'onde : à l'arrêt, on se déplace au temps près ; en lecture, on pousse ou retient.
+        if zr.drag_started() {
+            self.scrub[d] = 0.0;
+            self.focus = d;
+        }
+        if zr.dragged() && t.secs > 0.0 {
+            let dx = zr.drag_delta().x;
+            let spp = self.zoom as f64 * 60.0 / t.meta.bpm.max(1.0) / zoom.width() as f64;
+            if ds.view.playing {
+                self.scrub[d] -= dx;
+                let steps = (self.scrub[d] / 4.0).trunc();
+                if steps != 0.0 {
+                    self.scrub[d] -= steps * 4.0;
+                    let steps = steps as i32;
+                    acts.op(move |c, sh| c.jog(d, steps, sh));
+                }
+            } else if dx != 0.0 {
+                let to = (ds.view.secs - dx as f64 * spp).clamp(0.0, t.secs);
+                acts.op(move |c, _| c.deck_cmd(d, DeckOp::Seek(to)));
+            }
+        }
+        zr.on_hover_text("Glisse : à l'arrêt, déplace la lecture ; en lecture, pousse ou retient · molette : zoom");
     }
 
     fn draw_overview(
@@ -789,20 +1403,26 @@ fn band(level: f32, mix: [f32; 3]) -> Color32 {
 }
 
 /// Forme d'onde défilante : 8 temps autour de la tête de lecture, grille, cues et sections.
-fn draw_zoom(p: &egui::Painter, r: Rect, t: &TrackSnap, w: &Wave, ds: &DeckSnap) {
+/// `beats` : largeur en temps du morceau (les deux decks à la même échelle : calés, leurs grilles coïncident).
+/// `bands3` : basses, médiums et aigus en trois couches superposées.
+fn draw_zoom(p: &egui::Painter, r: Rect, t: &TrackSnap, w: &Wave, ds: &DeckSnap, beats: f32, bands3: bool) {
     let spb = 60.0 / t.meta.bpm.max(1.0);
-    let win = 8.0 * spb;
+    let win = beats as f64 * spb;
     let from = ds.view.secs - win / 2.0;
     let x_of = |secs: f64| r.left() + ((secs - from) / win) as f32 * r.width();
     // Grille : temps en gris, premier temps de chaque mesure plus clair, débuts de section en couleur.
     let b0 = ((from - t.meta.first_beat) / spb).ceil() as i64;
-    for b in b0..b0 + 10 {
+    for b in b0..b0 + beats as i64 + 2 {
         let secs = t.meta.first_beat + b as f64 * spb;
         let x = x_of(secs);
         if x < r.left() || x > r.right() {
             continue;
         }
         let bar_start = b.rem_euclid(4) == 0;
+        // De loin, seulement les mesures.
+        if beats >= 32.0 && !bar_start {
+            continue;
+        }
         let section = if bar_start {
             t.parts.as_ref().and_then(|s| s.starts((b / 4) as u32))
         } else {
@@ -834,6 +1454,20 @@ fn draw_zoom(p: &egui::Painter, r: Rect, t: &TrackSnap, w: &Wave, ds: &DeckSnap)
     for c in 0..cols {
         let t0 = from + win * c as f64 / cols as f64;
         let t1 = from + win * (c + 1) as f64 / cols as f64;
+        let x0 = r.left() + c as f32 * 2.0;
+        let played = t1 < ds.view.secs;
+        if bands3 {
+            if let Some([lo, mi, hi]) = w.bands(t0, t1) {
+                // Basses en dessous (larges), médiums puis aigus par-dessus, plus fins.
+                for (v, scale, rgb) in [(lo, 0.46, [235, 64, 52]), (mi, 0.36, [255, 176, 48]), (hi, 0.26, [130, 205, 255])] {
+                    let hh = (v * r.height() * scale).max(0.4);
+                    let col = Color32::from_rgb(rgb[0], rgb[1], rgb[2]);
+                    let col = if played { col.gamma_multiply(0.5) } else { col };
+                    p.rect_filled(Rect::from_min_max(Pos2::new(x0, mid - hh), Pos2::new(x0 + 1.6, mid + hh)), CornerRadius::ZERO, col);
+                }
+            }
+            continue;
+        }
         if let Some((lv, mix)) = w.span(t0, t1) {
             let hh = (lv * r.height() * 0.46).max(0.5);
             let col = band(lv, mix);
@@ -939,7 +1573,9 @@ impl Gui {
 
     fn deck(&mut self, ui: &mut Ui, d: usize, s: &Snap, acts: &mut Acts) {
         let ds = &s.decks[d];
-        let frame = panel_frame().stroke(Stroke::new(1.0, DECK[d].gamma_multiply(0.35)));
+        // Deck actif (clavier) : cadre lumineux.
+        let stroke = if d == self.focus { Stroke::new(2.0, DECK[d].gamma_multiply(0.9)) } else { Stroke::new(1.0, DECK[d].gamma_multiply(0.3)) };
+        let frame = panel_frame().stroke(stroke);
         let resp = frame
             .show(ui, |ui| {
                 ui.set_min_size(ui.available_size());
@@ -972,11 +1608,7 @@ impl Gui {
                                 .on_hover_text("Deck affiché de ce côté")
                                 .clicked()
                             {
-                                if d.is_multiple_of(2) {
-                                    self.left = o;
-                                } else {
-                                    self.right = o;
-                                }
+                                self.set_focus(o);
                             }
                         }
                     });
@@ -1008,6 +1640,9 @@ impl Gui {
             .response;
         let zone = ui.interact(resp.rect, ui.scope_id().with(("deck", d)), Sense::hover());
         drop_track(&zone, d, acts);
+        if ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| resp.rect.contains(p))) {
+            self.focus = d;
+        }
     }
 
     fn track_deck(
@@ -1128,15 +1763,7 @@ impl Gui {
                         .on_hover_text("Transition automatique vers ce deck depuis celui qui joue")
                         .clicked()
                     {
-                        acts.op(move |c, sh| {
-                            match c.mix_target(sh).map(|(f, _)| f).filter(|f| *f != d) {
-                                Some(from) => {
-                                    let bars = c.mix_bars;
-                                    c.mix(from, d, bars, sh);
-                                }
-                                None => say("  MIX : lance d'abord un morceau sur un autre deck"),
-                            }
-                        });
+                        acts.op(move |c, sh| mix_into(c, d, sh));
                     }
                 });
             });
@@ -1508,8 +2135,32 @@ impl Gui {
     // ─── Bibliothèque ───────────────────────────────────────────────────────
 
     fn library(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        // Le panneau garde sa hauteur d'un onglet à l'autre (sinon il se rétrécit au contenu).
+        ui.set_min_height(ui.available_height());
+        match self.tab {
+            Tab::Tracks => self.tracks_tab(ui, s, acts),
+            Tab::Spotify => self.spotify_tab(ui, s, acts),
+            Tab::Requests => self.requests_tab(ui, s, acts),
+            Tab::Sampler => self.sampler_tab(ui, s, acts),
+        }
+    }
+
+    /// Onglets, en tête de chaque panneau.
+    fn tabs(&mut self, ui: &mut Ui, s: &Snap) {
+        let waiting = s.requests.as_ref().map_or(0, |(_, r)| r.iter().filter(|r| !r.played).count());
+        let req = if waiting > 0 { format!("DEMANDES ({waiting})") } else { "DEMANDES".into() };
+        let sampler = if self.sampling.is_some() { "SAMPLER ●".to_string() } else { "SAMPLER".into() };
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE)] {
+            if ui.add(pill(&label, self.tab == tab, color)).clicked() {
+                self.tab = tab;
+            }
+        }
+        ui.add_space(8.0);
+    }
+
+    fn tracks_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("BIBLIOTHÈQUE").strong().color(DIM));
+            self.tabs(ui, s);
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("🔍 titre, artiste, dossier…  (@liste)")
@@ -1805,6 +2456,337 @@ impl Gui {
                 resp.request_focus();
             }
         });
+    }
+}
+
+// ─── Spotify, demandes du public, sampler ──────────────────────────────────
+
+impl Gui {
+    fn spotify_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        let (busy, fetched) = {
+            let p = self.spot.lock().unwrap();
+            (p.busy, p.lists.is_some())
+        };
+        // Premier passage sur l'onglet : on lit les playlists.
+        if s.spotify && !busy && !fetched {
+            self.fetch_playlists();
+        }
+        ui.horizontal(|ui| {
+            self.tabs(ui, s);
+            if s.spotify {
+                if ui.add_enabled(!busy, egui::Button::new(if busy { "lecture…" } else { "↻ Mes playlists" })).clicked() {
+                    self.fetch_playlists();
+                }
+                if ui.button("♥ Titres likés → liste").on_hover_text("Tes titres likés deviennent la liste « Titres likés », associée à tes fichiers").clicked() {
+                    acts.cmd("spotify import likes");
+                }
+                if ui.button("⟲ Synchroniser").on_hover_text("Réimporte les playlists modifiées sur Spotify, et cherche à nouveau les manquants").clicked() {
+                    acts.cmd("spotify sync");
+                }
+                if ui.button("Exporter la soirée").on_hover_text("Les morceaux joués ce soir → une playlist Spotify privée").clicked() {
+                    acts.cmd("spotify export");
+                }
+            }
+        });
+        if !s.spotify {
+            self.spotify_login(ui);
+            return;
+        }
+        let h = ui.available_height();
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - 300.0).max(300.0);
+            ui.allocate_ui(Vec2::new(w, h), |ui| {
+                let lists = self.spot.lock().unwrap().lists.clone();
+                match lists {
+                    None => {
+                        ui.label(RichText::new("lecture de tes playlists…").color(DIM));
+                    }
+                    Some(Err(e)) => {
+                        ui.label(RichText::new(format!("✗ {e}")).color(RED));
+                    }
+                    Some(Ok(pls)) => {
+                        egui::ScrollArea::vertical().id_salt("playlists").auto_shrink([false; 2]).show(ui, |ui| {
+                            for (i, (name, count)) in pls.iter().enumerate() {
+                                let crate_name = crate::spotify::safe_name(name);
+                                let imported = s.crates.contains(&crate_name);
+                                ui.horizontal(|ui| {
+                                    cell(ui, 34.0, 20.0, true, RichText::new(format!("{}.", i + 1)).monospace().color(DIM));
+                                    cell(ui, (w - 290.0).max(120.0), 20.0, false, RichText::new(name).color(if imported { GREEN } else { TEXT }));
+                                    cell(ui, 90.0, 20.0, true, RichText::new(format!("{count} morceaux")).small().color(DIM));
+                                    let label = if imported { "Réimporter" } else { "Importer" };
+                                    if ui.small_button(label).on_hover_text("En faire une liste Platine, associée à tes fichiers (les manquants sont notés à côté)").clicked() {
+                                        acts.cmd(format!("spotify import {}", i + 1));
+                                    }
+                                    if imported && ui.small_button("Voir").clicked() {
+                                        self.query = format!("@{crate_name}");
+                                        self.tab = Tab::Tracks;
+                                    }
+                                });
+                            }
+                        });
+                    }
+                }
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.label(RichText::new("PLAYLIST DE LA SOIRÉE").small().strong().color(GREEN));
+                match &s.live {
+                    Some(l) if l.error.is_none() => {
+                        if l.url.is_empty() {
+                            ui.label("création en cours…");
+                        } else {
+                            ui.label(format!("{} · {} morceau(x) ajouté(s)", if l.public { "publique" } else { "privée" }, l.added));
+                            ui.hyperlink_to("ouvrir sur Spotify", &l.url);
+                            if !l.missing.is_empty() {
+                                ui.label(RichText::new(format!("introuvables : {}", l.missing.len())).small().color(ORANGE)).on_hover_text(l.missing.join("\n"));
+                            }
+                            if l.public {
+                                qr_code(ui, &l.url, (h - 90.0).clamp(60.0, 150.0));
+                            }
+                        }
+                        if ui.small_button("Arrêter").clicked() {
+                            acts.cmd("spotify live off");
+                        }
+                    }
+                    other => {
+                        if let Some(Some(e)) = other.as_ref().map(|l| l.error.as_ref()) {
+                            ui.label(RichText::new(format!("✗ {e}")).color(RED));
+                        }
+                        ui.label(RichText::new("Remplie à chaque morceau joué (après 30 s dans la salle).").small().color(DIM));
+                        if ui.button("Lancer (publique, QR code)").on_hover_text("Visible sur ton profil : le public peut la suivre").clicked() {
+                            acts.cmd("spotify live");
+                        }
+                        if ui.button("Lancer (privée)").clicked() {
+                            acts.cmd("spotify live prive");
+                        }
+                    }
+                }
+            });
+        });
+    }
+
+    fn fetch_playlists(&mut self) {
+        let spot = self.spot.clone();
+        spot.lock().unwrap().busy = true;
+        std::thread::spawn(move || {
+            let r = crate::spotify::Session::open()
+                .and_then(|mut s| s.playlists())
+                .map(|v| v.into_iter().map(|p| (p.name, p.count)).collect());
+            let mut p = spot.lock().unwrap();
+            p.busy = false;
+            p.lists = Some(r);
+        });
+    }
+
+    /// Pas encore connecté : la marche à suivre, et la connexion depuis la fenêtre.
+    fn spotify_login(&mut self, ui: &mut Ui) {
+        ui.add_space(6.0);
+        ui.label("Spotify n'est pas connecté. Platine lit tes playlists et tes titres likés (pas le son) pour en faire des listes de tes fichiers.");
+        ui.horizontal(|ui| {
+            ui.label("1. Crée une appli (Web API) sur");
+            ui.hyperlink_to("developer.spotify.com/dashboard", "https://developer.spotify.com/dashboard");
+            ui.label("avec l'adresse de retour");
+            ui.label(RichText::new("http://127.0.0.1:8888/callback").monospace());
+        });
+        ui.horizontal(|ui| {
+            ui.label("2. Colle son Client ID :");
+            ui.add(egui::TextEdit::singleline(&mut self.client_id).desired_width(300.0).font(egui::TextStyle::Monospace));
+            let busy = self.spot.lock().unwrap().busy;
+            if ui.add_enabled(!busy && self.client_id.trim().len() >= 16, egui::Button::new(if busy { "dans le navigateur…" } else { "Se connecter" })).clicked() {
+                let (id, spot) = (self.client_id.trim().to_string(), self.spot.clone());
+                spot.lock().unwrap().busy = true;
+                std::thread::spawn(move || {
+                    match crate::spotify::login(&id) {
+                        Ok(who) => say(format!("  ✓ connecté à Spotify : {who}")),
+                        Err(e) => say(format!("  ✗ Spotify : {e}")),
+                    }
+                    let mut p = spot.lock().unwrap();
+                    p.busy = false;
+                    p.lists = None;
+                });
+            }
+        });
+        ui.label(RichText::new("Le navigateur s'ouvre pour autoriser l'accès ; seul un jeton est gardé sur ce PC (jamais de mot de passe ni de secret).").small().color(DIM));
+    }
+
+    fn requests_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        ui.horizontal(|ui| {
+            self.tabs(ui, s);
+            match &s.requests {
+                Some((url, reqs)) => {
+                    ui.hyperlink_to(url, url);
+                    if ui.button("Fermer la page").clicked() {
+                        acts.cmd("demandes off");
+                    }
+                    if !reqs.is_empty() && ui.button("Tout effacer").clicked() {
+                        acts.cmd("demandes clear");
+                    }
+                }
+                None => {
+                    if ui.button("Ouvrir la page des demandes").on_hover_text("Les invités du même Wi-Fi scannent un QR code, proposent un morceau et votent").clicked() {
+                        acts.cmd("demandes on");
+                    }
+                }
+            }
+        });
+        let Some((url, reqs)) = &s.requests else {
+            ui.add_space(6.0);
+            ui.label(RichText::new("Page sur le réseau local seulement. À la première ouverture, le pare-feu de Windows peut demander d'autoriser Platine.").color(DIM));
+            return;
+        };
+        let h = ui.available_height();
+        let (left, right) = (self.left, self.right);
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - h - 20.0).max(300.0);
+            ui.allocate_ui(Vec2::new(w, h), |ui| {
+                if reqs.is_empty() {
+                    ui.label(RichText::new("Aucune demande pour l'instant.").color(DIM));
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("demandes").auto_shrink([false; 2]).show(ui, |ui| {
+                    for r in reqs {
+                        ui.horizontal(|ui| {
+                            cell(ui, 40.0, 20.0, false, RichText::new(format!("#{}", r.id)).monospace().color(DIM));
+                            cell(ui, 46.0, 20.0, false, RichText::new(format!("♥ {}", r.votes)).color(VIOLET));
+                            cell(ui, 44.0, 20.0, false, RichText::new(&r.at).small().color(DIM));
+                            let text = RichText::new(&r.text).color(if r.played { DIM } else { TEXT });
+                            cell(ui, (w - 470.0).max(120.0), 20.0, false, if r.played { text.strikethrough() } else { text });
+                            let found = match (&r.found, r.played) {
+                                (_, true) => RichText::new("✓ jouée").color(GREEN),
+                                (Some(f), _) => RichText::new(format!("→ {f}")).color(DECK[0]),
+                                (None, _) => RichText::new("pas dans ta bibliothèque").color(DIM),
+                            };
+                            cell(ui, 160.0, 20.0, false, found.small());
+                            let can = r.found.is_some() && !r.played;
+                            for d in [left, right] {
+                                if ui.add_enabled(can, egui::Button::new(RichText::new(format!("→ {}", deck_letter(d))).color(DECK[d])).small()).on_hover_text(format!("Charger sur le deck {}", deck_letter(d))).clicked() {
+                                    acts.cmd(format!("demandes load {} {}", deck_letter(d).to_ascii_lowercase(), r.id));
+                                }
+                            }
+                            if !r.played && ui.small_button("✓").on_hover_text("Marquer jouée").clicked() {
+                                acts.cmd(format!("demandes ok {}", r.id));
+                            }
+                            if ui.small_button("×").on_hover_text("Retirer de la page").clicked() {
+                                acts.cmd(format!("demandes del {}", r.id));
+                            }
+                        });
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                qr_code(ui, url, (h - 30.0).clamp(60.0, 170.0));
+                ui.label(RichText::new("à montrer au public").small().color(DIM));
+            });
+        });
+    }
+
+    fn sampler_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        ui.horizontal(|ui| {
+            self.tabs(ui, s);
+            ui.label(RichText::new("volume").color(DIM));
+            let mut vol = s.pad_vol;
+            if ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).show_value(false)).changed() {
+                acts.op(move |c, _| c.set_pad_vol(vol));
+            }
+            ui.add_space(12.0);
+            ui.label(RichText::new("enregistrer").color(DIM));
+            for bars in [1.0, 2.0, 4.0, 8.0] {
+                if ui.add(pill(&format!("{bars} mes."), self.sample_bars == bars, RED)).on_hover_text("Longueur enregistrée par « ● Enregistrer » (clic droit sur un pad)").clicked() {
+                    self.sample_bars = bars;
+                }
+            }
+        });
+        let gap = 8.0;
+        let h = (ui.available_height() - 24.0).max(40.0);
+        let w = ((ui.available_width() - gap * 7.0) / 8.0).max(60.0);
+        let selected = self.selected.clone();
+        ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for i in 0..crate::pads::PADS {
+                let n = i + 1;
+                let on = s.pads_on & (1 << i) != 0;
+                let recording = self.sampling.is_some_and(|(p, _)| p == i);
+                let (label, color) = match (&s.pads[i], recording) {
+                    (_, true) => (format!("{n}\n● REC"), RED),
+                    (Some((name, looped)), _) => (format!("{n}{}\n{name}", if *looped { "  ⟲" } else { "" }), if *looped { TEAL } else { ORANGE }),
+                    (None, _) => (format!("{n}\nvide"), PAD_OFF),
+                };
+                let r = pad_button(ui, Vec2::new(w, h), &label, if on || recording { color } else { color.gamma_multiply(0.45) }, on || recording);
+                if r.clicked() {
+                    acts.op(move |c, _| c.pad(n));
+                }
+                // Un morceau lâché sur un pad : le son du pad.
+                if let Some(path) = r.dnd_release_payload::<PathBuf>() {
+                    let path = (*path).clone();
+                    acts.op(move |c, _| c.set_pad(n, Some(crate::pads::Source::File(path))));
+                }
+                let bars = self.sample_bars;
+                let bpm = s.bpm;
+                let mut sample = false;
+                r.context_menu(|ui| {
+                    if ui.button(format!("● Enregistrer {bars} mesure(s) du master ici")).clicked() {
+                        sample = true;
+                        ui.close();
+                    }
+                    ui.separator();
+                    if ui.button("Corne de brume").clicked() {
+                        acts.op(move |c, _| c.set_pad(n, Some(crate::pads::Source::Airhorn)));
+                        ui.close();
+                    }
+                    if ui.button("Sirène").clicked() {
+                        acts.op(move |c, _| c.set_pad(n, Some(crate::pads::Source::Siren)));
+                        ui.close();
+                    }
+                    if let Some(path) = &selected {
+                        let name = path.file_stem().unwrap_or_default().to_string_lossy().into_owned();
+                        let p = path.clone();
+                        if ui.button(format!("« {name} » (coup unique)")).clicked() {
+                            acts.op(move |c, _| c.set_pad(n, Some(crate::pads::Source::File(p))));
+                            ui.close();
+                        }
+                        let p = path.clone();
+                        if ui.button(format!("« {name} » en boucle de 4 mesures")).clicked() {
+                            acts.op(move |c, _| c.set_pad(n, Some(crate::pads::Source::Loop { path: p, bars: 4 })));
+                            ui.close();
+                        }
+                    }
+                    if s.pads[i].is_some() && ui.button("Vider").clicked() {
+                        acts.op(move |c, _| c.set_pad(n, None));
+                        ui.close();
+                    }
+                });
+                if sample {
+                    self.start_sample(n, bars, bpm, acts);
+                }
+                r.on_hover_text("Clic : joue (une boucle : lance / arrête) · clic droit : choisir le son ou enregistrer · glisse un morceau dessus");
+            }
+        });
+        ui.label(RichText::new("Les boucles (⟲) jouent calées sur le tempo ; « Enregistrer » capte ce qui sort, à partir de la mesure suivante. Ctrl+F1…F8 : jouer · Ctrl+Maj+F1…F8 : enregistrer 4 mesures.").small().color(DIM));
+    }
+
+    /// Sampler : enregistre `bars` mesures du master dans le pad `n` (1 … 8) ; le pad clignote jusqu'à la fin.
+    fn start_sample(&mut self, n: usize, bars: f32, bpm: f32, acts: &mut Acts) {
+        let bar = 240.0 / bpm.max(20.0) as f64;
+        self.sampling = Some((n - 1, Instant::now() + Duration::from_secs_f64(bar * (bars as f64 + 1.0) + 0.5)));
+        acts.op(move |c, sh| c.sample(n, bars, sh));
+    }
+}
+
+/// QR code dessiné (carré blanc, modules noirs), pour la page des demandes ou la playlist de la soirée.
+fn qr_code(ui: &mut Ui, text: &str, size: f32) {
+    let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else { return };
+    let n = code.width();
+    let (rect, _) = ui.allocate_exact_size(Vec2::splat(size), Sense::hover());
+    let p = ui.painter_at(rect);
+    p.rect_filled(rect, CornerRadius::same(4), Color32::WHITE);
+    let quiet = 2.0;
+    let m = size / (n as f32 + quiet * 2.0);
+    for (i, c) in code.to_colors().iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            let (x, y) = ((i % n) as f32 + quiet, (i / n) as f32 + quiet);
+            p.rect_filled(Rect::from_min_size(rect.min + Vec2::new(x * m, y * m), Vec2::splat(m + 0.3)), CornerRadius::ZERO, Color32::BLACK);
+        }
     }
 }
 
@@ -2159,3 +3141,31 @@ fn phase_meter(ui: &mut Ui, phase: f32, bpm: f32) {
     }
 }
 
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn onglets_et_modes_de_pads_aller_retour() {
+        for t in [Tab::Tracks, Tab::Spotify, Tab::Requests, Tab::Sampler] {
+            assert!(Tab::from_key(t.key()) == t);
+        }
+        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx] {
+            assert!(PadMode::from_key(m.key()) == m);
+        }
+        assert!(Tab::from_key("n'importe quoi") == Tab::Tracks);
+    }
+
+    #[test]
+    fn touches_de_fonction_et_chiffres() {
+        assert_eq!(fkey(egui::Key::F1), Some(1));
+        assert_eq!(fkey(egui::Key::F10), Some(10));
+        assert_eq!(fkey(egui::Key::A), None);
+        assert_eq!(digit(egui::Key::Num1), Some(1));
+        assert_eq!(digit(egui::Key::Num8), Some(8));
+        assert_eq!(digit(egui::Key::Num9), None, "8 hot cues seulement");
+        assert_eq!(on_off(true), "on");
+        assert_eq!(KEYS_HELP.iter().filter(|(k, _)| k.is_empty()).count(), 0);
+    }
+}
