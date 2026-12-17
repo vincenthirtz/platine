@@ -453,6 +453,57 @@ fn list_target(c: &Control, what: &[&str], shared: &Shared) -> Option<PathBuf> {
     }
 }
 
+/// Pilote automatique en marche : il choisit, charge, prépare et enchaîne les morceaux.
+pub struct Pilot {
+    pub style: crate::pilot::Style,
+    /// Animations pendant les transitions : 0 aucune … 3 beaucoup.
+    pub fx: u8,
+    /// Le morceau suivant, choisi (et sa transition une fois chargé).
+    pub next: Option<NextUp>,
+    /// Dernières décisions, la plus récente en dernier.
+    pub log: std::collections::VecDeque<String>,
+    /// Morceaux écartés pour ce choix (« autre », chargement raté).
+    skip: Vec<PathBuf>,
+    /// Silence entendu pendant la lecture (secondes) : filet de sécurité.
+    quiet: f32,
+    /// Tempo à rejoindre en douceur une fois la transition finie.
+    glide: Option<f64>,
+    /// Le morceau qui sort boucle en attendant le suivant.
+    holding: bool,
+    /// Morceaux que le pilote a déjà fait jouer (même moins de 30 s).
+    played: Vec<PathBuf>,
+    /// Rien à jouer : déjà dit.
+    starved: bool,
+}
+
+/// Le suivant prévu par le pilote.
+pub struct NextUp {
+    pub deck: usize,
+    pub path: PathBuf,
+    pub name: String,
+    pub why: String,
+    /// Demande du public qu'il exauce.
+    pub request: Option<u32>,
+    pub plan: Option<crate::pilot::Transition>,
+    /// Temps du maître où la transition commence.
+    pub start: Option<f64>,
+}
+
+impl Pilot {
+    fn new(style: crate::pilot::Style) -> Pilot {
+        Pilot { style, fx: 1, next: None, log: Default::default(), skip: Vec::new(), quiet: 0.0, glide: None, holding: false, played: Vec::new(), starved: false }
+    }
+
+    fn note(&mut self, msg: impl Into<String>) {
+        let msg = msg.into();
+        say(format!("  pilote : {msg}"));
+        self.log.push_back(format!("{} {msg}", crate::session::clock_now()));
+        while self.log.len() > 40 {
+            self.log.pop_front();
+        }
+    }
+}
+
 /// Plan de soirée en cours.
 pub struct Plan {
     pub curve: crate::plan::Curve,
@@ -606,6 +657,10 @@ pub struct Control {
     planned: Vec<(f64, Planned)>,
     /// Ce qu'une transition à effets (filtre, reverb) remet en place si on l'annule : deck, filtre, reverb du master.
     mix_fx: Option<(usize, f32, (bool, f32, f32))>,
+    /// Saut de tempo à faire quand le prochain morceau entre (pilote, sortie franche).
+    jump_tempo: Option<f32>,
+    /// Pilote automatique (None : coupé).
+    pub pilot: Option<Pilot>,
     /// Automix : actif (avec une liste ou les suggestions), longueur des transitions en mesures.
     pub automix: Option<Option<String>>,
     pub mix_bars: f32,
@@ -749,6 +804,8 @@ impl Control {
             fx: [(0, 0.125, 0.8); DECKS],
             mixing: None,
             mix_fx: None,
+            jump_tempo: None,
+            pilot: None,
             planned: Vec::new(),
             automix: None,
             mix_bars: 16.0,
@@ -948,6 +1005,7 @@ impl Control {
     /// Appelé régulièrement : note dans l'historique un morceau qui a joué 30 s dans la salle.
     pub fn tick(&mut self, shared: &Shared, dt: f32) {
         self.mix_tick(shared);
+        self.pilot_tick(shared, dt);
         self.automix_tick(shared);
         self.queue_tick(shared);
         self.plan_tick(shared);
@@ -1842,6 +1900,9 @@ impl Control {
 
     /// Chargement automatique : le deck d'en face reçoit le suivant de la file dès qu'il est libre.
     fn queue_tick(&mut self, shared: &Shared) {
+        if self.pilot.is_some() {
+            return;
+        }
         if !self.queue_auto || self.queue.is_empty() || self.mixing.is_some() || self.automix.is_some() {
             return;
         }
@@ -1859,6 +1920,415 @@ impl Control {
         if free {
             self.queue_next(Some(next), shared);
         }
+    }
+
+    // ─── Pilote automatique ─────────────────────────────────────────────────
+
+    pub fn pilot_set(&mut self, on: bool, shared: &Shared) {
+        match (on, self.pilot.is_some()) {
+            (true, false) => {
+                let style = crate::pilot::Style::Equilibre;
+                self.automix = None;
+                self.autogain = true;
+                let mut p = Pilot::new(style);
+                p.note(format!(
+                    "aux commandes ({}) : je choisis, charge et enchaîne les morceaux{} — `pilote off` pour reprendre la main",
+                    style.label(),
+                    if self.plan.is_some() { ", en suivant le plan de soirée" } else if !self.queue.is_empty() { ", en commençant par la file" } else { "" }
+                ));
+                self.pilot = Some(p);
+                self.pilot_tick(shared, 0.0);
+            }
+            (false, true) => {
+                self.pilot = None;
+                say("  pilote coupé : tu as la main (la transition en cours continue)");
+            }
+            _ => {}
+        }
+    }
+
+    /// Le morceau à passer ensuite : la file d'abord, sinon le meilleur de la bibliothèque
+    /// (tempo, tonalité, énergie voulue, variété, étoiles, demandes du public).
+    fn pilot_choose(&self, p: &Pilot, shared: &Shared) -> Option<(PathBuf, String, Option<u32>)> {
+        let loaded = |path: &Path| self.media.iter().flatten().any(|m| m.path == path);
+        let skip = |path: &Path| self.tracklist.contains(path) || loaded(path) || p.skip.iter().any(|s| s == path) || p.played.iter().any(|s| s == path);
+        if let Some(q) = self.queue.iter().find(|q| q.is_file() && !skip(q)) {
+            let why = if self.plan.is_some() { "suivant du plan de soirée" } else { "suivant de ta file d'attente" };
+            return Some((q.clone(), why.into(), None));
+        }
+        let votes: HashMap<PathBuf, (u32, u32)> = self
+            .crowd
+            .as_ref()
+            .and_then(|srv| srv.board.lock().ok().map(|b| b.reqs.iter().filter(|r| !r.played).filter_map(|r| Some((r.found.clone()?, (r.id, r.votes)))).collect()))
+            .unwrap_or_default();
+        // Les morceaux pas encore analysés restent possibles (moins bien notés) : ils le sont au chargement.
+        let pool: Vec<&crate::library::Entry> = self.library.iter().filter(|e| !skip(&e.path)).collect();
+        if pool.is_empty() {
+            return None;
+        }
+        let bpms: Vec<f64> = pool.iter().filter_map(|e| e.bpm()).collect();
+        let range = if bpms.is_empty() { (120.0, 130.0) } else { (bpms.iter().copied().fold(f64::MAX, f64::min), bpms.iter().copied().fold(0.0, f64::max)) };
+        let cur = self.mix_target(shared);
+        let cur_energy = cur
+            .and_then(|(d, _)| {
+                let path = &self.media[d].as_ref()?.path;
+                self.library.iter().find(|e| e.path == *path).map(|e| crate::plan::energy_of(e, range))
+            })
+            .unwrap_or(2.5);
+        let want = match self.plan_status(shared) {
+            Some(st) if self.plan.as_ref().is_some_and(|pl| pl.started.is_some()) => st.want,
+            _ if cur.is_none() => 2.0,
+            _ => p.style.next_energy(cur_energy),
+        };
+        let mut recent = crate::pilot::Recent::default();
+        for pl in self.tracklist.played.iter().rev().take(6).rev() {
+            recent.artists.extend(crate::pilot::artist_of(&pl.name));
+            if let Some(e) = self.library.iter().find(|e| e.path == pl.path) {
+                recent.folders.push(e.folder.clone());
+            }
+        }
+        let cands: Vec<crate::pilot::Cand> = pool
+            .iter()
+            .map(|e| crate::pilot::Cand { entry: e, energy: crate::plan::energy_of(e, range), votes: votes.get(&e.path).map(|v| v.1) })
+            .collect();
+        let (i, why) = crate::pilot::pick(&cands, cur.as_ref().map(|c| &c.1), want, &recent)?;
+        let e = cands[i].entry;
+        let detail = match e.bpm() {
+            Some(b) => format!("{why} · {b:.1} bpm{}", e.key().map(|k| format!(" · {k}")).unwrap_or_default()),
+            None => "pas encore analysé : je le découvre au chargement".into(),
+        };
+        Some((e.path.clone(), detail, votes.get(&e.path).map(|v| v.0)))
+    }
+
+    fn pilot_tick(&mut self, shared: &Shared, dt: f32) {
+        let Some(mut p) = self.pilot.take() else { return };
+        self.pilot_step(&mut p, shared, dt);
+        self.pilot = Some(p);
+    }
+
+    fn pilot_step(&mut self, p: &mut Pilot, shared: &Shared, dt: f32) {
+        // Transition finie : le tempo rejoint en douceur celui du morceau qui joue (0,3 % par mesure).
+        if self.mixing.is_none()
+            && let Some(b) = p.glide.take()
+        {
+            let cur = shared.bpm() as f64;
+            let gap = crate::pilot::tempo_gap(cur, b);
+            if gap > 0.002 {
+                let bars = (gap / 0.003).ceil().clamp(4.0, 64.0) as f32;
+                let _ = self.tx.send(Cmd::Bpm { bpm: b as f32, bars });
+                p.note(format!("le tempo glisse de {cur:.1} à {b:.1} bpm sur {bars} mesures"));
+            }
+        }
+        if self.mixing.is_some() {
+            p.quiet = 0.0;
+            return;
+        }
+        let Some((cd, _)) = self.mix_target(shared) else {
+            self.pilot_restart(p, shared);
+            return;
+        };
+        let v = shared.deck(cd);
+        if shared.level_db() < -55.0 && v.playing {
+            p.quiet += dt;
+        } else {
+            p.quiet = 0.0;
+        }
+        // Le deck du suivant : de l'autre côté (B ou D en face de A ou C), sans set .dj ni entrée audio.
+        let free = |d: usize| d != cd && self.decks[d].is_none() && self.input_deck != Some(d);
+        let others = if cd % 2 == 0 { [1, 3, 2, 0] } else { [0, 2, 3, 1] };
+        let Some(nd) = p.next.as_ref().map(|n| n.deck).filter(|d| free(*d)).or_else(|| others.into_iter().find(|&d| free(d))) else { return };
+        let master = shared.pos_now() * 4.0;
+        // Le morceau qui sort va finir avant que le suivant soit prêt : ses 4 dernières mesures bouclent.
+        if let Some(outm) = self.media[cd].as_ref() {
+            let beat = outm.meta.beat_at(v.secs);
+            let left = outm.meta.beat_at(outm.secs) - beat;
+            let ready = p.next.as_ref().is_some_and(|n| n.plan.is_some());
+            if !ready && !v.looping && (17.0..40.0).contains(&left) && beat.rem_euclid(4.0) < 0.3 {
+                self.deck_cmd(cd, DeckOp::Loop(16.0));
+                p.holding = true;
+                p.note(format!("« {} » finit avant que le suivant soit prêt : ses 4 dernières mesures bouclent", outm.name));
+            }
+        }
+        // Le suivant : celui que le DJ a posé, sinon le choix du pilote.
+        let still = p.next.as_ref().is_some_and(|n| n.deck == nd && self.media[nd].as_ref().is_some_and(|m| m.path == n.path));
+        if !still {
+            p.next = None;
+            match &self.media[nd] {
+                Some(m) if m.loading => return,
+                _ if shared.deck(nd).playing => return,
+                Some(m) if !self.tracklist.contains(&m.path) && !p.played.contains(&m.path) => {
+                    let (path, name) = (m.path.clone(), m.name.clone());
+                    p.note(format!("je garde « {name} », posé sur le deck {} : il passe ensuite", deck_letter(nd)));
+                    p.next = Some(NextUp { deck: nd, path, name, why: "posé par toi".into(), request: None, plan: None, start: None });
+                }
+                _ => {
+                    match self.pilot_choose(p, shared) {
+                        Some((path, why, request)) => match self.load_checked(nd, &path, shared, false) {
+                            Ok(()) => {
+                                let name = title_of(&path);
+                                p.note(format!("ensuite « {name} » sur {} — {why}", deck_letter(nd)));
+                                p.starved = false;
+                                p.next = Some(NextUp { deck: nd, path, name, why, request, plan: None, start: None });
+                            }
+                            Err(e) => {
+                                p.note(format!("✗ « {} » : {e} — j'en prends un autre", title_of(&path)));
+                                p.skip.push(path);
+                            }
+                        },
+                        None if !p.starved => {
+                            p.starved = true;
+                            p.note("plus rien à proposer (tout est passé) : je laisse finir");
+                        }
+                        None => {}
+                    }
+                    return;
+                }
+            }
+        }
+        // Le suivant est chargé : la transition se décide une fois, avec la structure des deux morceaux.
+        if p.next.as_ref().is_some_and(|n| n.plan.is_none()) {
+            let (Some(outm), Some(inm)) = (self.media[cd].as_ref(), self.media[nd].as_ref().filter(|m| !m.loading)) else { return };
+            let energy = |path: &Path| self.library.iter().find(|e| e.path == path).map_or(3.0, |e| if e.note.energy > 0 { e.note.energy as f32 } else { 3.0 });
+            let out_side = crate::pilot::Side { bpm: outm.meta.bpm, key: self.deck_key(cd), energy: energy(&outm.path), beats: outm.meta.beat_at(outm.secs), parts: outm.parts.as_deref() };
+            let in_side = crate::pilot::Side { bpm: inm.meta.bpm, key: inm.meta.tonality(), energy: energy(&inm.path), beats: inm.meta.beat_at(inm.secs), parts: inm.parts.as_deref() };
+            let beat = outm.meta.beat_at(v.secs);
+            let t = crate::pilot::plan(&out_side, &in_side, p.style, beat / 4.0);
+            let mut start = ((master + (t.out_bar as f64 * 4.0 - beat)) / 4.0).round() * 4.0;
+            if v.looping {
+                start = ((master + 1.5) / 4.0).ceil() * 4.0;
+            }
+            let entry = inm.meta.secs_at(t.in_bar as f64 * 4.0).max(0.0);
+            let (out_name, in_name) = (outm.name.clone(), inm.name.clone());
+            if t.semis != 0 {
+                self.transpose(nd, t.semis);
+            }
+            self.keylock[nd] = true;
+            self.deck_cmd(nd, DeckOp::Keylock(true));
+            self.deck_cmd(nd, DeckOp::Cue { secs: entry, play: false });
+            let wait = (start - master) * 60.0 / (shared.bpm().max(1.0) as f64);
+            p.note(format!(
+                "« {out_name} » → « {in_name} » : {} sur {} mesure{}, mesure {} (dans {}) — {}",
+                t.kind,
+                t.bars,
+                if t.bars > 1.0 { "s" } else { "" },
+                t.out_bar + 1,
+                clock(wait),
+                t.why
+            ));
+            if let Some(n) = p.next.as_mut() {
+                n.plan = Some(t);
+                n.start = Some(start);
+            }
+        }
+        let Some(n) = p.next.as_mut() else { return };
+        let (Some(t), Some(mut start)) = (n.plan.clone(), n.start) else { return };
+        // Filet de sécurité : un blanc de plus de 4 s, on enchaîne tout de suite.
+        if p.quiet > 4.0 && !self.audible(cd, shared) {
+            p.quiet = 0.0;
+            self.pilot_audible(cd, shared);
+            p.note(format!("{} jouait sans qu'on l'entende (crossfader ou volume) : je le remonte", deck_letter(cd)));
+            return;
+        }
+        if p.quiet > 4.0 {
+            p.quiet = 0.0;
+            start = ((master + 1.5) / 4.0).ceil() * 4.0;
+            n.start = Some(start);
+            p.note("blanc de plus de 4 s : j'enchaîne tout de suite");
+            return;
+        }
+        if start - master < 1.5 {
+            // Raté (le DJ a déplacé la lecture, une boucle…) : la prochaine mesure.
+            n.start = Some(((master + 1.5) / 4.0).ceil() * 4.0);
+            return;
+        }
+        if start - master >= 5.5 {
+            return;
+        }
+        let (to, request) = (n.deck, n.request);
+        let in_bpm = self.media[to].as_ref().map_or(0.0, |m| m.meta.bpm);
+        if t.tempo_jump {
+            self.jump_tempo = Some(in_bpm as f32);
+        }
+        let ok = self.transition(t.kind, (Some(cd), Some(to)), Some(t.bars), shared);
+        self.jump_tempo = None;
+        if !ok {
+            p.note("transition refusée : nouvel essai 4 mesures plus tard");
+            if let Some(n) = p.next.as_mut() {
+                n.start = Some(start + 16.0);
+            }
+            return;
+        }
+        if !t.tempo_jump {
+            p.glide = Some(in_bpm);
+        }
+        if let Some(m) = &self.media[cd] {
+            p.played.push(m.path.clone());
+        }
+        if let Some(m) = &self.media[to] {
+            p.played.push(m.path.clone());
+        }
+        self.pilot_fx(p.fx, t.kind);
+        if let Some(id) = request
+            && let Some(srv) = &self.crowd
+            && let Ok(mut b) = srv.board.lock()
+            && let Some(r) = b.reqs.iter_mut().find(|r| r.id == id)
+        {
+            r.played = true;
+            p.note(format!("demande #{id} exaucée"));
+        }
+        p.holding = false;
+        p.skip.clear();
+        p.next = None;
+    }
+
+    /// Que le deck `d` s'entende : volume remonté, crossfader de son côté.
+    fn pilot_audible(&mut self, d: usize, shared: &Shared) {
+        if self.strips[d].vol < 0.05 {
+            self.set_vol(d, 0.8);
+        }
+        if !self.audible(d, shared) {
+            match self.strips[d].assign {
+                SIDE_A => self.set_xf(0.0, 0.0),
+                SIDE_B => self.set_xf(1.0, 0.0),
+                _ => {}
+            }
+        }
+    }
+
+    /// Rien ne joue : on lance le morceau prêt, sinon on en charge un.
+    fn pilot_restart(&mut self, p: &mut Pilot, shared: &Shared) {
+        if (0..DECKS).any(|d| self.media[d].as_ref().is_some_and(|m| m.loading) || shared.deck(d).waiting) {
+            return;
+        }
+        let ready = (0..DECKS).find(|&d| self.input_deck != Some(d) && self.media[d].as_ref().is_some_and(|m| !self.tracklist.contains(&m.path) && !p.played.contains(&m.path)));
+        if let Some(d) = ready {
+            let (bpm, name) = self.media[d].as_ref().map(|m| (m.meta.bpm, m.name.clone())).unwrap_or_default();
+            if bpm > 0.0 {
+                let _ = self.tx.send(Cmd::Bpm { bpm: bpm as f32, bars: 0.0 });
+            }
+            self.deck_cmd(d, DeckOp::Toggle);
+            self.pilot_audible(d, shared);
+            if let Some(m) = &self.media[d] {
+                p.played.push(m.path.clone());
+            }
+            p.note(format!("rien ne joue : « {name} » démarre sur {}", deck_letter(d)));
+            p.next = None;
+            return;
+        }
+        let Some((path, why, _)) = self.pilot_choose(p, shared) else {
+            if !p.starved {
+                p.starved = true;
+                p.note("rien à jouer : la bibliothèque est vide ou pas encore analysée");
+            }
+            return;
+        };
+        let d = self.free_deck(shared).unwrap_or(0);
+        match self.load_checked(d, &path, shared, false) {
+            Ok(()) => {
+                p.starved = false;
+                p.note(format!("j'ouvre avec « {} » sur {} — {why}", title_of(&path), deck_letter(d)));
+            }
+            Err(e) => {
+                p.note(format!("✗ « {} » : {e}", title_of(&path)));
+                p.skip.push(path);
+            }
+        }
+    }
+
+    /// Animations dosées sur la transition qui vient de partir.
+    fn pilot_fx(&mut self, level: u8, kind: &str) {
+        let Some((from, to, b0, end)) = self.mixing else { return };
+        if level == 0 || !matches!(kind, "fondu" | "filtre") {
+            return;
+        }
+        // 1 : l'écho prend la fin du morceau qui sort, sa traîne passe sous le suivant.
+        self.timed((end - 4.0).max(b0), Timed::Deck(from, DeckOp::Echo { send: 0.35, fb: 0.45, beats: 0.75 }));
+        self.timed(end + 8.0, Timed::Deck(from, DeckOp::Echo { send: 0.0, fb: 0.45, beats: 0.75 }));
+        if level >= 2 && kind == "fondu" {
+            // 2 : le suivant entre filtré (passe-bas) et s'ouvre sur la première moitié.
+            let half = ((end - b0) / 2.0).max(4.0);
+            let steps = (half / 4.0).ceil() as usize;
+            self.timed_filter(b0, to, -0.55);
+            for k in 1..=steps {
+                self.timed_filter(b0 + k as f64 * half / steps as f64, to, -0.55 * (1.0 - k as f32 / steps as f32));
+            }
+        }
+        if level >= 3 && kind == "fondu" {
+            // 3 : un éclat de reverb du master quand les basses changent de morceau.
+            let mid = b0 + (((end - b0) / 2.0) / 4.0).round() * 4.0;
+            let (was_on, amt, beats) = self.mfx[1];
+            self.timed(mid, Timed::Mfx { slot: 1, on: true, amt: 0.5, beats: crate::engine::MFX[1].1 });
+            self.timed(mid + 4.0, Timed::Mfx { slot: 1, on: was_on, amt, beats });
+        }
+    }
+
+    /// `pilote ?` : réglages, le suivant prévu, les dernières décisions.
+    pub fn pilot_show(&self, shared: &Shared) {
+        let Some(p) = &self.pilot else {
+            say("  pilote coupé — `pilote on` : Platine choisit, charge et enchaîne seule");
+            return;
+        };
+        let mut s = format!("  pilote {} · animations {}/3", p.style.label(), p.fx);
+        if let Some(n) = &p.next {
+            s.push_str(&format!("\n  ensuite « {} » ({}) — {}", n.name, deck_letter(n.deck), n.why));
+            if let (Some(t), Some(start)) = (&n.plan, n.start) {
+                let wait = (start - shared.pos_now() * 4.0) * 60.0 / shared.bpm().max(1.0) as f64;
+                s.push_str(&format!("\n  {} sur {} mesure(s) dans {} — {}", t.kind, t.bars, clock(wait), t.why));
+            }
+        }
+        for l in p.log.iter().rev().take(8).rev() {
+            s.push_str(&format!("\n   {l}"));
+        }
+        say(s);
+    }
+
+    /// `pilote maintenant | prolonger | autre`.
+    pub fn pilot_cmd(&mut self, what: &str, shared: &Shared) {
+        let Some(mut p) = self.pilot.take() else {
+            say("  pilote coupé (`pilote on`)");
+            return;
+        };
+        let master = shared.pos_now() * 4.0;
+        match what {
+            "maintenant" => match p.next.as_mut() {
+                Some(n) if n.plan.is_some() => {
+                    n.start = Some(((master + 1.5) / 4.0).ceil() * 4.0);
+                    p.note("tout de suite : la transition part à la prochaine mesure");
+                }
+                _ => say("  pilote : le suivant n'est pas encore prêt"),
+            },
+            "prolonger" => {
+                let room = self.mix_target(shared).and_then(|(d, _)| {
+                    let m = self.media[d].as_ref()?;
+                    Some(m.meta.beat_at(m.secs) - m.meta.beat_at(shared.deck(d).secs))
+                });
+                match (p.next.as_mut(), room) {
+                    (Some(n), Some(left)) if n.plan.is_some() => {
+                        let start = n.start.unwrap_or(master);
+                        let bars = n.plan.as_ref().map_or(0.0, |t| t.bars as f64);
+                        if start - master + 32.0 + bars * 4.0 <= left {
+                            n.start = Some(start + 32.0);
+                            p.note("on reste 8 mesures de plus sur ce morceau");
+                        } else {
+                            say("  pilote : plus assez de morceau pour prolonger (une boucle `loop` le peut)");
+                        }
+                    }
+                    _ => say("  pilote : rien de prévu à repousser pour l'instant"),
+                }
+            }
+            "autre" => match p.next.take() {
+                Some(n) => {
+                    p.skip.push(n.path.clone());
+                    if !shared.deck(n.deck).playing {
+                        self.eject(n.deck);
+                    }
+                    p.note(format!("pas « {} » : j'en cherche un autre", n.name));
+                }
+                None => say("  pilote : pas encore de suivant choisi"),
+            },
+            _ => {}
+        }
+        self.pilot = Some(p);
     }
 
     // ─── Plan de soirée ────────────────────────────────────────────────────
@@ -2512,6 +2982,10 @@ impl Control {
 
     /// Lance `to` pile sur le temps `at` (son « 1 » sur le « 1 » du set).
     fn plan_start(&mut self, to: usize, at: f64, shared: &Shared) {
+        // Le pilote a demandé un saut de tempo : il tombe quand le morceau entre.
+        if let Some(b) = self.jump_tempo.take() {
+            self.timed(at, Timed::Bpm(b));
+        }
         if !shared.deck(to).playing && !shared.deck(to).waiting {
             self.timed(at - 0.5, Timed::Deck(to, DeckOp::Toggle));
         }
@@ -2701,6 +3175,9 @@ impl Control {
 
     /// Automix : prépare le morceau suivant sur l'autre deck, et lance la transition à temps.
     fn automix_tick(&mut self, shared: &Shared) {
+        if self.pilot.is_some() {
+            return;
+        }
         let Some(list) = self.automix.clone() else { return };
         if self.mixing.is_some() {
             return;
@@ -3967,6 +4444,8 @@ Morceaux
   file | file add [D|N]    file d'attente de la soirée | ajoute le morceau du deck D (ou le n° N de find / suggest)
   file ordre | suivant [D] ordonne (tempo, tonalité, énergie qui monte) | charge le suivant
   file auto on|off         le deck d'en face reçoit le suivant dès qu'il est libre | file del N | move N M | clear
+  pilote [on|off|?]        PILOTE AUTOMATIQUE : Platine choisit, charge, cale et enchaîne seule (style doux|equilibre|energique, fx 0..3)
+  pilote maintenant|prolonger|autre   enchaîner tout de suite | 8 mesures de plus | un autre morceau
   plan 120 [courbe] [@L]   plan de soirée : 120 min qui suivent la courbe (montee, plateau, vague), dans la file | plan | plan off
   ecran                    écran public (projecteur, TV) : visuels qui suivent la musique, titre, QR des demandes
   slip D [on|off]          mode slip : après une boucle ou un roll, le morceau reprend où il en serait
@@ -4478,6 +4957,40 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
                 "  écran public fermé"
             });
         }
+        ["pilote" | "pilot"] => {
+            let on = c.pilot.is_none();
+            c.pilot_set(on, shared);
+        }
+        ["pilote" | "pilot", "on"] => c.pilot_set(true, shared),
+        ["pilote" | "pilot", "off"] => c.pilot_set(false, shared),
+        ["pilote" | "pilot", "?" | "status" | "etat" | "état"] => c.pilot_show(shared),
+        ["pilote" | "pilot", "style", s] => match (crate::pilot::Style::from_key(s), c.pilot.as_mut()) {
+            (Some(st), Some(p)) => {
+                p.style = st;
+                p.next.iter_mut().for_each(|n| n.plan = None);
+                p.note(format!("style {} (la prochaine transition est recalculée)", st.label()));
+            }
+            (Some(_), None) => say("  pilote coupé (`pilote on`)"),
+            (None, _) => say("  styles : doux, equilibre, energique"),
+        },
+        ["pilote" | "pilot", "fx", n] => match (n.parse::<u8>().ok().filter(|n| *n <= 3), c.pilot.as_mut()) {
+            (Some(n), Some(p)) => {
+                p.fx = n;
+                p.note(format!("animations {n}/3"));
+            }
+            (Some(_), None) => say("  pilote coupé (`pilote on`)"),
+            (None, _) => say("  usage : pilote fx 0..3"),
+        },
+        ["pilote" | "pilot", w @ ("maintenant" | "now" | "prolonger" | "plus" | "autre" | "skip")] => {
+            let what = match *w {
+                "now" => "maintenant",
+                "plus" => "prolonger",
+                "skip" => "autre",
+                w => w,
+            };
+            c.pilot_cmd(what, shared);
+        }
+        ["pilote" | "pilot", ..] => say("  usage : pilote [on|off|?] | pilote style doux|equilibre|energique | pilote fx 0..3 | pilote maintenant|prolonger|autre"),
         ["plan"] => c.show_plan(shared),
         ["plan", "off" | "fin" | "stop"] => c.plan_off(),
         ["plan", n, rest @ ..] if n.parse::<f64>().is_ok() => {
@@ -4860,10 +5373,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 97] = [
+            const CMDS: [&str; 98] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -6505,6 +7018,93 @@ mod tests {
         assert!(c.write_steps(1, "hats", &st).is_err(), "motif avancé : laissé au code");
         assert!(c.write_steps(1, "clap", &st).is_err());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pilote_automatique() {
+        use crate::structure::{Part, Section, Structure};
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let parts = Arc::new(Structure {
+            sections: vec![
+                Section { bar: 0, bars: 16, part: Part::Intro },
+                Section { bar: 16, bars: 64, part: Part::Main },
+                Section { bar: 80, bars: 16, part: Part::Outro },
+            ],
+            bars: 96,
+        });
+        let track = |name: &str, bpm: f64| {
+            let secs = 96.0 * 4.0 * 60.0 / bpm;
+            Some(TrackDeck {
+                path: format!("{name}.mp3").into(),
+                name: name.into(),
+                meta: media::Meta { bpm, key: Some("8A".into()), ..Default::default() },
+                secs,
+                loading: false,
+                wave: None,
+                parts: Some(parts.clone()),
+            })
+        };
+        c.media[0] = track("A", 124.0);
+        c.media[1] = track("B", 126.0);
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        c.pilot_set(true, &sh);
+        let at = |rx: &mpsc::Receiver<Cmd>| -> Vec<(f64, Timed)> { rx.try_iter().filter_map(|m| if let Cmd::At { beat, what } = m { Some((beat, what)) } else { None }).collect() };
+        // Il garde le morceau posé sur B et décide : fondu de 16 mesures au début de l'outro (mesure 81, temps 320).
+        {
+            let n = c.pilot.as_ref().unwrap().next.as_ref().unwrap();
+            assert_eq!(n.why, "posé par toi");
+            let t = n.plan.as_ref().unwrap();
+            assert_eq!((t.kind, t.bars, t.out_bar), ("fondu", 16.0, 80));
+            assert_eq!(n.start, Some(320.0));
+        }
+        let _ = rx.try_iter().count();
+        // Trop tôt : rien. Une mesure avant : la transition part pile au temps 320, avec l'écho sur la fin.
+        sh.test_pos(70.0);
+        c.pilot_tick(&sh, 0.1);
+        assert!(c.mixing.is_none());
+        sh.test_pos(79.2);
+        c.pilot_tick(&sh, 0.1);
+        assert_eq!(c.mixing, Some((0, 1, 320.0, 384.0)));
+        let v = at(&rx);
+        assert!(v.contains(&(320.0, Timed::Xfade { to: 1.0, bars: 16.0 })));
+        assert!(v.contains(&(380.0, Timed::Deck(0, DeckOp::Echo { send: 0.35, fb: 0.45, beats: 0.75 }))), "animation : écho sur la sortie");
+        assert!(c.pilot.as_ref().unwrap().next.is_none());
+        // Finie : le tempo glisse vers celui de B.
+        sh.test_pos(96.5);
+        c.mix_tick(&sh);
+        assert!(c.mixing.is_none());
+        let _ = rx.try_iter().count();
+        sh.test_playing(0, false);
+        sh.test_playing(1, true);
+        c.media[0] = None;
+        c.pilot_tick(&sh, 0.1);
+        let glide: Vec<(f32, f32)> = rx.try_iter().filter_map(|m| if let Cmd::Bpm { bpm, bars } = m { Some((bpm, bars)) } else { None }).collect();
+        assert_eq!(glide.len(), 1);
+        assert_eq!(glide[0].0, 126.0);
+        assert!(glide[0].1 >= 4.0);
+
+        // Un morceau à 174 bpm posé sur A : écho, et le tempo saute quand il entre.
+        c.media[0] = track("C", 174.0);
+        sh.test_pos(97.0);
+        c.pilot_tick(&sh, 0.1);
+        {
+            let t = c.pilot.as_ref().unwrap().next.as_ref().unwrap().plan.clone().unwrap();
+            assert_eq!((t.kind, t.tempo_jump, t.in_bar), ("echo", true, 16));
+        }
+        let start = c.pilot.as_ref().unwrap().next.as_ref().unwrap().start.unwrap();
+        let _ = rx.try_iter().count();
+        sh.test_pos((start - 3.0) / 4.0);
+        c.pilot_tick(&sh, 0.1);
+        let v = at(&rx);
+        assert!(v.contains(&(start, Timed::Bpm(174.0))), "{v:?}");
+        assert!(v.contains(&(start - 1.0, Timed::Deck(1, DeckOp::EchoOut))));
+        // `pilote ?` et off.
+        c.pilot_show(&sh);
+        c.pilot_set(false, &sh);
+        assert!(c.pilot.is_none());
     }
 
     #[test]

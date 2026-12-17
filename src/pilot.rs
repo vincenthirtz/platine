@@ -1,0 +1,336 @@
+//! Pilote automatique : les décisions d'un DJ, sans effet de bord (testables).
+//!
+//! - quel morceau passer ensuite (tempo, tonalité, énergie voulue, variété, étoiles, demandes) ;
+//! - quelle transition, sur combien de mesures, à quelle mesure du morceau qui sort (calée sur les phrases),
+//!   à quelle mesure du morceau qui entre, avec quelle transposition.
+
+use crate::key::Key;
+use crate::library::{Entry, Target, score};
+use crate::structure::{Part, Structure};
+
+/// Caractère du pilote.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Style {
+    /// Longs fondus, morceaux joués jusqu'à l'outro, énergie stable.
+    Doux,
+    /// Fondus de 16 mesures, énergie qui monte doucement.
+    Equilibre,
+    /// Transitions courtes, on sort après le deuxième drop, énergie qui pousse.
+    Energique,
+}
+
+pub const STYLES: [Style; 3] = [Style::Doux, Style::Equilibre, Style::Energique];
+
+impl Style {
+    pub fn key(self) -> &'static str {
+        match self {
+            Style::Doux => "doux",
+            Style::Equilibre => "equilibre",
+            Style::Energique => "energique",
+        }
+    }
+    pub fn label(self) -> &'static str {
+        match self {
+            Style::Doux => "doux",
+            Style::Equilibre => "équilibré",
+            Style::Energique => "énergique",
+        }
+    }
+    pub fn from_key(s: &str) -> Option<Style> {
+        match crate::library::fold(s).as_str() {
+            "doux" | "calme" | "soft" => Some(Style::Doux),
+            "equilibre" | "normal" | "moyen" => Some(Style::Equilibre),
+            "energique" | "fort" | "hard" => Some(Style::Energique),
+            _ => None,
+        }
+    }
+    /// Longueur d'un fondu, en mesures.
+    fn fade_bars(self) -> f32 {
+        match self {
+            Style::Doux => 32.0,
+            Style::Equilibre => 16.0,
+            Style::Energique => 8.0,
+        }
+    }
+    /// Énergie voulue pour le suivant, d'après celle du morceau en cours (sans plan de soirée).
+    pub fn next_energy(self, cur: f32) -> f32 {
+        match self {
+            Style::Doux => cur.min(3.5),
+            Style::Equilibre => (cur + 0.3).min(4.2),
+            Style::Energique => (cur + 0.5).min(5.0),
+        }
+    }
+}
+
+/// L'artiste d'après le nom du fichier (« Artiste - Titre »).
+pub fn artist_of(name: &str) -> Option<String> {
+    let (a, _) = name.split_once(" - ")?;
+    let a = crate::library::fold(a.trim());
+    (!a.is_empty()).then_some(a)
+}
+
+/// Un morceau candidat et ce qu'on sait de lui pour le choisir.
+pub struct Cand<'a> {
+    pub entry: &'a Entry,
+    pub energy: f32,
+    /// Votes du public s'il est demandé (0 : pas demandé).
+    pub votes: Option<u32>,
+}
+
+/// Ce qui vient de passer : artistes et dossiers récents (le plus récent en dernier).
+#[derive(Default)]
+pub struct Recent {
+    pub artists: Vec<String>,
+    pub folders: Vec<String>,
+}
+
+/// Note d'un candidat (plus haut = mieux) et sa raison principale.
+pub fn rank(c: &Cand, cur: Option<&Target>, want: f32, recent: &Recent) -> (f32, String) {
+    let mix = cur.map_or(0.6, |t| score(c.entry, t).unwrap_or(0.0));
+    let fit = 1.0 - (c.energy - want).abs() / 4.0;
+    let mut s = 0.45 * mix + 0.35 * fit + 0.01 * c.entry.note.stars as f32;
+    // Pas encore analysé : tempo et tonalité inconnus, en dernier recours.
+    if c.entry.meta.is_none() {
+        s -= 0.15;
+    }
+    let mut why = Vec::new();
+    if mix >= 0.8 {
+        why.push("se mixe très bien".to_string());
+    }
+    if fit >= 0.85 {
+        why.push(format!("énergie {:.0} comme voulu", c.energy));
+    }
+    if let Some(v) = c.votes {
+        s += 0.2 + 0.03 * v.min(10) as f32;
+        why.insert(0, format!("demandé par le public ({v} vote{})", if v > 1 { "s" } else { "" }));
+    }
+    if let Some(a) = artist_of(&c.entry.name)
+        && recent.artists.iter().rev().take(4).any(|r| *r == a)
+    {
+        s -= 0.3;
+    }
+    let same_folder = recent.folders.iter().rev().take(2).filter(|f| **f == c.entry.folder && !f.is_empty()).count();
+    s -= 0.04 * same_folder as f32;
+    if why.is_empty() {
+        why.push("le meilleur compromis".into());
+    }
+    (s, why.join(", "))
+}
+
+/// Le meilleur candidat (index et raison).
+pub fn pick(cands: &[Cand], cur: Option<&Target>, want: f32, recent: &Recent) -> Option<(usize, String)> {
+    cands
+        .iter()
+        .enumerate()
+        .map(|(i, c)| {
+            let (s, why) = rank(c, cur, want, recent);
+            (i, s, why)
+        })
+        .max_by(|a, b| a.1.total_cmp(&b.1).then(b.0.cmp(&a.0)))
+        .map(|(i, _, why)| (i, why))
+}
+
+/// Un morceau d'une transition, vu par le pilote.
+pub struct Side<'a> {
+    pub bpm: f64,
+    pub key: Option<Key>,
+    pub energy: f32,
+    /// Longueur, en temps depuis le premier temps de la grille.
+    pub beats: f64,
+    pub parts: Option<&'a Structure>,
+}
+
+/// Ce que le pilote a décidé pour la transition.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Transition {
+    /// fondu, filtre, echo, frein, spinback, coupure, reverb (voir `live::TRANSITIONS`).
+    pub kind: &'static str,
+    pub bars: f32,
+    /// Mesure du morceau qui sort où la transition commence (calée sur une phrase).
+    pub out_bar: u32,
+    /// Mesure du morceau qui entre où il commence.
+    pub in_bar: u32,
+    /// Transposition du morceau qui entre (demi-tons).
+    pub semis: i32,
+    /// Écart de tempo trop grand pour un fondu : le tempo saute au morceau qui entre.
+    pub tempo_jump: bool,
+    pub why: String,
+}
+
+/// Écart de tempo relatif (0.05 = 5 %).
+pub fn tempo_gap(a: f64, b: f64) -> f64 {
+    if a <= 0.0 || b <= 0.0 { 0.0 } else { (b / a - 1.0).abs() }
+}
+
+/// Décide la transition de `out` (en ce moment à la mesure `now_bar`) vers `inn`.
+pub fn plan(out: &Side, inn: &Side, style: Style, now_bar: f64) -> Transition {
+    let total = (out.beats / 4.0).floor().max(1.0) as u32;
+    let gap = tempo_gap(out.bpm, inn.bpm);
+    let mut why = Vec::new();
+    // Tonalité : une transposition de ±2 demi-tons au plus, si elle accorde vraiment.
+    let (mut semis, mut clash) = (0, false);
+    if let (Some(o), Some(i)) = (out.key, inn.key) {
+        let (s, sc) = i.best_shift(&o);
+        if sc < 0.6 {
+            clash = true;
+        } else if s != 0 && sc >= 0.85 && i.mix_score(&o) < 0.85 {
+            semis = s;
+            why.push(format!("transposé de {s:+} pour s'accorder ({} → {})", i.camelot(), i.transpose(s).camelot()));
+        }
+    }
+    let drop = out.energy - inn.energy;
+    let intro = inn.parts.map_or(0, |p| p.intro_bars());
+    let outro = out.parts.and_then(|p| p.outro()).filter(|o| o.bars >= 8);
+    let (kind, mut bars, tempo_jump) = if gap > 0.08 {
+        why.push(format!("tempos trop éloignés ({:.0} → {:.0} bpm) : sortie franche", out.bpm, inn.bpm));
+        (if style == Style::Energique { "spinback" } else { "echo" }, 1.0, true)
+    } else if clash {
+        why.push("tonalités qui jurent : le filtre les sépare".into());
+        ("filtre", if style == Style::Doux { 8.0 } else { 4.0 }, false)
+    } else if drop >= 1.5 {
+        why.push("l'énergie redescend : la reverb laisse respirer".into());
+        ("reverb", 2.0, false)
+    } else {
+        let mut b = style.fade_bars();
+        if intro >= 8 && (intro as f32) < b {
+            b = intro as f32;
+            why.push(format!("fondu calé sur l'intro de {intro} mesures"));
+        }
+        if let Some(o) = outro
+            && (o.bars as f32) < b
+            && o.bars >= 8
+        {
+            b = o.bars as f32;
+        }
+        ("fondu", b.max(4.0), false)
+    };
+    // Où sortir : l'outro, ou après le deuxième drop en style énergique, sinon assez tôt pour finir avant la fin.
+    let extra = if matches!(kind, "frein" | "spinback") { 1 } else { 0 };
+    let room = |start: u32, bars: f32| start + bars.ceil() as u32 + extra <= total;
+    let second_drop_end = out.parts.and_then(|p| p.sections.iter().filter(|s| s.part == Part::Drop).nth(1).map(|s| s.bar + s.bars));
+    let wanted = match (style, second_drop_end, outro) {
+        (Style::Energique, Some(e), _) => e,
+        (_, _, Some(o)) => o.bar,
+        _ => total.saturating_sub(bars.ceil() as u32 + 8 + extra),
+    };
+    let mut start = wanted;
+    // Sur une phrase de 8 mesures (sinon 4), et la place de finir.
+    let align = |b: u32, step: u32| b / step * step;
+    let mut s8 = align(start, 8);
+    if !room(s8, bars) {
+        s8 = align(total.saturating_sub(bars.ceil() as u32 + extra), 4);
+    }
+    start = s8;
+    // Trop tard : la prochaine mesure de 4 qui laisse 2 mesures pour se préparer.
+    let earliest = ((now_bar + 2.0) / 4.0).ceil() as u32 * 4;
+    if start < earliest {
+        start = earliest;
+        let left = total.saturating_sub(start + extra) as f32;
+        if left < bars {
+            bars = left.max(1.0).floor();
+        }
+    }
+    // Où entrer : au début de la grille pour un fondu (plus tard si l'intro dépasse le fondu),
+    // à la fin de l'intro pour une sortie franche (sauf en style doux).
+    let in_bar = match kind {
+        "fondu" | "filtre" if intro as f32 > bars => (intro - bars as u32) / 4 * 4,
+        "fondu" | "filtre" => 0,
+        _ if style != Style::Doux && (8..=32).contains(&intro) => intro,
+        _ => 0,
+    };
+    if in_bar > 0 && kind != "fondu" {
+        why.push(format!("entre directement à la mesure {} (après l'intro)", in_bar + 1));
+    }
+    if why.is_empty() {
+        why.push("même tonalité, tempos proches".into());
+    }
+    Transition { kind, bars, out_bar: start, in_bar, semis, tempo_jump, why: why.join(" ; ") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::media::Meta;
+    use crate::structure::Section;
+    use std::path::Path;
+
+    fn st(parts: &[(Part, u32)]) -> Structure {
+        let mut bar = 0;
+        let sections = parts
+            .iter()
+            .map(|&(part, bars)| {
+                let s = Section { bar, bars, part };
+                bar += bars;
+                s
+            })
+            .collect();
+        Structure { sections, bars: bar }
+    }
+
+    fn side<'a>(bpm: f64, key: &str, energy: f32, parts: &'a Structure) -> Side<'a> {
+        Side { bpm, key: Key::from_camelot(key), energy, beats: parts.bars as f64 * 4.0, parts: Some(parts) }
+    }
+
+    #[test]
+    fn transitions_choisies() {
+        // Outro de 16 mesures à la mesure 96 (sur 112), intro de 16 : fondu de 16 au début de l'outro.
+        let out = st(&[(Part::Intro, 16), (Part::Main, 32), (Part::Drop, 16), (Part::Break, 16), (Part::Drop, 16), (Part::Outro, 16)]);
+        let inn = st(&[(Part::Intro, 16), (Part::Main, 64), (Part::Outro, 16)]);
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(125.0, "8A", 3.0, &inn), Style::Equilibre, 20.0);
+        assert_eq!((t.kind, t.bars, t.out_bar, t.in_bar, t.semis, t.tempo_jump), ("fondu", 16.0, 96, 0, 0, false));
+        // Doux : un fondu de 32 mesures, mais l'intro du suivant n'en a que 16.
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(125.0, "8A", 3.0, &inn), Style::Doux, 20.0);
+        assert_eq!((t.bars, t.out_bar), (16.0, 96));
+        // Énergique : on sort après le deuxième drop, sur 8 mesures.
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(125.0, "8A", 3.0, &inn), Style::Energique, 20.0);
+        assert_eq!((t.kind, t.bars, t.out_bar), ("fondu", 8.0, 96));
+        // Tempos éloignés : écho, saut de tempo, entrée après l'intro.
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(174.0, "8A", 3.0, &inn), Style::Equilibre, 20.0);
+        assert_eq!((t.kind, t.tempo_jump, t.in_bar), ("echo", true, 16));
+        // Tonalités qui jurent : filtre ; un ton à côté : transposé.
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(124.0, "2B", 3.0, &inn), Style::Equilibre, 20.0);
+        assert_eq!(t.kind, "filtre");
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(124.0, "10A", 3.0, &inn), Style::Equilibre, 20.0);
+        assert_eq!(t.kind, "fondu");
+        assert!(t.semis != 0, "{t:?}");
+        // L'énergie chute : reverb.
+        let t = plan(&side(124.0, "8A", 4.5, &out), &side(124.0, "8A", 2.0, &inn), Style::Equilibre, 20.0);
+        assert_eq!(t.kind, "reverb");
+        // En retard (déjà dans l'outro) : la prochaine mesure de 4 possible, fondu raccourci.
+        let t = plan(&side(124.0, "8A", 3.0, &out), &side(125.0, "8A", 3.0, &inn), Style::Equilibre, 101.0);
+        assert_eq!(t.out_bar, 104);
+        assert!(t.bars <= 8.0 && t.out_bar + t.bars as u32 <= 112, "{t:?}");
+        // Sans structure : assez tôt pour finir, sur une phrase.
+        let none = Side { bpm: 124.0, key: None, energy: 3.0, beats: 100.0 * 4.0, parts: None };
+        let t = plan(&none, &none, Style::Equilibre, 10.0);
+        assert_eq!(t.out_bar % 4, 0);
+        assert!(t.out_bar + t.bars as u32 <= 100, "{t:?}");
+    }
+
+    #[test]
+    fn suivant_choisi() {
+        let root = Path::new("C:/m");
+        let entry = |name: &str, bpm: f64, key: &str| {
+            let mut e = Entry::new(root, root.join(format!("{name}.mp3")));
+            e.meta = Some(Meta { bpm, key: Some(key.into()), ..Default::default() });
+            e
+        };
+        let lib = [entry("DJ X - Un", 124.0, "8A"), entry("Autre - Deux", 124.5, "8A"), entry("Loin - Trois", 140.0, "3B")];
+        let cur = Target { bpm: 124.0, key: Key::from_camelot("8A") };
+        let cands: Vec<Cand> = lib.iter().map(|e| Cand { entry: e, energy: 3.0, votes: None }).collect();
+        assert_eq!(pick(&cands, Some(&cur), 3.0, &Recent::default()).unwrap().0, 0);
+        // Le même artiste vient de passer : on varie.
+        let recent = Recent { artists: vec!["dj x".into()], folders: vec![] };
+        assert_eq!(pick(&cands, Some(&cur), 3.0, &recent).unwrap().0, 1);
+        // Demandé par le public : passe devant, même un peu moins mixable.
+        let mut cands = cands;
+        cands[2].votes = Some(3);
+        cands[2].energy = 3.0;
+        let (i, why) = pick(&cands, Some(&Target { bpm: 136.0, key: Key::from_camelot("3B") }), 3.0, &Recent::default()).unwrap();
+        assert_eq!(i, 2);
+        assert!(why.starts_with("demandé par le public (3 votes)"));
+        assert_eq!(artist_of("Daft Punk - Da Funk"), Some("daft punk".into()));
+        assert_eq!(artist_of("Sans tiret"), None);
+        assert_eq!(Style::from_key("énergique"), Some(Style::Energique));
+    }
+}

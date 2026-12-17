@@ -58,14 +58,15 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 
 `platine live` ouvre une fenêtre de mixage avec de vrais boutons, à la souris :
 
-- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, [ÉCRAN](#écran-public), DEMANDES et ⏺ REC ;
+- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, [ÉCRAN](#écran-public), [PILOTE](#pilote-automatique--platine-mixe-seule), DEMANDES et ⏺ REC ;
 - **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : en mode **VINYL** (par défaut) tu scratches, le son suit ta main ; mode coupé, à l'arrêt elle déplace la lecture au temps près et en lecture elle pousse ou retient le morceau (pitch bend) ;
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
 - **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader, [transitions en un geste](#transitions-en-un-geste) et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
-- **bibliothèque** (redimensionnable), en six onglets :
+- **bibliothèque** (redimensionnable), en sept onglets :
   - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
   - FILE : la [file d'attente de la soirée](#file-dattente-de-la-soirée) : glisser pour réordonner, ORDONNER, CHARGER LE SUIVANT, chargement auto, [PLANIFIER…](#planifier-la-soirée) ;
+  - PILOTE : le [pilote automatique](#pilote-automatique--platine-mixe-seule) : marche, style, animations, le suivant et la transition prévus, MAINTENANT, +8 MESURES, AUTRE, et le journal de ses décisions ;
   - SPOTIFY : tes playlists (Importer en fait une liste Platine, Voir l'ouvre), titres likés, synchro, export de la soirée et playlist de la soirée en direct avec son QR code. Pas encore connecté : colle le Client ID de ton appli et clique Se connecter ;
   - DEMANDES : ouvre ou ferme la page du public ; les demandes, les plus votées d'abord, avec → A / → B pour charger celle qui est dans ta bibliothèque, ✓ (jouée), × (retirée) et le QR code à montrer ;
   - SAMPLER : les 8 pads (clic : joue, une boucle se lance et s'arrête) ; clic droit : enregistrer 1 à 8 mesures du master, corne de brume, sirène, le morceau sélectionné (coup unique ou boucle), vider ; un morceau glissé sur un pad devient son son ;
@@ -456,6 +457,39 @@ L'en-tête montre `⇄ A→B 5/16`. Tu peux toucher à tout pendant ce temps (fi
 - si le morceau suivant a une intro plus courte que la transition (8 mesures, par exemple), la transition prend sa longueur : son kick et ses basses arrivent au bon moment.
 
 Un morceau qui boucle n'est jamais quitté. L'en-tête affiche `AUTO`, et le journal dit ce qui a décidé (« début de l'outro → transition sur 16 mesures »). Écoute quand même le résultat.
+
+### Pilote automatique : Platine mixe seule
+
+**PILOTE** (en haut, l'onglet PILOTE, ou `pilote on`) donne les commandes à Platine. Elle choisit, charge, cale et enchaîne les morceaux toute la soirée, et explique chaque décision dans l'onglet PILOTE et le journal :
+
+1. **le suivant** : ta file d'attente (ou le [plan de soirée](#planifier-la-soirée)) d'abord ; sinon le meilleur de la bibliothèque selon le tempo, la tonalité, l'énergie voulue (celle du plan, sinon selon le style), la variété (pas deux fois le même artiste en 4 morceaux, des dossiers qui changent), tes étoiles et les **demandes du public** (une demande trouvée dans ta bibliothèque passe devant, puis elle est marquée jouée). Pose toi-même un morceau sur l'autre deck : il le prend ;
+2. **la transition** est décidée d'après la structure des deux morceaux :
+   - fondu calé sur l'intro du suivant et l'outro du sortant ;
+   - filtre si les tonalités jurent ;
+   - reverb si l'énergie redescend ;
+   - écho (ou spinback) avec **saut de tempo** si les tempos sont trop éloignés (124 → 174) ;
+3. **le moment** : sur une phrase de 8 mesures, au début de l'outro (en style énergique, après le deuxième drop), avec la place de finir ; le suivant démarre au bon endroit (après son intro pour une sortie franche) ;
+4. **l'harmonie** : une transposition d'un ou deux demi-tons quand elle accorde vraiment les deux morceaux ;
+5. **le tempo** glisse ensuite en douceur (0,3 % par mesure) vers celui du nouveau morceau ;
+6. **l'outro prolongée** : si le morceau finit avant que le suivant soit prêt, ses 4 dernières mesures bouclent en attendant ;
+7. **les animations**, dosées de 0 à 3 :
+   - 1 : écho sur la fin du sortant ;
+   - 2 : en plus, le suivant entre filtré et s'ouvre ;
+   - 3 : en plus, un éclat de reverb quand les basses changent ;
+8. **le filet de sécurité** : jamais de silence. Rien ne joue ? Il lance le morceau prêt, ou en charge un. Un deck qui joue sans qu'on l'entende ? Il remonte le crossfader et le volume. Un blanc de plus de 4 s ? Il enchaîne tout de suite. Un morceau qui ne se charge pas ? Il en prend un autre ;
+9. il utilise C ou D quand A ou B porte un set `.dj`, et les affiche.
+
+Trois styles : **doux** (fondus de 32 mesures, énergie stable), **équilibré** (16 mesures, énergie qui monte doucement), **énergique** (8 mesures, on sort après le deuxième drop). Tu gardes la main à tout moment :
+
+- **MAINTENANT** : enchaîner à la prochaine mesure ;
+- **+8 MESURES** : rester sur ce morceau ;
+- **AUTRE** : un autre suivant ;
+- **ANNULER** : arrêter la transition ;
+- `pilote off` : reprendre les commandes.
+
+Les morceaux pas encore analysés sont possibles en dernier recours (ils le sont au chargement) ; une bibliothèque analysée et notée (énergie) donne de bien meilleurs choix.
+
+En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les dernières décisions), `pilote style doux|equilibre|energique`, `pilote fx 0..3`, `pilote maintenant|prolonger|autre`.
 
 ### Transitions en un geste
 
@@ -874,7 +908,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.15.0.vsix --force
+code --install-extension platine-dj-0.16.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 

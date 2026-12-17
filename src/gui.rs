@@ -229,7 +229,17 @@ struct Snap {
     screen: bool,
     now_playing: Option<(usize, String)>,
     next_up: Option<String>,
+    /// Pilote automatique : style, animations, le suivant prévu, la transition (genre, mesures, attente), le journal.
+    pilot: Option<PilotSnap>,
     set: Settings,
+}
+
+struct PilotSnap {
+    style: crate::pilot::Style,
+    fx: u8,
+    next: Option<(String, usize, String)>,
+    transition: Option<(String, f32, f64, String)>,
+    log: Vec<String>,
 }
 
 struct PlanSnap {
@@ -318,6 +328,7 @@ impl Acts {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Tracks,
+    Pilot,
     Queue,
     Spotify,
     Requests,
@@ -366,6 +377,7 @@ impl Tab {
     fn key(self) -> &'static str {
         match self {
             Tab::Tracks => "morceaux",
+            Tab::Pilot => "pilote",
             Tab::Queue => "file",
             Tab::Spotify => "spotify",
             Tab::Requests => "demandes",
@@ -376,6 +388,7 @@ impl Tab {
     fn from_key(s: &str) -> Tab {
         match s {
             "file" => Tab::Queue,
+            "pilote" => Tab::Pilot,
             "spotify" => Tab::Spotify,
             "demandes" => Tab::Requests,
             "sampler" => Tab::Sampler,
@@ -728,6 +741,17 @@ impl Gui {
                 items: p.items.iter().map(|i| (i.at, i.len, i.want, i.energy)).collect(),
                 status,
             }),
+            pilot: c.pilot.as_ref().map(|p| PilotSnap {
+                style: p.style,
+                fx: p.fx,
+                next: p.next.as_ref().map(|n| (n.name.clone(), n.deck, n.why.clone())),
+                transition: p.next.as_ref().and_then(|n| {
+                    let (t, start) = (n.plan.as_ref()?, n.start?);
+                    let wait = (start - shared.pos_now() * 4.0) * 60.0 / shared.bpm().max(1.0) as f64;
+                    Some((t.kind.to_string(), t.bars, wait, t.why.clone()))
+                }),
+                log: p.log.iter().cloned().collect(),
+            }),
             screen: c.screen,
             now_playing: c.mix_target(&shared).map(|(d, _)| {
                 let name = match (&c.media[d], &c.decks[d]) {
@@ -819,6 +843,21 @@ impl eframe::App for Gui {
         let snap = self.snapshot();
         let mut acts = Acts::default();
         self.keys(&ctx, &snap, &mut acts);
+        // Pilote : les decks qu'il fait jouer ou prépare (C, D) s'affichent à la place d'un deck inactif.
+        if let Some(p) = &snap.pilot {
+            let busy = |d: usize| snap.decks[d].view.playing || p.next.as_ref().is_some_and(|n| n.1 == d);
+            for (a, b) in [(0usize, 2usize), (1, 3)] {
+                let shown = if a == 0 { self.left } else { self.right };
+                let other = if shown == a { b } else { a };
+                if busy(other) && !busy(shown) {
+                    if a == 0 {
+                        self.left = other;
+                    } else {
+                        self.right = other;
+                    }
+                }
+            }
+        }
         let bar = egui::Frame::new()
             .fill(PANEL)
             .inner_margin(egui::Margin::symmetric(12, 6));
@@ -1331,6 +1370,18 @@ impl Gui {
                     } else {
                         "demandes on"
                     });
+                }
+                let pilot_label = match s.pilot.as_ref().and_then(|p| p.transition.as_ref()) {
+                    Some((kind, _, wait, _)) if *wait > 0.0 => format!("PILOTE · {kind} {}", crate::live::clock(*wait)),
+                    _ => "PILOTE".into(),
+                };
+                if ui
+                    .add(pill(&pilot_label, s.pilot.is_some(), GREEN))
+                    .on_hover_text("Pilote automatique : Platine choisit, charge, cale et enchaîne seule (onglet PILOTE pour la régler)")
+                    .clicked()
+                {
+                    acts.cmd(if s.pilot.is_some() { "pilote off" } else { "pilote on" });
+                    self.tab = Tab::Pilot;
                 }
                 if ui
                     .add(pill("ÉCRAN", s.screen, TEAL))
@@ -2575,6 +2626,7 @@ impl Gui {
         match self.tab {
             Tab::Tracks => self.tracks_tab(ui, s, acts),
             Tab::Queue => self.queue_tab(ui, s, acts),
+            Tab::Pilot => self.pilot_tab(ui, s, acts),
             Tab::Spotify => self.spotify_tab(ui, s, acts),
             Tab::Requests => self.requests_tab(ui, s, acts),
             Tab::Sampler => self.sampler_tab(ui, s, acts),
@@ -2590,7 +2642,7 @@ impl Gui {
         let on = s.mfx.iter().filter(|u| u.0).count();
         let fx = if on > 0 { format!("EFFETS ({on})") } else { "EFFETS".into() };
         let queue = if s.queue_len > 0 { format!("FILE ({})", s.queue_len) } else { "FILE".into() };
-        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
             let r = ui.add(pill(&label, self.tab == tab, color));
             if r.clicked() {
                 self.tab = tab;
@@ -2785,6 +2837,99 @@ impl Gui {
         while self.screen_hist.len() > 360 {
             self.screen_hist.pop_front();
         }
+    }
+
+    /// Onglet PILOTE : marche, style, animations, ce qui est prévu, et pourquoi.
+    fn pilot_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        ui.horizontal(|ui| {
+            self.tabs(ui, s, acts);
+            let on = s.pilot.is_some();
+            if ui
+                .add(pill(if on { "● AUX COMMANDES" } else { "PRENDRE LES COMMANDES" }, on, GREEN))
+                .on_hover_text("Platine choisit, charge, cale et enchaîne les morceaux toute seule")
+                .clicked()
+            {
+                acts.cmd(if on { "pilote off" } else { "pilote on" });
+            }
+            let Some(p) = &s.pilot else { return };
+            ui.separator();
+            for st in crate::pilot::STYLES {
+                if ui.add(pill(st.label(), p.style == st, VIOLET)).clicked() {
+                    acts.cmd(format!("pilote style {}", st.key()));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("animations").small().color(DIM));
+            for n in 0..=3u8 {
+                if ui
+                    .add(pill(&n.to_string(), p.fx == n, ORANGE))
+                    .on_hover_text(match n {
+                        0 => "Aucune",
+                        1 => "Écho sur la fin du morceau qui sort",
+                        2 => "+ le suivant entre filtré et s'ouvre",
+                        _ => "+ un éclat de reverb quand les basses changent",
+                    })
+                    .clicked()
+                {
+                    acts.cmd(format!("pilote fx {n}"));
+                }
+            }
+            ui.separator();
+            if ui.add(pill("MAINTENANT", false, RED)).on_hover_text("Enchaîner à la prochaine mesure").clicked() {
+                acts.cmd("pilote maintenant");
+            }
+            if ui.add(pill("+8 MESURES", false, TEAL)).on_hover_text("Rester un peu plus sur ce morceau").clicked() {
+                acts.cmd("pilote prolonger");
+            }
+            if ui.add(pill("AUTRE", false, GOLD)).on_hover_text("Choisir un autre morceau suivant").clicked() {
+                acts.cmd("pilote autre");
+            }
+        });
+        ui.add_space(4.0);
+        let Some(p) = &s.pilot else {
+            ui.label(
+                RichText::new(
+                    "Le pilote choisit le suivant (ta file d'abord, sinon le meilleur de la bibliothèque : tempo, tonalité, énergie, variété, demandes du public), \
+                     décide la transition d'après la structure des deux morceaux, la cale sur les phrases, accorde les tonalités, fait glisser le tempo, \
+                     et ne laisse jamais de silence. Pose toi-même un morceau sur l'autre deck : il le prend.",
+                )
+                .color(DIM),
+            );
+            return;
+        };
+        egui::Frame::new().fill(PANEL).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 4)).show(ui, |ui| {
+            match &p.next {
+                Some((name, d, why)) => {
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new("ENSUITE").small().color(DIM));
+                        ui.label(RichText::new(name).strong().color(DECK[*d]));
+                        ui.label(RichText::new(format!("sur {} — {why}", deck_letter(*d))).color(DIM));
+                    });
+                    match &p.transition {
+                        Some((kind, bars, wait, why)) => {
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new("TRANSITION").small().color(DIM));
+                                ui.label(RichText::new(format!("{kind} · {bars} mesure{}", if *bars > 1.0 { "s" } else { "" })).strong().color(GREEN));
+                                ui.label(RichText::new(if *wait > 0.0 { format!("dans {}", crate::live::clock(*wait)) } else { "maintenant".into() }).monospace().color(TEXT));
+                                ui.label(RichText::new(why).color(DIM));
+                            });
+                        }
+                        None => {
+                            ui.label(RichText::new("chargement et analyse du suivant…").color(DIM));
+                        }
+                    }
+                }
+                None => {
+                    ui.label(RichText::new(if s.mixing { "transition en cours…" } else { "je choisis le suivant…" }).color(DIM));
+                }
+            }
+        });
+        ui.add_space(2.0);
+        egui::ScrollArea::vertical().id_salt("pilote-journal").auto_shrink([false; 2]).stick_to_bottom(true).show(ui, |ui| {
+            for l in &p.log {
+                ui.label(RichText::new(l).small().monospace().color(DIM));
+            }
+        });
     }
 
     /// Fenêtre du planificateur : durée, courbe, source, puis la file d'attente est remplie.

@@ -17,6 +17,7 @@ mod now;
 mod pattern;
 mod pads;
 mod plan;
+mod pilot;
 mod player;
 mod session;
 mod spotify;
