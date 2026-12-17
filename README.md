@@ -449,6 +449,31 @@ Cinq effets sur tout le mix, calés sur le tempo, après la table de mixage (ava
 
 L'écho et la reverb gardent leur traîne une dizaine de secondes après l'arrêt : coupe l'effet sur un temps fort, la queue finit proprement. Le filtre balayé descend et remonte sur la durée choisie (4 temps par défaut). Dans la fenêtre : onglet EFFETS, ou Ctrl+1 … 5.
 
+### Stems : voix, batterie, basse, mélodie
+
+Platine peut séparer un morceau en quatre couches (*stems*) et te laisser les doser en direct : garder la voix seule (acapella), couper la voix (instru), faire tourner la batterie d'un morceau sous la mélodie d'un autre.
+
+| | |
+|---|---|
+| **STEMS** sur un deck, ou `stems a` | sépare le morceau du deck A (la barre montre l'avancée : « STEMS 42 % ») |
+| VOIX · BATT · BASSE · MÉLO | une fois prêts, quatre boutons remplacent STEMS : clic = coupé / rétabli, clic droit = solo (reclic droit : tout revient) |
+| `stem a acapella` / `stem a instru` / `stem a tout` | voix seule, sans la voix, le morceau entier |
+| `stem a voix off` · `stem a basse solo` · `stem a batterie 0.5` | un stem coupé, seul, ou dosé (`on`, `off`, `solo`, `0..1` ou `40%`) |
+| `stems file` | prépare tous les morceaux de la [file d'attente](#file-dattente-de-la-soirée), un par un, en fond |
+| `stems` · `stems stop` · `stems vider` | état (en cours, en attente, taille du cache), arrêt, cache effacé |
+
+```powershell
+platine stems "D:\Musique\morceau.flac"              # prépare le cache
+platine stems "D:\Musique\morceau.flac" --wav stems  # et exporte « morceau - voix.wav », « - batterie », « - basse », « - mélodie »
+```
+
+**Comment ça marche** : la séparation passe par le modèle HT-Demucs (4 stems), exécuté par ONNX Runtime sur le processeur. Au premier usage, Platine télécharge le moteur ONNX Runtime officiel de Microsoft (78 Mo, empreinte SHA-256 vérifiée) puis le modèle (210 Mo), une seule fois. Rien de tout ça n'est lié au programme : sans stems, Platine ne télécharge rien.
+
+- **Durée** : environ 0,6 × la durée du morceau sur la moitié des cœurs (un morceau de 6 min ≈ 4 min). Prépare tes morceaux avant la soirée avec `stems file` ou `platine stems`. La variable `STEMMER_ORT_INTRA_THREADS` change le nombre de cœurs utilisés.
+- **Cache** : les stems sont gardés en FLAC dans `%LOCALAPPDATA%\platine\stems`, refaits seulement si le fichier change. Un morceau déjà séparé reçoit ses stems dès son chargement.
+- **Mémoire** : environ 200 Mo par morceau de 6 minutes chargé avec ses stems. Seuls la voix, la batterie et la basse sont gardées ; la mélodie est *le reste* (morceau − les trois), donc tous les stems à fond redonnent exactement le fichier d'origine.
+- **Qualité** : c'est un modèle, pas les pistes du studio. Une voix isolée garde souvent un peu de réverbération ou de nappe, et un instrument proche de la voix peut se retrouver dans la mauvaise couche. Écoute au casque avant de lancer une acapella.
+
 ### Effets rythmiques et pads
 
 | | |
@@ -532,7 +557,7 @@ En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les derni
 
 ### Transitions en un geste
 
-Sous le crossfader, quinze boutons enchaînent du morceau qui joue vers l'autre deck prêt, **sur la prochaine mesure** (aussi en console : `tr echo`, `tr filtre a b 8`, `tr` seul pour la liste) :
+Sous le crossfader, seize boutons enchaînent du morceau qui joue vers l'autre deck prêt, **sur la prochaine mesure** (aussi en console : `tr echo`, `tr filtre a b 8`, `tr` seul pour la liste) :
 
 | | |
 |---|---|
@@ -548,12 +573,13 @@ Sous le crossfader, quinze boutons enchaînent du morceau qui joue vers l'autre 
 | JET (`tr jet`) | un flanger « avion » balaie le master pendant un fondu court (2 mesures) |
 | REVERB (`tr reverb`) | la reverb du master monte sur le sortant, qui s'éclaircit ; le suivant entre quand elle se coupe, sa traîne s'éteint seule |
 | PONT (`tr pont`) | pour deux tempos différents : keylock sur les deux decks, **le tempo glisse** vers celui du suivant pendant un long mélange (16 mesures) avec échange des basses |
+| STEMS (`tr stems`) | **passage couche par couche** quand les deux decks ont leurs stems (8 mesures) : la batterie du suivant entre d'abord, puis sa basse remplace celle du sortant, puis sa mélodie pendant que la batterie du sortant s'arrête, enfin sa voix quand celle du sortant se tait |
 | FREIN / SPIN (`tr frein`, `tr spinback`) | une mesure de freinage (ou un spinback), puis le suivant sur la mesure d'après |
 | COUPE (`tr coupure`) | coupure nette sur la mesure |
 
 Le bouton « 4 m » règle la longueur des transitions longues, en orange (1 à 32 mesures ; clic droit : plus court). En console, sans nombre, chacune prend sa longueur habituelle (`tr basses` : 8, `tr pont` : 16…). Le suivant est synchronisé et lancé pile sur son temps. ✕ ANNULER (ou `mix cancel`) arrête en route et remet le filtre, la boucle, le roll, le gate et l'effet du master comme avant.
 
-Le pilote automatique varie aussi ses mélanges : là où il aurait fait un fondu (même tempo, tonalités qui vont ensemble), il tourne entre fondu, basses, boucle, filtre et hachage en style équilibré, fondu, basses, roll, hachage, jet et boucle en style énergique, fondu, basses et filtre en style doux, et plonge dans le drop du suivant quand l'énergie monte.
+Le pilote automatique varie aussi ses mélanges : là où il aurait fait un fondu (même tempo, tonalités qui vont ensemble), il tourne entre fondu, basses, boucle, filtre et hachage en style équilibré, fondu, basses, roll, hachage, jet et boucle en style énergique, fondu, basses et filtre en style doux, et plonge dans le drop du suivant quand l'énergie monte. Quand les deux morceaux ont leurs stems, AUTO choisit le passage par stems plutôt que l'échange des basses, et le pilote l'utilise une transition sur deux là où il aurait fait un fondu ou des basses.
 
 ### File d'attente de la soirée
 
@@ -793,9 +819,19 @@ Une demande est cochée « joué » sur la page dès que son morceau entre dans 
 
 **ÉCRAN** (en haut, ou `ecran`) ouvre une seconde fenêtre pour un projecteur ou une TV : glisse-la sur l'autre écran, puis double-clic ou F11 pour le plein écran (Échap pour en sortir). Elle montre :
 
-- des visuels calés sur le tempo et sur ce qu'on entend (basses, médiums, aigus lus dans la forme d'onde des morceaux qui jouent, ou le niveau du master pour un set `.dj`). Clic ou 1, 2, 3 pour changer : **pulsations** (un cœur qui bat sur les temps, des anneaux, des rayons pour les aigus), **onde** (les dernières secondes en miroir, aux couleurs des bandes), **sobre** (quatre temps qui s'allument) ;
+- des visuels calés sur le tempo et sur ce qu'on entend (basses, médiums, aigus lus dans la forme d'onde des morceaux qui jouent, ou le niveau du master pour un set `.dj`). Touches 1 à 6, ou clic pour passer au suivant :
+  1. **pulsations** : un cœur qui bat sur les temps, des anneaux, des rayons pour les aigus ;
+  2. **onde** : les dernières secondes en miroir, aux couleurs des bandes ;
+  3. **sobre** : quatre temps qui s'allument ;
+  4. **tunnel** : des anneaux qui foncent vers le public au rythme des temps, plus vite quand l'énergie monte ;
+  5. **étoiles** : un champ d'étoiles qui accélère sur les basses ;
+  6. **code** : le set `.dj` **en train de jouer** (voir plus bas) ;
+- **A** : le VJ automatique change de visuel à chaque nouvelle partie du morceau (intro, break, drop…) ou toutes les 16 mesures, et passe par la vue du code quand un set tourne ;
+- les couleurs suivent l'**ambiance** du morceau (chill, sombre, euphorique…), et chaque **drop** déclenche un flash ;
 - le morceau en cours, le suivant de la file et le tempo (clic droit ou T pour les cacher) ;
 - le QR code des [demandes](#demandes-du-public) quand la page est ouverte : « Demande ta chanson ».
+
+**Le code en action** (visuel 6) : le public voit le live coding comme toi. Pour chaque set `.dj` qui joue, l'écran affiche le fichier avec la mesure et le temps en cours. Chaque ligne de piste s'éclaire quand elle sonne, avec un vumètre dans la marge. Le pas joué du motif est surligné, et à droite défilent les notes de la mesure avec une tête de lecture. Une ligne que tu viens de modifier clignote en vert pendant 4 secondes, une piste coupée est grisée, une erreur s'affiche en rouge. En bas, les dernières commandes tapées (« > mix a b 16 ») ; sans set `.dj`, l'écran montre à la place l'état de la console écrit comme du code (morceaux, tempo, tonalité, volume, stems dosés, crossfader).
 
 ## Le langage `.dj`
 
@@ -995,6 +1031,8 @@ src/
   bilan.rs    bilan de soirée : transitions (phase, tonalités, étirement), sauts de niveau, limiteur, coach (note sur 10, conseils)
   profil.rs   énergie, ambiance et style estimés d'après le son
   publier.rs  mix prêt à publier : silences coupés, sonie, limiteur à anticipation, dither, FLAC (flacenc)
+  stems.rs    stems : HT-Demucs par ONNX Runtime (moteur téléchargé et vérifié au premier usage, chargé dynamiquement), file de préparation, cache FLAC
+  vj.rs       visuels de l'écran public : palettes d'ambiance, tunnel, étoiles, flash de drop, code du set en action (pistes, pas joués, lignes modifiées)
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL

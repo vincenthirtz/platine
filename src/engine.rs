@@ -34,6 +34,8 @@ pub enum Cmd {
     LoadPlayer { deck: usize, player: Box<Player> },
     /// Vide un deck.
     Eject(usize),
+    /// Stems du morceau d'un deck (None : les retirer). Ignorés s'ils n'ont pas la longueur du morceau chargé.
+    Stems { deck: usize, stems: Option<Arc<crate::media::Stems>> },
     /// Crossfader : 0 = côté A, 1 = côté B ; instantané (`bars` = 0) ou fondu sur N mesures.
     Xfade { to: f32, bars: f32 },
     /// Action datée : jouée quand le maître atteint le temps `beat` (transitions automatiques).
@@ -168,6 +170,8 @@ pub enum DeckOp {
     Fx { kind: u8, beats: f32, amt: f32 },
     /// Spinback sur N temps.
     Spinback(f32),
+    /// Niveau d'un stem : 0 voix, 1 batterie, 2 basse, 3 mélodie ; 0 … 1, lissé.
+    Stem(usize, f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -182,6 +186,7 @@ pub enum Garbage {
     Set(#[allow(dead_code)] Box<Set>),
     Player(#[allow(dead_code)] Box<Player>),
     Audio(#[allow(dead_code)] Arc<crate::media::Audio>),
+    Stems(#[allow(dead_code)] Arc<crate::media::Stems>),
     Buffer(#[allow(dead_code)] Vec<f32>),
 }
 
@@ -216,6 +221,8 @@ pub struct DeckView {
     pub rolling: bool,
     /// Décalage des temps du morceau sur ceux du maître, en temps (-0.5 … 0.5) ; NaN s'il ne joue pas.
     pub phase: f32,
+    /// Stems prêts : niveau de la voix, de la batterie, de la basse et de la mélodie.
+    pub stems: Option<[f32; 4]>,
 }
 
 const F_PLAYING: u32 = 1;
@@ -228,6 +235,7 @@ const F_INPUT: u32 = 64;
 const F_KEYLOCK: u32 = 128;
 const F_SLIP: u32 = 256;
 const F_ROLL: u32 = 512;
+const F_STEMS: u32 = 1024;
 
 /// État lisible depuis les autres threads (interface, horloge MIDI, Link).
 pub struct Shared {
@@ -269,6 +277,8 @@ pub struct Shared {
     deck_secs: [AtomicU64; DECKS],
     deck_bpm: [AtomicU32; DECKS],
     deck_flags: [AtomicU32; DECKS],
+    /// Niveaux des stems de chaque deck, 4 × 8 bits (voix, batterie, basse, mélodie).
+    deck_stems: [AtomicU32; DECKS],
     deck_loop: [AtomicU32; DECKS],
     deck_phase: [AtomicU32; DECKS],
     /// Écoute de l'entrée (pour `follow`) : échantillons poussés, et position du maître au dernier.
@@ -311,6 +321,7 @@ impl Shared {
             deck_secs: std::array::from_fn(|_| AtomicU64::new(0)),
             deck_bpm: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_flags: std::array::from_fn(|_| AtomicU32::new(0)),
+            deck_stems: std::array::from_fn(|_| AtomicU32::new(u32::MAX)),
             deck_loop: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_phase: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             tap_count: AtomicU64::new(0),
@@ -418,7 +429,18 @@ impl Shared {
             slip: f & F_SLIP != 0,
             rolling: f & F_ROLL != 0,
             phase: f32::from_bits(self.deck_phase[d].load(SeqCst)),
+            stems: (f & F_STEMS != 0).then(|| {
+                let g = self.deck_stems[d].load(SeqCst);
+                [0, 8, 16, 24].map(|s| ((g >> s) & 255) as f32 / 255.0)
+            }),
         }
+    }
+    /// Tests : stems prêts sur `d`, à ces niveaux.
+    #[cfg(test)]
+    pub fn test_stems(&self, d: usize, g: [f32; 4]) {
+        self.deck_flags[d].fetch_or(F_STEMS, SeqCst);
+        let g = g.map(|x| (x * 255.0).round() as u32);
+        self.deck_stems[d].store(g[0] | g[1] << 8 | g[2] << 16 | g[3] << 24, SeqCst);
     }
     /// Tests : un morceau qui joue sur `d` à `bpm`, synchronisé ou non, meneur ou non.
     #[cfg(test)]
@@ -925,6 +947,24 @@ impl Engine {
                 self.players[deck] = Some(player);
             }
             Cmd::Eject(deck) => self.clear_deck(deck.min(DECKS - 1)),
+            Cmd::Stems { deck, stems } => {
+                let fits = |p: &Player| stems.as_ref().is_none_or(|s| s.frames() == p.audio.frames());
+                match self.players.get_mut(deck).and_then(|p| p.as_deref_mut()) {
+                    Some(p) if fits(p) => {
+                        if stems.is_none() {
+                            p.stem_gain = [1.0; 4];
+                        }
+                        if let Some(old) = std::mem::replace(&mut p.stems, stems) {
+                            self.dispose(Garbage::Stems(old));
+                        }
+                    }
+                    _ => {
+                        if let Some(s) = stems {
+                            self.dispose(Garbage::Stems(s));
+                        }
+                    }
+                }
+            }
             Cmd::At { beat, what } => {
                 if let Some(slot) = self.at.iter_mut().find(|s| s.is_none()) {
                     *slot = Some((beat, what));
@@ -1203,6 +1243,7 @@ impl Engine {
                     DeckOp::Spinback(beats) => p.spinback(beats.clamp(0.25, 8.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
                     DeckOp::Roll(b) => p.roll(b.clamp(0.0, 4.0)),
                     DeckOp::Brake(beats) => p.brake(beats.clamp(0.25, 16.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
+                    DeckOp::Stem(k, g) if k < 4 => p.stem_gain[k] = g.clamp(0.0, 1.0),
                     _ => {}
                 }
             }
@@ -1310,6 +1351,9 @@ impl Engine {
                 f |= if p.start_at.is_some() { F_WAIT } else { 0 };
                 f |= if p.keylock { F_KEYLOCK } else { 0 };
                 f |= if p.slip { F_SLIP } else { 0 };
+                f |= if p.stems.is_some() { F_STEMS } else { 0 };
+                let g = p.stem_gain.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u32);
+                self.shared.deck_stems[d].store(g[0] | g[1] << 8 | g[2] << 16 | g[3] << 24, SeqCst);
                 f |= if p.rolling() { F_ROLL } else { 0 };
                 let phase = if self.playing && p.playing { ((p.beat() - self.pos * 4.0 + 0.5).rem_euclid(1.0) - 0.5) as f32 } else { f32::NAN };
                 self.shared.deck_phase[d].store(phase.to_bits(), SeqCst);
@@ -2471,5 +2515,33 @@ mod tests {
         load(&mut e, 0, "bpm 90\nkick \"bd*4\"");
         run(&mut e, 2.5);
         assert_eq!(e.bpm, 120.0);
+    }
+    #[test]
+    fn stems_rattaches_et_doses() {
+        let shared = Arc::new(Shared::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(8);
+        let mut e = Engine::new(48000.0, shared.clone(), Some(tx), None);
+        let p = clicks(120.0, 0.0, 4.0);
+        let frames = p.audio.frames();
+        e.handle(Cmd::LoadPlayer { deck: 0, player: p });
+        let stems = |n: usize| Some(Arc::new(crate::media::Stems { data: std::array::from_fn(|_| vec![0i16; n * 2]) }));
+        // D'une autre longueur : ce ne sont pas les siens, renvoyés pour être libérés ailleurs.
+        e.handle(Cmd::Stems { deck: 0, stems: stems(frames - 10) });
+        run(&mut e, 0.02);
+        assert!(shared.deck(0).stems.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Garbage::Stems(_))));
+        e.handle(Cmd::Stems { deck: 0, stems: stems(frames) });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Stem(0, 0.0) });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Stem(2, 0.5) });
+        run(&mut e, 0.02);
+        let g = shared.deck(0).stems.expect("stems publiés");
+        assert_eq!(g[0], 0.0);
+        assert!((g[2] - 0.5).abs() < 0.01 && g[1] == 1.0 && g[3] == 1.0);
+        // Retirés : niveaux remis, ancien tampon libéré hors du thread audio.
+        e.handle(Cmd::Stems { deck: 0, stems: None });
+        run(&mut e, 0.02);
+        assert!(shared.deck(0).stems.is_none());
+        assert!(matches!(rx.try_recv(), Ok(Garbage::Stems(_))));
+        assert_eq!(e.players[0].as_ref().unwrap().stem_gain, [1.0; 4]);
     }
 }

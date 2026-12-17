@@ -122,7 +122,7 @@ fn bytes<T: BitRepr>(x: &T) -> Result<Vec<u8>, String> {
 }
 
 /// Écrit le FLAC trame par trame ; l'en-tête (durée, empreinte MD5) est réécrit à la fin.
-struct FlacOut {
+pub(crate) struct FlacOut {
     file: std::io::BufWriter<std::fs::File>,
     stream: Stream,
     fb: FrameBuf,
@@ -133,7 +133,7 @@ struct FlacOut {
 }
 
 impl FlacOut {
-    fn create(path: &Path, sr: u32) -> Result<FlacOut, String> {
+    pub(crate) fn create(path: &Path, sr: u32) -> Result<FlacOut, String> {
         let err = |e: &dyn std::fmt::Debug| format!("FLAC : {e:?}");
         let mut stream = Stream::new(sr as usize, 2, 16).map_err(|e| err(&e))?;
         stream.stream_info_mut().set_block_sizes(BLOCK, BLOCK).map_err(|e| err(&e))?;
@@ -151,7 +151,7 @@ impl FlacOut {
         })
     }
 
-    fn push(&mut self, l: i32, r: i32) -> Result<(), String> {
+    pub(crate) fn push(&mut self, l: i32, r: i32) -> Result<(), String> {
         self.block.push(l);
         self.block.push(r);
         if self.block.len() == BLOCK * 2 { self.frame() } else { Ok(()) }
@@ -170,7 +170,7 @@ impl FlacOut {
         Ok(())
     }
 
-    fn finish(mut self) -> Result<(), String> {
+    pub(crate) fn finish(mut self) -> Result<(), String> {
         self.frame()?;
         let info = self.stream.stream_info_mut();
         // La dernière trame, plus courte, ne compte pas dans la taille minimale (norme FLAC) : sans

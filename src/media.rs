@@ -27,6 +27,18 @@ impl Audio {
     }
 }
 
+/// Stems d'un morceau : voix, batterie et basse, stéréo entrelacé en 16 bits, à la fréquence et à la
+/// longueur du morceau. La mélodie (tout le reste) n'est pas gardée : c'est le morceau moins les trois.
+pub struct Stems {
+    pub data: [Vec<i16>; 3],
+}
+
+impl Stems {
+    pub fn frames(&self) -> usize {
+        self.data[0].len() / 2
+    }
+}
+
 /// Forme d'onde réduite, pour l'affichage : une colonne par 10 ms environ.
 pub struct Wave {
     /// Colonnes par seconde.

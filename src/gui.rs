@@ -206,12 +206,17 @@ struct Snap {
     live: Option<crate::spotify::LiveState>,
     link: Option<usize>,
     crates: Vec<String>,
+    /// Séparation de stems en cours, et morceaux en attente.
+    stems_job: Option<crate::stems::Progress>,
+    stems_waiting: Vec<PathBuf>,
     lib_len: usize,
     scanning: bool,
     mixing: bool,
     loop_size: f32,
     /// Page des demandes ouverte : adresse et demandes (les plus votées d'abord).
     requests: Option<(String, Vec<ReqSnap>)>,
+    /// Écran public ouvert : les sets qui jouent, pour la vue « code ».
+    code: Vec<crate::vj::CodeDeck>,
     /// Pads du sampler : nom du son (None : vide), en boucle ?
     pads: Vec<Option<(String, bool)>>,
     pads_on: u32,
@@ -429,6 +434,15 @@ struct Gui {
     right: usize,
     pads: [PadMode; DECKS],
     meters: [f32; DECKS],
+    /// Niveau récent de chaque piste des sets (case du moteur), pour la vue « code » de l'écran.
+    track_lv: Vec<f32>,
+    /// Écran public : étoiles, flash du drop, section en cours, mode VJ automatique, dernière mesure vue, horloge.
+    vj_stars: crate::vj::Stars,
+    vj_flash: f32,
+    vj_part: Option<crate::structure::Part>,
+    vj_auto: bool,
+    vj_bar: i64,
+    vj_clock: f64,
     master: (f32, f32),
     limiter: f32,
     query: String,
@@ -518,6 +532,13 @@ impl Gui {
             right: 1,
             pads: [PadMode::Hot; DECKS],
             meters: [0.0; DECKS],
+            track_lv: vec![0.0; DECKS * MAX_TRACKS],
+            vj_stars: Default::default(),
+            vj_flash: 0.0,
+            vj_part: None,
+            vj_auto: false,
+            vj_bar: 0,
+            vj_clock: 0.0,
             master: (0.0, 0.0),
             limiter: 0.0,
             query: String::new(),
@@ -617,9 +638,13 @@ impl Gui {
             self.log.pop_front();
         }
         for d in 0..DECKS {
-            let peak = (0..MAX_TRACKS)
-                .map(|t| self.shared.take_track_peak(d * MAX_TRACKS + t))
-                .fold(0.0, f32::max);
+            let mut peak = 0.0f32;
+            for t in 0..MAX_TRACKS {
+                let i = d * MAX_TRACKS + t;
+                let v = self.shared.take_track_peak(i);
+                self.track_lv[i] = v.max(self.track_lv[i] * 0.85);
+                peak = peak.max(v);
+            }
             self.meters[d] = peak.max(self.meters[d] * 0.85);
         }
         let (l, r) = self.shared.take_peaks();
@@ -711,10 +736,25 @@ impl Gui {
                 .filter(|u| !u.is_empty()),
             link: c.link.as_ref().map(|_| c.link_peers),
             crates: c.crates.iter().map(|k| k.name.clone()).collect(),
+            stems_job: crate::stems::progress(),
+            stems_waiting: c.stems_q.lock().map(|q| q.waiting.iter().cloned().collect()).unwrap_or_default(),
             lib_len: c.library.len(),
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
             loop_size: c.loop_size,
+            code: if c.screen {
+                (0..DECKS)
+                    .filter_map(|d| {
+                        let f = c.decks[d].as_ref()?;
+                        let v = f.history.get(f.cursor)?;
+                        let prev = f.cursor.checked_sub(1).and_then(|i| f.history.get(i)).map(|p| p.src.as_str());
+                        let tracks: Vec<_> = f.tracks.iter().map(|t| (t.name.clone(), t.slot, c.mutes.contains(&t.name), t.track.clone())).collect();
+                        Some(crate::vj::code_deck(d, &f.file_name, &v.src, prev, v.at.elapsed().as_secs_f32(), &tracks, f.error.clone()))
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
             requests: c.crowd.as_ref().map(|srv| {
                 let reqs = srv
                     .board
@@ -2296,6 +2336,46 @@ impl Gui {
                         acts.op(move |c, sh| mix_into(c, d, sh));
                     }
                 });
+                // Stems : voix, batterie, basse, mélodie (clic : coupe / rétablit ; clic droit : seul).
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 3.0;
+                    match v.stems {
+                        Some(g) => {
+                            const LABELS: [&str; 4] = ["VOIX", "BATT", "BASSE", "MÉLO"];
+                            const COLORS: [Color32; 4] = [VIOLET, ORANGE, RED, BLUE];
+                            let solo = |k: usize| (0..4).all(|i| (g[i] > 0.5) == (i == k));
+                            for k in 0..4 {
+                                let name = crate::stems::NAMES[k];
+                                let r = ui
+                                    .add_sized(Vec2::new(35.0, 24.0), pill(LABELS[k], g[k] > 0.5, COLORS[k]))
+                                    .on_hover_text(format!("{name} : clic pour couper ou rétablir, clic droit pour l'écouter seule (re-clic droit : tout)"));
+                                if r.clicked() {
+                                    acts.op(move |c, sh| c.toggle_stem(d, k, sh));
+                                } else if r.secondary_clicked() {
+                                    let want: [Option<f32>; 4] = if solo(k) { [Some(1.0); 4] } else { std::array::from_fn(|i| Some(if i == k { 1.0 } else { 0.0 })) };
+                                    acts.op(move |c, sh| c.set_stems(d, want, sh));
+                                }
+                            }
+                        }
+                        None => {
+                            let job = s.stems_job.as_ref().filter(|p| p.path == t.path);
+                            let (label, tip) = match job {
+                                Some(p) => (
+                                    p.frac.map_or_else(|| "STEMS …".to_string(), |f| format!("STEMS {:.0} %", f * 100.0)),
+                                    format!("{} en cours, en fond : la musique continue", p.stage),
+                                ),
+                                None if s.stems_waiting.contains(&t.path) => ("STEMS (en attente)".into(), "Dans la file de séparation".into()),
+                                None => (
+                                    "STEMS".into(),
+                                    "Sépare le morceau en voix, batterie, basse et mélodie (en fond, gardé en cache). La première fois, Platine télécharge le séparateur (290 Mo)".into(),
+                                ),
+                            };
+                            if ui.add_sized(Vec2::new(148.0, 24.0), pill(&label, job.is_some(), VIOLET)).on_hover_text(tip).clicked() && job.is_none() {
+                                acts.op(move |c, sh| c.stems_deck(d, sh));
+                            }
+                        }
+                    }
+                });
             });
             // Pitch.
             let pct = if t.meta.bpm > 0.0 {
@@ -2613,7 +2693,8 @@ impl Gui {
             // Transitions en un geste, du morceau qui joue vers l'autre deck prêt.
             ui.add_space(2.0);
             ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
+                ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
                 let bars = self.tr_bars;
                 let tips = [
                     ("AUTO", "auto", "Platine choisit la transition qui va le mieux aux deux morceaux (tempo, tonalité, énergie, structure)"),
@@ -2628,21 +2709,22 @@ impl Gui {
                     ("JET", "jet", "Le flanger du master balaie le sortant, puis le suivant"),
                     ("REVERB", "reverb", "La reverb du master monte, le suivant entre quand elle se coupe"),
                     ("PONT", "pont", "Tempos différents : le tempo glisse vers celui du suivant pendant le fondu (keylock)"),
+                    ("STEMS", "stems", "Couche par couche : le suivant entre par sa batterie, puis prend la basse, la mélodie et la voix (il faut ses stems)"),
                     ("FREIN", "frein", "Une mesure de freinage de platine, puis le suivant"),
                     ("SPIN", "spinback", "Spinback, puis le suivant sur la mesure d'après"),
                     ("COUPE", "coupure", "Coupure nette sur la prochaine mesure"),
                 ];
                 for (label, kind, tip) in tips {
-                    let long = matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont");
+                    let long = matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont" | "stems");
                     let tip = if long { format!("{tip} — sur {bars} mesures") } else { tip.to_string() };
-                    if ui.add(pill(label, false, if kind == "auto" { GREEN } else if long { ORANGE } else { VIOLET })).on_hover_text(tip).clicked() {
+                    if ui.add(pill_sized(label, false, if kind == "auto" { GREEN } else if long { ORANGE } else { VIOLET }, 10.5)).on_hover_text(tip).clicked() {
                         acts.op(move |c, sh| {
                             c.transition(kind, (None, None), long.then_some(bars), sh);
                         });
                     }
                 }
                 let r = ui
-                    .add(pill(&format!("{bars} m"), false, DIM))
+                    .add(pill_sized(&format!("{bars} m"), false, DIM, 10.5))
                     .on_hover_text("Longueur des transitions longues (orange) — clic : suivante, clic droit : précédente");
                 const LENS: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
                 let i = LENS.iter().position(|l| *l == bars).unwrap_or(2);
@@ -2841,8 +2923,8 @@ impl Gui {
         let rect = ui.max_rect();
         let resp = ui.allocate_rect(rect, Sense::click());
         let (f11, esc, keys) = ctx.input(|i| {
-            let k = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3].map(|k| i.key_pressed(k));
-            (i.key_pressed(egui::Key::F11), i.key_pressed(egui::Key::Escape), (k, i.key_pressed(egui::Key::T)))
+            let k = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3, egui::Key::Num4, egui::Key::Num5, egui::Key::Num6].map(|k| i.key_pressed(k));
+            (i.key_pressed(egui::Key::F11), i.key_pressed(egui::Key::Escape), (k, i.key_pressed(egui::Key::T), i.key_pressed(egui::Key::A)))
         });
         if f11 || resp.double_clicked() {
             ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
@@ -2854,11 +2936,14 @@ impl Gui {
                 self.screen_style = i as u8;
             }
         }
+        if keys.2 {
+            self.vj_auto = !self.vj_auto;
+        }
         if keys.1 || resp.secondary_clicked() {
             self.screen_text = !self.screen_text;
         }
         if resp.clicked() {
-            self.screen_style = (self.screen_style + 1) % 3;
+            self.screen_style = (self.screen_style + 1) % 6;
         }
         let [bass, mid, high] = self.screen_levels(s);
         let running = self.shared.running.load(std::sync::atomic::Ordering::Relaxed);
@@ -2871,6 +2956,38 @@ impl Gui {
         let c = rect.center();
         let h = rect.height().min(rect.width());
         let t = ctx.input(|i| i.time) as f32;
+        // Ce qu'on entend : énergie, ambiance et section du morceau qui passe dans la salle.
+        let heard = s.now_playing.as_ref().and_then(|(d, _)| match &s.decks[*d].content {
+            Content::Track(tr) => Some((tr, s.decks[*d].view.secs)),
+            _ => None,
+        });
+        let (energy, mood, part) = heard.map_or((3.0, None, None), |(tr, secs)| {
+            let bar = (tr.meta.beat_at(secs) / 4.0).floor().max(0.0) as u32;
+            let part = tr.parts.as_ref().and_then(|p| p.sections.iter().find(|x| bar >= x.bar && bar < x.bar + x.bars)).map(|x| x.part);
+            (tr.meta.energy.unwrap_or(3.0), tr.meta.mood.clone(), part)
+        });
+        let now = ctx.input(|i| i.time);
+        let dt = (now - self.vj_clock).clamp(0.0, 0.1) as f32;
+        self.vj_clock = now;
+        // VJ automatique : un autre visuel toutes les 16 mesures et à chaque changement de section.
+        let order: &[u8] = if s.code.is_empty() { &[0, 3, 1, 4] } else { &[0, 3, 5, 1, 4, 5] };
+        let next = order.iter().position(|x| *x == self.screen_style).map_or(order[0], |i| order[(i + 1) % order.len()]);
+        let bar = beats.div_euclid(4.0) as i64;
+        if part != self.vj_part {
+            if part == Some(Part::Drop) && running {
+                self.vj_flash = 1.0;
+            }
+            if self.vj_auto && self.vj_part.is_some() {
+                self.screen_style = next;
+            }
+            self.vj_part = part;
+        } else if self.vj_auto && running && bar != self.vj_bar && bar.rem_euclid(16) == 0 {
+            self.screen_style = next;
+        }
+        self.vj_bar = bar;
+        self.vj_flash = (self.vj_flash - dt * 1.6).max(0.0);
+        let m = crate::vj::Moment { beats, running, bass, mid, high, t, energy, part, flash: self.vj_flash };
+        let pal = crate::vj::palette(mood.as_deref(), color);
         match self.screen_style {
             // Pulsations : un cœur qui bat sur les temps, des anneaux qui s'éloignent, des rayons pour les aigus.
             0 => {
@@ -2915,6 +3032,20 @@ impl Gui {
                 }
                 p.line_segment([egui::pos2(rect.left(), c.y), egui::pos2(rect.right(), c.y)], Stroke::new(1.0 + 3.0 * pulse, color.gamma_multiply(0.4 + 0.6 * pulse)));
             }
+            // Tunnel et étoiles, aux couleurs de l'ambiance du morceau.
+            3 => crate::vj::tunnel(&p, rect, &m, pal),
+            4 => self.vj_stars.draw(&p, rect, &m, dt, pal),
+            // Le code en action : le set qui joue (ou l'état de la console), sur fond d'étoiles.
+            5 => {
+                self.vj_stars.draw(&p, rect, &m, dt, pal);
+                let top = if self.screen_text { h * 0.16 } else { h * 0.04 };
+                let bottom = if self.screen_text && s.now_playing.is_some() { h * 0.2 } else { h * 0.04 };
+                let area = Rect::from_min_max(egui::pos2(rect.left() + h * 0.04, rect.top() + top), egui::pos2(rect.right() - h * 0.04, rect.bottom() - bottom));
+                let state = screen_state(s);
+                let cmds: Vec<String> = self.history.iter().rev().take(3).rev().cloned().collect();
+                let lv = &self.track_lv;
+                crate::vj::code(&p, area, &s.code, &state, &cmds, &m, &|slot| lv.get(slot).copied().unwrap_or(0.0), &|d| DECK[d.min(DECKS - 1)], pal[2]);
+            }
             // Sobre : quatre temps qui s'allument.
             _ => {
                 let beat = beats.rem_euclid(4.0) as usize;
@@ -2928,6 +3059,7 @@ impl Gui {
                 }
             }
         }
+        crate::vj::flash(&p, rect, &m);
         if self.screen_text {
             let big = (h * 0.075).clamp(18.0, 72.0);
             let margin = h * 0.05;
@@ -2954,7 +3086,7 @@ impl Gui {
             p.text(
                 egui::pos2(c.x, rect.top() + 14.0),
                 Align2::CENTER_TOP,
-                "double-clic ou F11 : plein écran · clic ou 1 2 3 : visuels · clic droit ou T : textes",
+                if self.vj_auto { "double-clic ou F11 : plein écran · clic ou 1 … 6 : visuels (6 : le code) · A : VJ AUTO (actif) · clic droit ou T : textes" } else { "double-clic ou F11 : plein écran · clic ou 1 … 6 : visuels (6 : le code) · A : VJ automatique · clic droit ou T : textes" },
                 FontId::proportional(13.0),
                 DIM,
             );
@@ -4623,9 +4755,14 @@ fn beats_txt(b: f32) -> String {
 
 /// Bouton arrondi, allumé ou non.
 fn pill(text: &str, on: bool, color: Color32) -> egui::Button<'static> {
+    pill_sized(text, on, color, 12.0)
+}
+
+/// Pastille plus petite (rangées serrées : transitions).
+fn pill_sized(text: &str, on: bool, color: Color32, size: f32) -> egui::Button<'static> {
     let txt = RichText::new(text.to_string())
         .strong()
-        .size(12.0)
+        .size(size)
         .color(if on { Color32::BLACK } else { color });
     egui::Button::new(txt)
         .fill(if on { color } else { PANEL2 })
@@ -4732,6 +4869,29 @@ fn knob(
         out = Some((value + dv).clamp(min, max));
     }
     resp.on_hover_text(format!("{value:.2} (double-clic : neutre)"));
+    out
+}
+
+/// L'état de la console écrit comme du code, pour la vue « code » de l'écran quand aucun set ne joue.
+fn screen_state(s: &Snap) -> Vec<String> {
+    let mut out = Vec::new();
+    for (d, ds) in s.decks.iter().enumerate() {
+        if let Content::Track(t) = &ds.content {
+            let l = deck_letter(d).to_ascii_lowercase();
+            let key = ds.key.map(|k| k.camelot()).unwrap_or_else(|| "?".into());
+            let play = if ds.view.playing { "  // ▶" } else { "" };
+            out.push(format!("deck {l} \"{}\"  bpm {:.1}  key {key}  vol {:.2}{play}", t.name, ds.view.bpm, ds.strip.vol));
+            if let Some(g) = ds.view.stems
+                && g.iter().any(|x| *x < 0.99)
+            {
+                out.push(format!("  stem {l}  {}", crate::live::stems_line(g)));
+            }
+        }
+    }
+    out.push(format!("xf {:.2}", s.xf));
+    if s.mixing {
+        out.push("tr …  // transition en cours".into());
+    }
     out
 }
 

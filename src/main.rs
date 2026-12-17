@@ -25,9 +25,11 @@ mod player;
 mod session;
 mod spotify;
 mod steps;
+mod stems;
 mod structure;
 mod samples;
 mod tui;
+mod vj;
 mod voice;
 
 use std::path::{Path, PathBuf};
@@ -206,6 +208,19 @@ fn print_import(r: &spotify::Imported) {
 }
 
 /// `platine analyse dossier` : tempo, gain… de tous les morceaux, sur plusieurs cœurs.
+fn cmd_stems(args: &[String]) -> Result<(), String> {
+    let usage = "usage : platine stems <fichier> [--wav <dossier>]";
+    let (mut file, mut wav, mut it) = (None, None, args.iter());
+    while let Some(a) = it.next() {
+        match a.as_str() {
+            "--wav" => wav = Some(PathBuf::from(it.next().ok_or("--wav : il manque le dossier")?)),
+            _ if file.is_none() => file = Some(a),
+            _ => return Err(usage.into()),
+        }
+    }
+    stems::separate_file(Path::new(file.ok_or(usage)?), wav.as_deref())
+}
+
 fn cmd_analyse(args: &[String]) -> Result<(), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
     let dir = args.iter().find(|a| !a.starts_with("--")).ok_or("usage : platine analyse <dossier> [--force]")?;
@@ -285,6 +300,7 @@ Platine — DJ live coding
       --normalize                       crête à -1 dBFS (même gain pour toutes les pistes)
   platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
   platine analyse <dossier> [--force]  pré-analyse tes morceaux (tempo, tonalité, gain) : rien à attendre en soirée
+  platine stems <fichier> [--wav <dossier>]  sépare un morceau en voix, batterie, basse, mélodie (gardé pour le live) ; --wav les écrit en WAV
   platine devices                       liste les sorties et les entrées audio
   platine midi                          liste les ports MIDI (numéro ou morceau de nom)
   platine spotify login <client-id>     connecte Platine à ton compte Spotify (titres seulement, jamais le son)
@@ -313,6 +329,7 @@ fn main() {
         Some("midi") => midi::list(),
         Some("analyse" | "analyze") => cmd_analyse(&args[1..]),
         Some("spotify") => cmd_spotify(&args[1..]),
+        Some("stems") => cmd_stems(&args[1..]),
         Some(p) if p.ends_with(".dj") || media::is_media(Path::new(p)) => cmd_live(&args),
         Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
     };

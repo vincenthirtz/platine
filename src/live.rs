@@ -558,7 +558,7 @@ fn title_of(p: &Path) -> String {
 }
 
 /// Transitions toutes prêtes (`transition NOM`).
-pub const TRANSITIONS: [&str; 15] = ["fondu", "basses", "filtre", "echo", "boucle", "roll", "drop", "hachage", "jet", "reverb", "pont", "frein", "spinback", "coupure", "auto"];
+pub const TRANSITIONS: [&str; 16] = ["fondu", "basses", "filtre", "echo", "boucle", "roll", "drop", "hachage", "jet", "reverb", "pont", "frein", "spinback", "coupure", "stems", "auto"];
 
 /// Nom de transition tapé (accents, anglais, abréviations) → nom de `TRANSITIONS`.
 pub fn transition_kind(kind: &str) -> Option<&'static str> {
@@ -577,9 +577,24 @@ pub fn transition_kind(kind: &str) -> Option<&'static str> {
         "frein" | "brake" => "frein",
         "spinback" | "spin" => "spinback",
         "coupure" | "coupe" | "cut" => "coupure",
+        "stems" | "couches" | "layers" => "stems",
         "auto" => "auto",
         _ => return None,
     })
+}
+
+/// « voix ● · batterie ○ · basse ● · mélodie 50 % ».
+pub fn stems_line(g: [f32; 4]) -> String {
+    crate::stems::NAMES
+        .iter()
+        .zip(g)
+        .map(|(n, x)| match x {
+            x if x > 0.99 => format!("{n} ●"),
+            x if x < 0.01 => format!("{n} ○"),
+            x => format!("{n} {:.0} %", x * 100.0),
+        })
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// « filtre sur 4 mesures », « écho », « pont de tempo sur 16 mesures ».
@@ -591,9 +606,10 @@ pub fn transition_label(kind: &str, bars: f64) -> String {
         "pont" => "pont de tempo",
         "hachage" => "hachage (gate)",
         "jet" => "jet (flanger)",
+        "stems" => "passage par stems",
         k => k,
     };
-    if matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont") {
+    if matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont" | "stems") {
         format!("{name} sur {bars} mesure{}", if bars > 1.0 { "s" } else { "" })
     } else {
         name.to_string()
@@ -716,6 +732,8 @@ pub struct Control {
     analysing: Arc<AtomicBool>,
     /// Liste d'achats (morceaux Spotify absents de la bibliothèque).
     pub achats: crate::achats::Achats,
+    /// Séparation des stems : morceaux en attente (un seul calcul à la fois, dans un thread).
+    pub stems_q: Arc<Mutex<crate::stems::Queue>>,
     /// Import automatique : surveillance de Téléchargements (None : coupé), son dossier, derniers rangés.
     inbox: Option<notify::RecommendedWatcher>,
     pub inbox_dir: Option<PathBuf>,
@@ -872,6 +890,7 @@ impl Control {
             publish_auto: true,
             coach_last: None,
             achats: Default::default(),
+            stems_q: Default::default(),
             inbox: None,
             inbox_dir: None,
             imported: std::collections::VecDeque::new(),
@@ -1574,10 +1593,20 @@ impl Control {
             match res {
                 Ok((audio, meta, fresh, wave, parts)) => {
                     let secs = audio.secs();
+                    let frames = audio.frames();
                     let mut p = Player::new(Arc::new(audio), meta.bpm, meta.first_beat, meta.cue);
                     p.keylock = c.keylock[deck];
                     let p = p.with_gain(c.gain_for(&meta, deck));
                     let _ = tx.send(Cmd::LoadPlayer { deck, player: Box::new(p) });
+                    // Stems déjà calculés : chargés à côté, puis rattachés (le moteur vérifie qu'ils vont avec).
+                    if crate::stems::cached(&path) {
+                        let (tx, path) = (tx.clone(), path.clone());
+                        thread::spawn(move || {
+                            if let Some(s) = crate::stems::load(&path, frames) {
+                                let _ = tx.send(Cmd::Stems { deck, stems: Some(Arc::new(s)) });
+                            }
+                        });
+                    }
                     // Reprise de session : le morceau revient là où il en était (en pause).
                     if let Some(secs) = c.pending_seek[deck].take() {
                         let _ = tx.send(Cmd::Deck { deck, op: DeckOp::Cue { secs, play: false } });
@@ -2210,6 +2239,9 @@ impl Control {
             let beat = outm.meta.beat_at(v.secs);
             let mut t = crate::pilot::plan(&out_side, &in_side, p.style, beat / 4.0);
             t.kind = crate::pilot::vary(t.kind, p.style, p.mixes, &out_side, &in_side);
+            if matches!(t.kind, "fondu" | "basses") && p.mixes % 2 == 1 && shared.deck(cd).stems.is_some() && shared.deck(nd).stems.is_some() {
+                t.kind = "stems";
+            }
             let mut start = ((master + (t.out_bar as f64 * 4.0 - beat)) / 4.0).round() * 4.0;
             if v.looping {
                 start = ((master + 1.5) / 4.0).ceil() * 4.0;
@@ -3148,6 +3180,9 @@ impl Control {
         self.timed(after, Timed::Deck(from, DeckOp::Eq(0, 1.0)));
         self.planned.push((after, Planned::Eq(from, 0, 1.0)));
         self.timed_filter(after, from, 0.0);
+        for k in 0..4 {
+            self.timed(after, Timed::Deck(from, DeckOp::Stem(k, 1.0)));
+        }
         let (sa, sb) = (self.strips[from].assign, self.strips[to].assign);
         if !((sa == SIDE_A && sb == SIDE_B) || (sa == SIDE_B && sb == SIDE_A)) {
             let v = vol.max(0.5);
@@ -3217,6 +3252,8 @@ impl Control {
                 return false;
             };
             let (k, b, why) = crate::pilot::choose(&o, &i);
+            // Deux morceaux séparés : on passe la main couche par couche plutôt que par les seules basses.
+            let (k, why) = if k == "basses" && shared.deck(from).stems.is_some() && shared.deck(to).stems.is_some() { ("stems", format!("{why} ; les deux ont leurs stems : couche par couche")) } else { (k, why) };
             say(format!("  auto → {} : {why}", transition_label(k, b as f64)));
             return self.transition(k, (Some(from), Some(to)), Some(bars.unwrap_or(b)), shared);
         }
@@ -3232,13 +3269,17 @@ impl Control {
             say(format!("  transition : {fl} ne joue pas"));
             return false;
         }
+        if kind == "stems" && shared.deck(to).stems.is_none() {
+            say(format!("  transition par stems : {tl} n'a pas encore ses stems (`stems {}`, ou `tr basses`)", tl.to_ascii_lowercase()));
+            return false;
+        }
         if self.mixing.is_some() {
             say("  transition : une autre est déjà en cours (`mix cancel` pour l'arrêter)");
             return false;
         }
         let default = match kind {
             "filtre" | "reverb" | "boucle" => 4.0,
-            "basses" => 8.0,
+            "basses" | "stems" => 8.0,
             "pont" => 16.0,
             "jet" | "hachage" => 2.0,
             _ => 1.0,
@@ -3401,6 +3442,36 @@ impl Control {
                 self.plan_release(from, to, b0 + len, vol);
                 b0 + len
             }
+            // Passage par stems : le suivant entre par sa batterie ; au quart, les basses changent de
+            // deck ; à la moitié, sa mélodie entre et la batterie du sortant se tait ; aux trois quarts,
+            // sa voix prend la place de celle du sortant, qui finit de s'effacer.
+            "stems" => {
+                let out_stems = shared.deck(from).stems.is_some();
+                for (k, g) in [0.0, 1.0, 0.0, 0.0].into_iter().enumerate() {
+                    self.deck_cmd(to, DeckOp::Stem(k, g));
+                }
+                self.plan_start(to, b0, shared);
+                let q = (bars / 4.0).max(0.25).round().max(1.0) * 4.0;
+                let q = if q * 4.0 > len { (len / 4.0).max(1.0) } else { q };
+                self.plan_blend(from, to, b0, 1.0, 0.0, 0.5);
+                self.timed(b0 + q, Timed::Deck(to, DeckOp::Stem(2, 1.0)));
+                self.timed(b0 + q, Timed::Deck(from, DeckOp::Eq(0, 0.0)));
+                self.planned.push((b0 + q, Planned::Eq(from, 0, 0.0)));
+                self.timed(b0 + 2.0 * q, Timed::Deck(to, DeckOp::Stem(3, 1.0)));
+                if out_stems {
+                    self.timed(b0 + 2.0 * q, Timed::Deck(from, DeckOp::Stem(1, 0.0)));
+                }
+                self.timed(b0 + 3.0 * q, Timed::Deck(to, DeckOp::Stem(0, 1.0)));
+                if out_stems {
+                    self.timed(b0 + 3.0 * q, Timed::Deck(from, DeckOp::Stem(0, 0.0)));
+                    self.timed(b0 + 3.0 * q, Timed::Deck(from, DeckOp::Stem(3, 0.0)));
+                }
+                let end = b0 + len;
+                self.plan_blend(from, to, (end - 4.0).max(b0 + 3.0 * q), 1.0, 0.5, 1.0);
+                self.plan_release(from, to, end, vol);
+                note = if out_stems { ", couche par couche".into() } else { format!(", couche par couche ({fl} sans stems : ses basses puis son volume)") };
+                end
+            }
             // Pont de tempo : fondu avec basses échangées, pendant que le tempo glisse vers celui du suivant.
             _ => {
                 let target = self.media[to].as_ref().map_or(shared.bpm(), |m| m.meta.bpm as f32);
@@ -3477,6 +3548,9 @@ impl Control {
             // On laisse les deux decks entendus, basses rétablies.
             self.set_deck_eq(from, 0, 1.0);
             self.set_deck_eq(to, 0, 1.0);
+            for (d, k) in [from, to].into_iter().flat_map(|d| (0..4).map(move |k| (d, k))) {
+                self.deck_cmd(d, DeckOp::Stem(k, 1.0));
+            }
             say(format!("  mix annulé : {} et {} jouent tous les deux (crossfader et volumes à reprendre à la main)", deck_letter(from), deck_letter(to)));
         }
     }
@@ -4083,6 +4157,136 @@ impl Control {
             let more = if failed > 0 { format!(" ({failed} illisible(s) ou sans tempo)") } else { String::new() };
             say(format!("  ✓ analyse finie : {done} morceau(x){more} — énergie, ambiance et style estimés (survole les barres d'énergie ; `find hypnotique`, `find techno`…)"));
         });
+    }
+
+    // ─── Stems ──────────────────────────────────────────────────────────────
+
+    /// Ajoute des morceaux à la file de séparation (`front` : avant les autres) et la lance.
+    /// Chaque morceau séparé est rattaché aux decks qui le portent. Rend le nombre ajouté.
+    pub fn stems_want(&mut self, paths: Vec<PathBuf>, front: bool) -> usize {
+        let busy = crate::stems::progress().map(|p| p.path);
+        let added = {
+            let mut q = self.stems_q.lock().unwrap();
+            let fresh: Vec<PathBuf> = paths.into_iter().filter(|p| !q.waiting.contains(p) && busy.as_ref() != Some(p)).collect();
+            let n = fresh.len();
+            if front {
+                for p in fresh.into_iter().rev() {
+                    q.waiting.push_front(p);
+                }
+            } else {
+                q.waiting.extend(fresh);
+            }
+            n
+        };
+        let me = self.me.clone();
+        let tx = self.tx.clone();
+        crate::stems::run(&self.stems_q, say, move |path, s| {
+            let Some(ctl) = me.upgrade() else { return };
+            let c = ctl.lock().unwrap();
+            for d in 0..DECKS {
+                if c.media[d].as_ref().is_some_and(|m| !m.loading && m.path == path) {
+                    let _ = tx.send(Cmd::Stems { deck: d, stems: Some(s.clone()) });
+                    let l = deck_letter(d).to_ascii_lowercase();
+                    say(format!("  ✓ {} : stems en place — `stem {l} acapella`, `stem {l} instru`, `stem {l} voix off`, `tr stems`", deck_letter(d)));
+                }
+            }
+        });
+        added
+    }
+
+    /// `stems a` : sépare le morceau du deck, ou rattache ses stems déjà calculés.
+    pub fn stems_deck(&mut self, d: usize, shared: &Shared) {
+        let dl = deck_letter(d);
+        let Some(m) = self.track(d) else {
+            say(format!("  stems : pas de morceau sur {dl}"));
+            return;
+        };
+        if shared.deck(d).stems.is_some() {
+            say(format!("  {dl} : stems déjà en place — `stem {} acapella`, `stem {} voix off`…", dl.to_ascii_lowercase(), dl.to_ascii_lowercase()));
+            return;
+        }
+        let (path, name, mins) = (m.path.clone(), m.name.clone(), (m.secs / 60.0).ceil().max(1.0));
+        let cached = crate::stems::cached(&path);
+        self.stems_want(vec![path], true);
+        if cached {
+            say(format!("  ⏳ {dl} : stems de « {name} » déjà calculés, chargement…"));
+        } else if !crate::stems::installed() {
+            say("  ⏳ stems : première séparation — Platine télécharge d'abord ONNX Runtime (Microsoft, 78 Mo) et le modèle HT-Demucs (210 Mo), une seule fois ; ensuite, de l'ordre d'une minute de calcul par minute de musique, en fond");
+        } else {
+            say(format!("  ⏳ {dl} : séparation de « {name} » en fond (≈ {mins:.0} min) — la musique continue"));
+        }
+    }
+
+    /// `stems file` : prépare les stems des morceaux de la file d'attente.
+    pub fn stems_prepare_queue(&mut self) {
+        let todo: Vec<PathBuf> = self.queue.iter().filter(|p| !crate::stems::cached(p)).cloned().collect();
+        if todo.is_empty() {
+            say(if self.queue.is_empty() { "  stems : la file d'attente est vide" } else { "  stems : tous les morceaux de la file ont déjà leurs stems" });
+            return;
+        }
+        let n = self.stems_want(todo, false);
+        say(format!("  ⏳ stems : {n} morceau(x) de la file à séparer, l'un après l'autre en fond (`stems` pour suivre, `stems stop` pour arrêter)"));
+    }
+
+    pub fn stems_stop(&mut self) {
+        let mut q = self.stems_q.lock().unwrap();
+        let n = q.waiting.len();
+        q.stop = true;
+        q.waiting.clear();
+        say(if crate::stems::progress().is_some() {
+            format!("  stems : {n} en attente annulé(s) ; le morceau en cours finit sa séparation")
+        } else {
+            format!("  stems : {n} en attente annulé(s)")
+        });
+    }
+
+    pub fn stems_show(&self, shared: &Shared) {
+        let (bytes, n) = crate::stems::cache_size();
+        say(format!(
+            "  stems : {} — cache : {n} morceau(x), {:.1} Go ({})",
+            if crate::stems::installed() { "séparateur installé" } else { "séparateur pas encore installé (téléchargé à la première séparation : 290 Mo)" },
+            bytes as f64 / 1e9,
+            crate::stems::dir().display()
+        ));
+        if let Some(p) = crate::stems::progress() {
+            let name = p.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            say(format!("  en cours : « {name} » — {}{}", p.stage, p.frac.map(|f| format!(" {:.0} %", f * 100.0)).unwrap_or_default()));
+        }
+        let waiting = self.stems_q.lock().unwrap().waiting.len();
+        if waiting > 0 {
+            say(format!("  en attente : {waiting} morceau(x)"));
+        }
+        for d in 0..DECKS {
+            if let (Some(m), Some(g)) = (self.track(d), shared.deck(d).stems) {
+                say(format!("  {} « {} » : {}", deck_letter(d), m.name, stems_line(g)));
+            }
+        }
+        say("  `stems a` sépare le morceau de A · `stems file` prépare la file d'attente · `stem a acapella|instru|tout` · `stem a voix off|on|solo|0.5` · `stems stop` · `stems vider`");
+    }
+
+    /// Règle les stems d'un deck (None : inchangé).
+    pub fn set_stems(&mut self, d: usize, want: [Option<f32>; 4], shared: &Shared) {
+        let Some(mut g) = shared.deck(d).stems else {
+            let l = deck_letter(d).to_ascii_lowercase();
+            say(format!("  pas de stems sur {} : `stems {l}` les calcule", deck_letter(d)));
+            return;
+        };
+        for (k, w) in want.iter().enumerate() {
+            if let Some(x) = w {
+                g[k] = x.clamp(0.0, 1.0);
+                self.deck_cmd(d, DeckOp::Stem(k, g[k]));
+            }
+        }
+        say(format!("  {} : {}", deck_letter(d), stems_line(g)));
+    }
+
+    /// Un stem allumé / éteint (clic dans la fenêtre).
+    pub fn toggle_stem(&mut self, d: usize, k: usize, shared: &Shared) {
+        if let Some(g) = shared.deck(d).stems {
+            let mut want = [None; 4];
+            want[k] = Some(if g[k] > 0.5 { 0.0 } else { 1.0 });
+            self.set_stems(d, want, shared);
+        }
     }
 
     // ─── Liste d'achats et import des achats ────────────────────────────────
@@ -5115,6 +5319,7 @@ Morceaux
   mix a b [16] | mix b     transition de A vers B sur 16 mesures : B part calé, crossfader en fondu, basses échangées à mi-chemin, A s'arrête
   mix cancel | mixbars 8   arrête la transition | longueur par défaut
   tr KIND [D] [D] [N]      transition en un geste (N mesures) : fondu basses filtre echo boucle roll drop hachage jet reverb pont frein spinback coupure
+  tr stems [D] [N]         passage couche par couche : batterie, puis basse, mélodie et voix du suivant (stems des deux decks)
   tr auto [D]              Platine choisit selon les deux morceaux (tempo, tonalités, énergie, intro / outro) et dit pourquoi
   automix [on|off|liste]   enchaîne seul (la file d'attente, sinon les suggestions, ou une liste) pendant que tu fais une pause
   file | file add [D|N]    file d'attente de la soirée | ajoute le morceau du deck D (ou le n° N de find / suggest)
@@ -5151,6 +5356,9 @@ Morceaux
   achats retire N | maj     ne plus proposer le n° N | relire la bibliothèque (et Spotify) pour sortir ce qui est arrivé
   achats import [on|off|?]  import automatique : archives Bandcamp et fichiers Beatport téléchargés → rangés dans ta musique et analysés
   achats import CHEMIN      range tout de suite un fichier ou un dossier déjà téléchargé
+  stems a | stems file       sépare le morceau de A en voix, batterie, basse, mélodie (en fond, gardé en cache) | prépare la file d'attente
+  stem a acapella|instru|tout  voix seule | sans la voix | tout le morceau
+  stem a voix off|on|solo|0.5  un stem coupé, rétabli, seul ou dosé (batterie, basse, melodie aussi) | `stems` : état, `stems stop`, `stems vider`
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
   publier [FICHIER] [lufs N]  mix prêt à publier : silences coupés, fondus, sonie -11 LUFS, crêtes -1 dB, FLAC (+ MP3 si ffmpeg)
   publier auto on|off      publie seul à chaque `rec off` (activé par défaut)
@@ -5237,6 +5445,30 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
     let Some(d) = parts.get(1).and_then(|w| deck_of(w)) else { return false };
     let usage = |u: &str| say(format!("  usage : {u}"));
     match parts {
+        ["stem", _] => match shared.deck(d).stems {
+            Some(g) => say(format!("  {} : {}", deck_letter(d), stems_line(g))),
+            None => say(format!("  pas de stems sur {} : `stems {}` les calcule", deck_letter(d), deck_letter(d).to_ascii_lowercase())),
+        },
+        ["stem", _, "acapella" | "acap" | "vocal"] => c.set_stems(d, [Some(1.0), Some(0.0), Some(0.0), Some(0.0)], shared),
+        ["stem", _, "instru" | "instrumental" | "sansvoix"] => c.set_stems(d, [Some(0.0), Some(1.0), Some(1.0), Some(1.0)], shared),
+        ["stem", _, "tout" | "reset" | "all" | "on"] => c.set_stems(d, [Some(1.0); 4], shared),
+        ["stem", _, name] => match crate::stems::stem_of(name) {
+            Some(k) => c.toggle_stem(d, k, shared),
+            None => usage("stem D acapella|instru|tout | stem D voix|batterie|basse|melodie [on|off|solo|0..1]"),
+        },
+        ["stem", _, name, v] => match (crate::stems::stem_of(name), *v) {
+            (Some(k), "solo") => c.set_stems(d, std::array::from_fn(|i| Some(if i == k { 1.0 } else { 0.0 })), shared),
+            (Some(k), v) => match (v, num(v.trim_end_matches('%'))) {
+                ("on", _) => c.set_stems(d, std::array::from_fn(|i| (i == k).then_some(1.0)), shared),
+                ("off", _) => c.set_stems(d, std::array::from_fn(|i| (i == k).then_some(0.0)), shared),
+                (_, Some(x)) => {
+                    let x = if v.ends_with('%') || x > 1.0 { x / 100.0 } else { x };
+                    c.set_stems(d, std::array::from_fn(|i| (i == k).then_some(x)), shared)
+                }
+                _ => usage("stem D voix|batterie|basse|melodie on|off|solo|0..1"),
+            },
+            _ => usage("stem D voix|batterie|basse|melodie on|off|solo|0..1"),
+        },
         ["eq", _, "reset"] => {
             for b in 0..3 {
                 c.set_deck_eq(d, b, 1.0);
@@ -5880,6 +6112,23 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             c.analysing.store(false, Ordering::Relaxed);
             say("  analyse : arrêt demandé (le morceau en cours se termine)");
         }
+        ["stems"] => c.stems_show(shared),
+        ["stems", "file" | "queue" | "prepare" | "prepa"] => c.stems_prepare_queue(),
+        ["stems", "stop"] => c.stems_stop(),
+        ["stems", "vider" | "clear"] => {
+            if crate::stems::progress().is_some() {
+                say("  stems : une séparation est en cours (`stems stop`, puis réessaie)");
+            } else {
+                match crate::stems::clear_cache() {
+                    Ok(()) => say("  stems : cache vidé (les morceaux seront séparés à nouveau à la demande)"),
+                    Err(e) => say(format!("  stems : {e}")),
+                }
+            }
+        }
+        ["stems", w] => match deck_of(w) {
+            Some(d) => c.stems_deck(d, shared),
+            None => say("  usage : stems [a|b|c|d|file|stop|vider]"),
+        },
         ["achats"] => c.achats_show(),
         ["achats", "page" | "ouvrir" | "html"] => c.achats_page(),
         ["achats", "retire" | "ignore", n] if n.parse::<usize>().is_ok() => c.achats_ignore(n.parse().unwrap_or(0)),
@@ -6108,10 +6357,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 102] = [
+            const CMDS: [&str; 104] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -7700,6 +7949,46 @@ mod tests {
         c.external = true;
         c.set_tempo(None, 130.0, &sh);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn transition_par_stems() {
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let track = |n: &str| Some(TrackDeck { path: format!("{n}.mp3").into(), name: n.into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
+        let at = |rx: &mpsc::Receiver<Cmd>| -> Vec<(f64, Timed)> { rx.try_iter().filter_map(|c| if let Cmd::At { beat, what } = c { Some((beat, what)) } else { None }).collect() };
+        let mut c = ctl.lock().unwrap();
+        c.media[0] = track("a");
+        c.media[1] = track("b");
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        sh.test_pos(2.9);
+        let _ = rx.try_iter().count();
+        // Sans stems sur le deck qui entre : refusé, rien n'est programmé.
+        assert!(!c.transition("stems", (None, None), None, &sh));
+        assert!(c.mixing.is_none());
+        sh.test_stems(0, [1.0; 4]);
+        sh.test_stems(1, [1.0; 4]);
+        let _ = rx.try_iter().count();
+        // 8 mesures depuis le temps 16 : basse du suivant au temps 24, mélodie à 32, voix à 40, fin à 48.
+        assert!(c.transition("stems", (None, None), None, &sh));
+        let all: Vec<Cmd> = rx.try_iter().collect();
+        let now: Vec<_> = all.iter().filter_map(|m| if let Cmd::Deck { deck: 1, op: DeckOp::Stem(k, g) } = m { Some((*k, *g)) } else { None }).collect();
+        assert_eq!(now, [(0, 0.0), (1, 1.0), (2, 0.0), (3, 0.0)], "il entre par sa batterie seule");
+        let v: Vec<(f64, Timed)> = all.into_iter().filter_map(|c| if let Cmd::At { beat, what } = c { Some((beat, what)) } else { None }).collect();
+        for want in [(24.0, Timed::Deck(1, DeckOp::Stem(2, 1.0))), (24.0, Timed::Deck(0, DeckOp::Eq(0, 0.0))), (32.0, Timed::Deck(1, DeckOp::Stem(3, 1.0))), (32.0, Timed::Deck(0, DeckOp::Stem(1, 0.0))), (40.0, Timed::Deck(1, DeckOp::Stem(0, 1.0))), (40.0, Timed::Deck(0, DeckOp::Stem(0, 0.0))), (48.0, Timed::Deck(0, DeckOp::Pause)), (49.0, Timed::Deck(0, DeckOp::Stem(1, 1.0)))] {
+            assert!(v.contains(&want), "{want:?} manque");
+        }
+        // Annulée : les stems des deux decks reviennent.
+        c.mix_cancel();
+        let back: Vec<_> = rx.try_iter().filter_map(|m| if let Cmd::Deck { deck, op: DeckOp::Stem(k, g) } = m { Some((deck, k, g)) } else { None }).collect();
+        assert_eq!(back.len(), 8);
+        assert!(back.iter().all(|(_, _, g)| *g == 1.0));
+        // Auto entre deux morceaux séparés, même tempo et même tonalité : couche par couche.
+        assert!(c.transition("auto", (None, None), None, &sh));
+        assert!(at(&rx).iter().any(|(_, w)| matches!(w, Timed::Deck(1, DeckOp::Stem(0, 1.0)))));
+        c.mix_cancel();
     }
 
     #[test]

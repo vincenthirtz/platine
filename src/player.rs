@@ -4,7 +4,7 @@
 
 use std::sync::Arc;
 
-use crate::media::Audio;
+use crate::media::{Audio, Stems};
 
 /// Écart de phase (en temps) ramené entre -0.5 et 0.5 : on vise le temps le plus proche.
 fn wrap(x: f64) -> f64 {
@@ -33,6 +33,11 @@ struct Grain {
 
 pub struct Player {
     pub audio: Arc<Audio>,
+    /// Stems du morceau (voix, batterie, basse ; la mélodie est le reste), s'ils sont prêts.
+    pub stems: Option<Arc<Stems>>,
+    /// Niveau voulu de chaque stem : voix, batterie, basse, mélodie (0 … 1), et niveau lissé.
+    pub stem_gain: [f32; 4],
+    stem_cur: [f32; 4],
     /// Grille du morceau : tempo d'origine et premier temps de mesure (secondes).
     pub bpm: f64,
     pub first_beat: f64,
@@ -95,6 +100,9 @@ impl Player {
         let sr = audio.sr as f64;
         Player {
             audio,
+            stems: None,
+            stem_gain: [1.0; 4],
+            stem_cur: [1.0; 4],
             bpm,
             first_beat,
             pos: (cue_secs * sr).max(0.0),
@@ -126,6 +134,39 @@ impl Player {
             scratch: None,
             svel: 0.0,
             scratch_shadow: false,
+        }
+    }
+
+    /// Un échantillon du morceau à `pos`, stems dosés. Tout ouvert : le fichier tel quel.
+    /// Sinon : mélodie × tout + chaque stem × (son niveau − celui de la mélodie), puisque la
+    /// mélodie est ce qui reste du morceau une fois voix, batterie et basse retirées.
+    #[inline]
+    fn src(&self, pos: f64) -> (f32, f32) {
+        let (l, r) = read(&self.audio.data, pos);
+        let Some(s) = self.stems.as_deref() else { return (l, r) };
+        let g = self.stem_cur;
+        if g.iter().all(|x| (x - 1.0).abs() < 1e-4) {
+            return (l, r);
+        }
+        let (mut l, mut r) = (l * g[3], r * g[3]);
+        for (k, d) in s.data.iter().enumerate() {
+            let w = g[k] - g[3];
+            if w.abs() > 1e-4 {
+                let (a, b) = read(d, pos);
+                l += a * w;
+                r += b * w;
+            }
+        }
+        (l, r)
+    }
+
+    /// Les niveaux des stems rejoignent la consigne en ≈ 10 ms (pas de clic).
+    #[inline]
+    fn smooth_stems(&mut self) {
+        if self.stems.is_some() {
+            for k in 0..4 {
+                self.stem_cur[k] += (self.stem_gain[k] - self.stem_cur[k]) * 0.002;
+            }
         }
     }
 
@@ -399,6 +440,7 @@ impl Player {
     /// Un échantillon stéréo. `master_beat` : position du maître en temps (None s'il est arrêté).
     #[inline]
     pub fn render(&mut self, master_bpm: f64, master_beat: Option<f64>, out_sr: f64) -> (f32, f32) {
+        self.smooth_stems();
         if let (Some(at), Some(mb)) = (self.start_at, master_beat)
             && mb >= at
         {
@@ -445,10 +487,10 @@ impl Player {
         }
         let rate = self.step * tempo * (1.0 + self.corr + self.bend) * speed;
         // Pendant le freinage, pas de keylock : la hauteur descend avec la vitesse, comme un disque.
-        let (mut l, mut r) = if self.stretching() && !braking { self.stretch(out_sr) } else { read(&self.audio.data, self.pos) };
+        let (mut l, mut r) = if self.stretching() && !braking { self.stretch(out_sr) } else { self.src(self.pos) };
         if self.old_left > 0 {
             let a = self.old_left as f32 / XFADE as f32;
-            let (ol, or) = read(&self.audio.data, self.old);
+            let (ol, or) = self.src(self.old);
             l = l * (1.0 - a) + ol * a;
             r = r * (1.0 - a) + or * a;
             self.old += rate.max(0.0);
@@ -496,10 +538,10 @@ impl Player {
             *s = (*s + normal).min(max);
         }
         self.env += (1.0 - self.env) * 0.01;
-        let (mut l, mut r) = read(&self.audio.data, self.pos);
+        let (mut l, mut r) = self.src(self.pos);
         if self.old_left > 0 {
             let a = self.old_left as f32 / XFADE as f32;
-            let (ol, or) = read(&self.audio.data, self.old);
+            let (ol, or) = self.src(self.old);
             l = l * (1.0 - a) + ol * a;
             r = r * (1.0 - a) + or * a;
             self.old_left -= 1;
@@ -538,15 +580,16 @@ impl Player {
             self.grains = [g, Grain { s, k: 0, st: self.step * self.shift }];
         }
         let (mut l, mut r) = (0.0, 0.0);
-        for g in self.grains.iter_mut() {
+        for i in 0..2 {
+            let g = self.grains[i];
             if g.k < n {
                 // Hann périodique : deux fenêtres décalées d'une demi-longueur somment à 1.
                 let w = 0.5 - 0.5 * (std::f32::consts::TAU * g.k as f32 / n as f32).cos();
-                let (a, b) = read(&self.audio.data, g.s + g.k as f64 * g.st);
+                let (a, b) = self.src(g.s + g.k as f64 * g.st);
                 l += a * w;
                 r += b * w;
             }
-            g.k += 1;
+            self.grains[i].k += 1;
         }
         (l, r)
     }
@@ -596,9 +639,26 @@ impl Player {
     }
 }
 
+/// Échantillon d'un tampon : flottant (le morceau) ou 16 bits (les stems).
+pub trait Sample: Copy {
+    fn f(self) -> f32;
+}
+impl Sample for f32 {
+    #[inline]
+    fn f(self) -> f32 {
+        self
+    }
+}
+impl Sample for i16 {
+    #[inline]
+    fn f(self) -> f32 {
+        self as f32 * (1.0 / 32768.0)
+    }
+}
+
 /// Lecture interpolée (Hermite à 4 points) dans un tampon stéréo entrelacé.
 #[inline]
-fn read(d: &[f32], pos: f64) -> (f32, f32) {
+pub(crate) fn read<T: Sample>(d: &[T], pos: f64) -> (f32, f32) {
     let n = d.len() / 2;
     if n < 4 {
         return (0.0, 0.0);
@@ -607,7 +667,7 @@ fn read(d: &[f32], pos: f64) -> (f32, f32) {
     let t = (pos - pos.floor()) as f32;
     let at = |k: isize, c: usize| -> f32 {
         let k = k.clamp(0, n as isize - 1) as usize;
-        d[k * 2 + c]
+        d[k * 2 + c].f()
     };
     let h = |c: usize| {
         let (y0, y1, y2, y3) = (at(i - 1, c), at(i, c), at(i + 1, c), at(i + 2, c));
@@ -952,5 +1012,40 @@ mod tests {
         assert!(p.playing);
         assert!((p.secs() - (at + 0.4)).abs() < 0.01, "reprise en slip : {} au lieu de {}", p.secs(), at + 0.4);
         assert!(!p.scratching());
+    }
+    #[test]
+    fn stems_doses_et_fichier_intact() {
+        // Quatre « instruments » : le morceau est leur somme ; les stems gardent voix, batterie, basse.
+        let (sr, n) = (44100.0f32, 4410);
+        let wave = |f: f32, a: f32| (0..n).map(move |i| a * (std::f32::consts::TAU * f * i as f32 / sr).sin());
+        let src: [Vec<f32>; 4] = [wave(440.0, 0.2).collect(), wave(97.0, 0.25).collect(), wave(55.0, 0.3).collect(), wave(1250.0, 0.1).collect()];
+        let q = |x: f32| (x * 32768.0).round() as i16;
+        let mut data = Vec::with_capacity(n * 2);
+        for i in 0..n {
+            let s: f32 = src.iter().map(|v| v[i]).sum();
+            data.extend([s, s]);
+        }
+        let mut p = Player::new(Arc::new(Audio { data, sr }), 120.0, 0.0, 0.0);
+        let stems: [Vec<i16>; 3] = std::array::from_fn(|k| src[k].iter().flat_map(|x| [q(*x), q(*x)]).collect());
+        p.stems = Some(Arc::new(Stems { data: stems }));
+        let at = 1234.25;
+        // Tout ouvert : exactement le fichier.
+        assert_eq!(p.src(at), read(&p.audio.data, at));
+        let near = |a: (f32, f32), b: f32| (a.0 - b).abs() < 2e-3 && (a.1 - b).abs() < 2e-3;
+        let only = |ks: &[usize]| ks.iter().map(|k| read(&src[*k].iter().flat_map(|x| [*x, *x]).collect::<Vec<_>>(), at).0).sum::<f32>();
+        // A cappella : la voix seule.
+        p.stem_cur = [1.0, 0.0, 0.0, 0.0];
+        assert!(near(p.src(at), only(&[0])), "{:?} / {}", p.src(at), only(&[0]));
+        // Instrumental : tout sauf la voix (la mélodie vient du reste du morceau).
+        p.stem_cur = [0.0, 1.0, 1.0, 1.0];
+        assert!(near(p.src(at), only(&[1, 2, 3])));
+        // Mélodie seule, basse à moitié.
+        p.stem_cur = [0.0, 0.0, 0.5, 1.0];
+        assert!(near(p.src(at), only(&[3]) + 0.5 * only(&[2])));
+        // La consigne est suivie en douceur, sans saut.
+        p.stem_cur = [1.0; 4];
+        p.stem_gain = [0.0, 1.0, 1.0, 1.0];
+        p.smooth_stems();
+        assert!(p.stem_cur[0] > 0.99 && p.stem_cur[0] < 1.0);
     }
 }
