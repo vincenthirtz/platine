@@ -59,24 +59,25 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 `platine live` ouvre une fenêtre de mixage avec de vrais boutons, à la souris :
 
 - **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, DEMANDES et ⏺ REC ;
-- **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : à l'arrêt elle déplace la lecture au temps près, en lecture elle pousse ou retient le morceau (pitch bend, comme le disque ; ce n'est pas un vrai scratch) ;
-- **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (attrape-le pour pousser, retenir ou te déplacer), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
+- **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : en mode **VINYL** (par défaut) tu scratches, le son suit ta main ; mode coupé, à l'arrêt elle déplace la lecture au temps près et en lecture elle pousse ou retient le morceau (pitch bend) ;
+- **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
 - **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
-- **bibliothèque** (redimensionnable), en quatre onglets :
-  - MORCEAUX : recherche, tris, Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck ;
+- **bibliothèque** (redimensionnable), en cinq onglets :
+  - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
   - SPOTIFY : tes playlists (Importer en fait une liste Platine, Voir l'ouvre), titres likés, synchro, export de la soirée et playlist de la soirée en direct avec son QR code. Pas encore connecté : colle le Client ID de ton appli et clique Se connecter ;
   - DEMANDES : ouvre ou ferme la page du public ; les demandes, les plus votées d'abord, avec → A / → B pour charger celle qui est dans ta bibliothèque, ✓ (jouée), × (retirée) et le QR code à montrer ;
   - SAMPLER : les 8 pads (clic : joue, une boucle se lance et s'arrête) ; clic droit : enregistrer 1 à 8 mesures du master, corne de brume, sirène, le morceau sélectionné (coup unique ou boucle), vider ; un morceau glissé sur un pad devient son son ;
+  - EFFETS : le rack du master (écho, reverb, phaser, flanger, filtre balayé) : bouton, dosage et durée en temps pour chacun, « Tout couper ». Ctrl+1 … 5 au clavier ; quand un effet tourne, une pastille « FX » le rappelle en haut ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
 
 Les decks d'un set `.dj` montrent ses versions et ses pistes (clic : coupe / rétablit) ; une entrée audio a son bouton FOLLOW.
 
 Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
 
-**⚙ Réglages** : dossier de musique, sorties audio (le numéro pour `--device`), casque (dosage, volume, split), gain et cues automatiques, quantize, automix, longueur des transitions MIX et des sauts, formes d'onde, apprentissage du contrôleur, moniteur MIDI, Ableton Link, page « en ce moment ».
+**⚙ Réglages** : dossier de musique, **sorties audio** (salle et casque, changées en direct sans couper la musique, et retenues), casque (dosage, volume, split), gain et cues automatiques, quantize, automix, longueur des transitions MIX et des sauts, formes d'onde, apprentissage du contrôleur, moniteur MIDI, Ableton Link, page « en ce moment ».
 
-La fenêtre retient sa taille, sa position, la hauteur de la bibliothèque, l'onglet ouvert, les decks affichés, le zoom et le mode des pads (`%APPDATA%\Platine`).
+La fenêtre retient sa taille, sa position, la hauteur de la bibliothèque, l'onglet ouvert, les decks affichés, le zoom, le mode VINYL et le mode des pads (`%APPDATA%\Platine`).
 
 ### Interface du terminal (`--tui`)
 
@@ -130,6 +131,9 @@ Les raccourcis des morceaux (Alt+P, Alt+C…) sont décrits dans « Mixer au cla
 | `back` / `fwd` / `history` (`h`) | revient à une version précédente du set (voir plus bas) |
 | `scene drop` / `scene all` / `scene` | lance une scène à la mesure suivante / toutes les pistes / liste |
 | `cue b` / `cue kick` / `cue off` | pré-écoute au casque (avec `--cue`) ; refaire la même commande coupe |
+| `sortie` / `sortie 2` / `sortie défaut` | liste les sorties audio / envoie la salle sur la sortie 2 (numéro ou nom), en direct / revient à celle de Windows |
+| `casque 3` / `casque off` | casque de pré-écoute sur la sortie 3 / plus de casque ; les deux choix sont retenus pour les prochains lancements |
+| `effet echo` / `effet echo 0.6 1/2` / `effet off` | rack du master : bascule un effet / dosage et durée en temps / tout couper (voir « Rack d'effets du master ») |
 | `suivant` / `precedent` | charge le fichier `.dj` suivant / précédent du dossier (tutoriel, morceaux numérotés) |
 | `midi monitor` | affiche les messages du contrôleur (pour écrire ses `map`) |
 | `stop` / `play` | arrêt / reprise depuis la mesure 1 |
@@ -169,6 +173,8 @@ Une piste **coupée** (mute) mais pré-écoutée joue quand même au casque, san
 | `cuevol 0.8` | volume du casque (0 … 1.5) |
 
 Sur un contrôleur : `map cc 20 cuemix` et `map cc 21 cuevol`. L'en-tête rappelle le réglage quand il n'est pas neutre.
+
+**Changer de sortie en direct** : `sortie` liste les sorties audio, `sortie 2` (ou un nom, `sortie Haut-parleurs`) y envoie la salle et `casque 3` le casque, sans relancer Platine ni arrêter la musique (au pire, un bloc de silence le temps d'ouvrir la carte). `casque off` coupe le casque. Ces choix sont retenus dans `%LOCALAPPDATA%\platine\sorties.txt` et repris au lancement suivant ; `--device` et `--cue` restent prioritaires. Dans la fenêtre, c'est dans ⚙ Réglages → Sortie audio.
 
 ### Deux decks et crossfader
 
@@ -221,6 +227,7 @@ Un morceau chargé seul impose son tempo au set.
 | `key D +1` / `key D -2` / `key D 0` | transposition à la main, de -6 à +6 demi-tons, sans changer le tempo |
 | `master D` / `master off` | le tempo du set suit ce morceau joué au pitch |
 | `grid D bpm 127.5` | corrige le tempo détecté ; aussi `grid D here` (1er temps ici), `grid D +10` (décale de 10 ms), `grid D x2`, `grid D /2` |
+| `note D 4` / `energie D 3` | note le morceau du deck D : étoiles et énergie, de 1 à 5 (`0` efface) |
 | `gain D +2` / `gain D 0` | gain du morceau en dB (-12 … +12), en plus du gain automatique |
 | `autogain on` / `off` | gain automatique (actif) : tous les morceaux au même niveau sonore |
 | `load! D …` | charge même si le deck joue (`load` refuse, pour ne pas couper la musique par erreur) |
@@ -276,6 +283,7 @@ Une jauge `●●○` montre la note de chaque morceau : verte à partir de 0,8,
 | `list` | les listes, avec leur nombre de morceaux |
 | `list NOM` | les morceaux d'une liste, numérotés (puis `load b 3`) |
 | `list add NOM` / `list add NOM b` / `list add NOM 3` | ajoute le morceau qui joue / celui du deck B / le n° 3 de `find` ou `suggest` (crée la liste) |
+| `list new NOM` | crée une liste vide (dans la fenêtre : champ « nouvelle liste… » sous les listes) |
 | `list del NOM 3` | retire le n° 3 de la liste |
 | `@NOM mots` | dans la bibliothèque (`Tab`), n'affiche que la liste, dans son ordre |
 
@@ -338,6 +346,11 @@ platine analyse "D:\Musique"          # --force pour tout refaire
 
 La tonalité est détectée par un profil de chroma (Krumhansl). Elle confond parfois un morceau avec son relatif (`8A` ↔ `8B`). Ça reste compatible sur la roue de Camelot, mais vérifie à l'oreille.
 
+**Préparer tes morceaux dans la fenêtre** :
+- **GRILLE** sur un deck ouvre la correction de grille : tempo tapé, ×2, ÷2, premier temps décalé de 1 ou 10 ms, et ICI (la position actuelle devient un premier temps de mesure). La forme d'onde zoomée montre la grille ; la correction est gardée et la bibliothèque affiche aussitôt le nouveau tempo ;
+- **étoiles et énergie** (de 1 à 5) dans la barre de préparation du morceau sélectionné, ou au clic droit. Reclique sur la même valeur pour effacer. Les notes sont dans `%LOCALAPPDATA%\platine\notes.txt`, à part de l'analyse : `analyse --force` ne les efface pas. Les tris « note » et « énergie » mettent les meilleurs en tête ;
+- **listes** : crée-en une avec le champ « nouvelle liste… », puis glisse des morceaux dessus (lâcher un morceau sur le nom tapé crée la liste avec lui).
+
 ### Mixer au clavier
 
 Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck occupé à l'autre. Ces raccourcis marchent même pendant la saisie d'une commande :
@@ -380,6 +393,20 @@ Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck 
 | `brake D` / `brake D 4` | **freinage vinyle** sur 2 (ou 4) temps : vitesse et hauteur descendent jusqu'à l'arrêt |
 
 L'echo out est la sortie classique d'un morceau sans transition mixée : appuie sur un temps fort, la musique s'arrête et l'écho remplit le vide pendant que tu lances le suivant. Pendant le freinage, le keylock est contourné : la hauteur doit descendre, comme sur un vrai disque.
+
+### Rack d'effets du master
+
+Cinq effets sur tout le mix, calés sur le tempo, après la table de mixage (avant le limiteur) :
+
+| | |
+|---|---|
+| `effet` | état du rack |
+| `effet echo` / `effet echo on` / `effet echo off` | bascule / allume / coupe (aussi `reverb`, `phaser`, `flanger`, `filtre`) |
+| `effet echo 0.6` / `effet echo 0.6 1/2` | dosage (0 … 1), et durée en temps |
+| `effet phaser time 16` | durée seule : retard de l'écho, période du phaser, du flanger ou du balayage du filtre |
+| `effet off` | coupe tout |
+
+L'écho et la reverb gardent leur traîne une dizaine de secondes après l'arrêt : coupe l'effet sur un temps fort, la queue finit proprement. Le filtre balayé descend et remonte sur la durée choisie (4 temps par défaut). Dans la fenêtre : onglet EFFETS, ou Ctrl+1 … 5.
 
 ### Effets rythmiques et pads
 
@@ -799,7 +826,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.11.0.vsix --force
+code --install-extension platine-dj-0.12.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -808,10 +835,10 @@ node test-lib.js     # tests de la logique de l'extension
 ```
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
-  live.rs     sortie et entrée audio (cpal, reconnexion), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
+  live.rs     sortie et entrée audio (cpal, reconnexion, changement de sortie à chaud), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
   gui.rs      fenêtre graphique (egui) : decks, platines, pads, table de mixage, formes d'onde, bibliothèque, ligne de commande
   tui.rs      interface du terminal (ratatui, `--tui`), bibliothèque, raccourcis du deck actif
-  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8
+  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8, notes (étoiles, énergie)
   spotify.rs  Spotify (OAuth PKCE, API Web) : playlists et titres likés → listes associées à tes fichiers, synchro, playlist de la soirée en direct, recherche pour le public, tracklist → playlist
   structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses, cues automatiques
   now.rs      page « en ce moment » (petit serveur HTTP local, lecture seule) pour OBS ou un écran
@@ -821,8 +848,8 @@ src/
   bilan.rs    bilan de soirée : transitions (phase, tonalités, étirement), sauts de niveau, limiteur
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
-  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, Hermite
+  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, scratch, Hermite
   media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)

@@ -1,6 +1,7 @@
 //! Bibliothèque de morceaux : un dossier de musique parcouru récursivement, avec ce que
 //! Platine sait déjà de chaque morceau (tempo, tonalité, durée, gardés en cache).
 
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
 use crate::key::Key;
@@ -19,6 +20,8 @@ pub struct Entry {
     pub folder: String,
     /// Ce qu'on sait du morceau (s'il a déjà été chargé ou analysé).
     pub meta: Option<media::Meta>,
+    /// Étoiles et énergie données à la main (préparation).
+    pub note: Note,
     /// Texte de recherche : nom et dossier, en minuscules et sans accents.
     hay: String,
 }
@@ -29,7 +32,7 @@ impl Entry {
         let folder = path.parent().and_then(|p| p.strip_prefix(root).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
         let hay = fold(&format!("{folder} {name}"));
         let meta = media::load_meta(&path);
-        Entry { path, name, folder, meta, hay }
+        Entry { path, name, folder, meta, note: Note::default(), hay }
     }
     pub fn bpm(&self) -> Option<f64> {
         self.meta.as_ref().map(|m| m.bpm)
@@ -101,6 +104,10 @@ pub enum Sort {
     Name,
     Bpm,
     Key,
+    /// Les mieux notés d'abord (étoiles).
+    Stars,
+    /// Les plus énergiques d'abord.
+    Energy,
     /// Ce qui se mixe le mieux après le morceau qui joue (tempo, tonalité, pas encore joué).
     Suggest,
 }
@@ -110,7 +117,9 @@ impl Sort {
         match self {
             Sort::Name => Sort::Bpm,
             Sort::Bpm => Sort::Key,
-            Sort::Key => Sort::Suggest,
+            Sort::Key => Sort::Stars,
+            Sort::Stars => Sort::Energy,
+            Sort::Energy => Sort::Suggest,
             Sort::Suggest => Sort::Name,
         }
     }
@@ -119,6 +128,8 @@ impl Sort {
             Sort::Name => "nom",
             Sort::Bpm => "tempo",
             Sort::Key => "tonalité",
+            Sort::Stars => "note",
+            Sort::Energy => "énergie",
             Sort::Suggest => "suggestions",
         }
     }
@@ -189,6 +200,9 @@ pub fn search(entries: &[Entry], f: &Filter) -> Vec<usize> {
         // Les morceaux pas encore analysés à la fin.
         (Sort::Bpm, _) => v.sort_by(|&a, &b| entries[a].bpm().unwrap_or(f64::MAX).total_cmp(&entries[b].bpm().unwrap_or(f64::MAX))),
         (Sort::Key, _) => v.sort_by_key(|&i| camelot(entries[i].key())),
+        // Tri stable : à note égale, l'ordre des noms reste ; les morceaux pas notés (0) à la fin.
+        (Sort::Stars, _) => v.sort_by_key(|&i| std::cmp::Reverse((entries[i].note.stars, entries[i].note.energy))),
+        (Sort::Energy, _) => v.sort_by_key(|&i| std::cmp::Reverse((entries[i].note.energy, entries[i].note.stars))),
         (Sort::Suggest, Some(t)) => {
             let rank = |i: usize| {
                 let s = score(&entries[i], &t).unwrap_or(-1.0);
@@ -200,6 +214,53 @@ pub fn search(entries: &[Entry], f: &Filter) -> Vec<usize> {
         }
     }
     v
+}
+
+/// Note donnée à la main pendant la préparation : étoiles et énergie, de 1 à 5 (0 : pas noté).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Note {
+    pub stars: u8,
+    pub energy: u8,
+}
+
+impl Note {
+    pub fn is_empty(self) -> bool {
+        self.stars == 0 && self.energy == 0
+    }
+}
+
+/// Fichier des notes (à part des analyses : une nouvelle analyse ne les efface pas).
+pub fn notes_file() -> PathBuf {
+    media::data_dir().join("notes.txt")
+}
+
+/// Une ligne par morceau : « étoiles énergie<TAB>chemin ».
+pub fn parse_notes(t: &str) -> HashMap<PathBuf, Note> {
+    t.lines()
+        .filter_map(|l| {
+            let (nums, path) = l.split_once('\t')?;
+            let mut it = nums.split_whitespace().map(|x| x.parse::<u8>().ok().map(|v| v.min(5)));
+            let note = Note { stars: it.next()??, energy: it.next()?? };
+            (!note.is_empty() && !path.trim().is_empty()).then(|| (PathBuf::from(path.trim()), note))
+        })
+        .collect()
+}
+
+pub fn notes_text(notes: &HashMap<PathBuf, Note>) -> String {
+    let mut v: Vec<(&PathBuf, &Note)> = notes.iter().filter(|(_, n)| !n.is_empty()).collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v.iter().map(|(p, n)| format!("{} {}\t{}\n", n.stars, n.energy, p.display())).collect()
+}
+
+pub fn load_notes(file: &Path) -> HashMap<PathBuf, Note> {
+    std::fs::read_to_string(file).map(|t| parse_notes(&t)).unwrap_or_default()
+}
+
+pub fn save_notes(file: &Path, notes: &HashMap<PathBuf, Note>) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(file, notes_text(notes)).map_err(|e| format!("notes non enregistrées : {e}"))
 }
 
 /// Une liste de morceaux (« crate »), dans un fichier .m3u8.
@@ -302,7 +363,7 @@ mod tests {
     }
 
     fn fake(name: &str, bpm: f64, key: &str) -> Entry {
-        let mut e = Entry { path: PathBuf::from(format!("C:/m/{name}.mp3")), name: name.into(), folder: String::new(), meta: None, hay: fold(name) };
+        let mut e = Entry { path: PathBuf::from(format!("C:/m/{name}.mp3")), name: name.into(), folder: String::new(), meta: None, note: Note::default(), hay: fold(name) };
         e.meta = Some(media::Meta { bpm, key: Some(key.into()), ..Default::default() });
         e
     }

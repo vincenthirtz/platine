@@ -83,6 +83,11 @@ pub struct Player {
     shadow: Option<f64>,
     /// Roll en cours (boucle courte qui revient toujours à la position fantôme en sortant).
     rolling: bool,
+    /// Scratch : position visée par la main (trames), et vitesse de la tête qui la suit (trames par échantillon de sortie).
+    scratch: Option<f64>,
+    svel: f64,
+    /// Position fantôme posée par le scratch (slip) : on y revient au lâcher.
+    scratch_shadow: bool,
 }
 
 impl Player {
@@ -118,6 +123,9 @@ impl Player {
             slip: false,
             shadow: None,
             rolling: false,
+            scratch: None,
+            svel: 0.0,
+            scratch_shadow: false,
         }
     }
 
@@ -324,6 +332,49 @@ impl Player {
         self.pos = (self.pos + secs * self.sr()).clamp(0.0, max);
     }
 
+    /// Scratch (mode vinyle) : la main tient le disque et l'amène à `secs` ; le son suit le geste, en avant
+    /// comme en arrière, à la hauteur de la vitesse. `None` : la main lâche, le morceau reprend
+    /// (en slip : là où il en serait). À l'arrêt, le scratch fait entendre le son pour trouver un départ.
+    pub fn scratch(&mut self, secs: Option<f64>) {
+        match secs {
+            Some(s) => {
+                let max = self.audio.frames().saturating_sub(2) as f64;
+                let target = (s * self.sr()).clamp(0.0, max);
+                if self.scratch.is_none() {
+                    // La main attrape le disque : fondu depuis ce qu'on entend (keylock, grains…), plus de frein.
+                    if self.env > 0.0 {
+                        self.begin_xfade();
+                    }
+                    self.svel = 0.0;
+                    self.brake_speed = 0.0;
+                    self.start_at = None;
+                    self.scratch_shadow = self.slip && self.playing && self.shadow.is_none();
+                    if self.scratch_shadow {
+                        self.shadow = Some(self.pos);
+                    }
+                }
+                self.scratch = Some(target);
+            }
+            None => {
+                if self.scratch.take().is_some() {
+                    self.svel = 0.0;
+                    self.kl_live = false;
+                    if self.scratch_shadow {
+                        self.scratch_shadow = false;
+                        if let Some(s) = self.shadow.take() {
+                            self.jump_to(s);
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn scratching(&self) -> bool {
+        self.scratch.is_some()
+    }
+
     pub fn play(&mut self) {
         self.playing = true;
         self.start_at = None;
@@ -352,6 +403,9 @@ impl Player {
             && mb >= at
         {
             self.play();
+        }
+        if let Some(t) = self.scratch {
+            return self.render_scratch(t, master_bpm, out_sr);
         }
         let target = if self.playing { 1.0 } else { 0.0 };
         self.env += (target - self.env) * 0.01;
@@ -423,6 +477,37 @@ impl Player {
         self.gain_cur += (self.gain - self.gain_cur) * 0.001; // ≈ 20 ms : pas de saut
         // Freinage : le niveau baisse avec la vitesse (comme la sortie d'une cellule de platine).
         let g = self.env * self.gain_cur * if braking { self.brake_speed.sqrt() as f32 } else { 1.0 };
+        (l * g, r * g)
+    }
+
+    /// Un échantillon pendant le scratch : la tête rejoint la position de la main en ≈ 25 ms, vitesse lissée
+    /// (le geste arrive par à-coups, 60 fois par seconde), lecture directe : la hauteur suit la vitesse.
+    fn render_scratch(&mut self, target: f64, master_bpm: f64, out_sr: f64) -> (f32, f32) {
+        self.step = self.sr() / out_sr;
+        let want = ((target - self.pos) / (0.025 * out_sr)).clamp(-12.0 * self.step, 12.0 * self.step);
+        self.svel += (want - self.svel) * 0.004;
+        let max = self.audio.frames().saturating_sub(2) as f64;
+        self.pos = (self.pos + self.svel).clamp(0.0, max);
+        // Slip : le morceau continue en fantôme pendant qu'on scratche.
+        let normal = self.step * self.tempo(master_bpm) / self.bpm;
+        if self.scratch_shadow
+            && let Some(s) = self.shadow.as_mut()
+        {
+            *s = (*s + normal).min(max);
+        }
+        self.env += (1.0 - self.env) * 0.01;
+        let (mut l, mut r) = read(&self.audio.data, self.pos);
+        if self.old_left > 0 {
+            let a = self.old_left as f32 / XFADE as f32;
+            let (ol, or) = read(&self.audio.data, self.old);
+            l = l * (1.0 - a) + ol * a;
+            r = r * (1.0 - a) + or * a;
+            self.old_left -= 1;
+        }
+        self.gain_cur += (self.gain - self.gain_cur) * 0.001;
+        // Disque immobile sous la main : silence (comme une cellule de platine), sans clic ni niveau continu.
+        let moving = ((self.svel.abs() / self.step) / 0.05).min(1.0) as f32;
+        let g = self.env * self.gain_cur * moving;
         (l * g, r * g)
     }
 
@@ -828,5 +913,44 @@ mod tests {
             assert!(l.is_finite() && r.is_finite());
         }
         assert!(!p.playing, "s'arrête à la fin");
+    }
+
+    #[test]
+    fn scratch_suit_la_main_puis_reprend() {
+        let _cpu = crate::heavy_test();
+        let sr = 44100.0;
+        // Signal partout non nul : on entend si la tête bouge.
+        let data: Vec<f32> = (0..(20.0 * sr) as usize).flat_map(|i| {
+            let x = ((i as f32) * 0.03).sin() * 0.5;
+            [x, x]
+        }).collect();
+        let mut p = Player::new(Arc::new(Audio { data, sr: sr as f32 }), 120.0, 0.0, 5.0);
+        p.keylock = false;
+        p.sync = false;
+        p.play();
+        p.slip = true;
+        for _ in 0..4410 {
+            p.render(120.0, None, sr);
+        }
+        let at = p.secs();
+        // La main ramène le disque 1 s en arrière : la tête recule, en jouant le son à l'envers.
+        p.scratch(Some(at - 1.0));
+        let mut heard = 0.0f32;
+        for _ in 0..(0.3 * sr) as usize {
+            heard = heard.max(p.render(120.0, None, sr).0.abs());
+        }
+        assert!((p.secs() - (at - 1.0)).abs() < 0.02, "la tête a rejoint la main : {} au lieu de {}", p.secs(), at - 1.0);
+        assert!(heard > 0.1, "on entend le geste");
+        // La main tient le disque immobile : silence.
+        let mut quiet = 0.0f32;
+        for _ in 0..(0.1 * sr) as usize {
+            quiet = quiet.max(p.render(120.0, None, sr).0.abs());
+        }
+        assert!(quiet < 1e-3, "disque immobile muet : {quiet}");
+        // Lâché en slip : le morceau reprend là où il en serait (0,4 s plus loin), toujours en lecture.
+        p.scratch(None);
+        assert!(p.playing);
+        assert!((p.secs() - (at + 0.4)).abs() < 0.01, "reprise en slip : {} au lieu de {}", p.secs(), at + 0.4);
+        assert!(!p.scratching());
     }
 }

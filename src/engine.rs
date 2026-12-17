@@ -80,6 +80,8 @@ pub enum Cmd {
     /// la prochaine, puis le rend par une notice. Le tampon est alloué par l'appelant.
     Capture { pad: usize, bars: f32, buf: Vec<f32> },
     PadVol(f32),
+    /// Rack d'effets du master : effet `slot` (voir `MFX`), en marche, dosage (0 … 1), période ou retard en temps.
+    MasterFx { slot: usize, on: bool, amt: f32, beats: f32 },
     /// Réglage de console ou transport d'un deck.
     Deck { deck: usize, op: DeckOp },
     /// Deck qui reçoit l'entrée audio (None : entrée coupée).
@@ -136,6 +138,8 @@ pub enum DeckOp {
     Bend(f64),
     /// Jog à l'arrêt : déplace la tête de lecture de N secondes.
     Scrub(f64),
+    /// Scratch (mode vinyle) : la main amène le disque à cet instant (secondes) ; None : elle le lâche.
+    Scratch(Option<f64>),
     /// Grille corrigée : tempo d'origine et premier temps (secondes).
     Grid { bpm: f64, first_beat: f64 },
     /// Keylock : le pitch change le tempo sans changer la hauteur.
@@ -539,6 +543,15 @@ pub struct Engine {
     phaser: Vec<Phaser>,
     delay: Delay,
     reverb: Reverb,
+    /// Rack d'effets du master (après le filtre et l'isolateur, avant les pads).
+    mfx: [FxUnit; MFX.len()],
+    mfx_echo: Echo,
+    mfx_reverb: Reverb,
+    mfx_phaser: Phaser,
+    mfx_flanger: Flanger,
+    mfx_svf: [Svf; 2],
+    /// Traîne de l'écho et de la reverb encore à calculer (échantillons).
+    mfx_tail: [u32; 2],
     dj: [Svf; 2],
     filt: f32,
     filt_target: f32,
@@ -550,6 +563,18 @@ pub struct Engine {
     shared: Arc<Shared>,
     trash: Option<SyncSender<Garbage>>,
     notices: Option<SyncSender<Notice>>,
+}
+
+/// Effets du rack du master, dans l'ordre des emplacements : nom et période (ou retard) par défaut, en temps.
+pub const MFX: [(&str, f32); 5] = [("écho", 0.75), ("reverb", 1.0), ("phaser", 8.0), ("flanger", 8.0), ("filtre", 4.0)];
+
+/// Un effet du rack : dosage voulu et dosage entendu (lissé, sans clic).
+#[derive(Clone, Copy)]
+struct FxUnit {
+    on: bool,
+    amt: f32,
+    beats: f32,
+    cur: f32,
 }
 
 /// Filtre DJ : -1 … 0 … 1 → (passe-bas | passe-haut), résonance qui monte avec l'amplitude.
@@ -657,6 +682,13 @@ impl Engine {
             phaser: (0..SLOTS).map(|_| Phaser::new()).collect(),
             delay: Delay::new((sr * 4.0) as usize),
             reverb: Reverb::new(sr),
+            mfx: MFX.map(|(_, beats)| FxUnit { on: false, amt: 0.5, beats, cur: 0.0 }),
+            mfx_echo: Echo::new((sr * 4.5) as usize),
+            mfx_reverb: Reverb::new(sr),
+            mfx_phaser: Phaser::new(),
+            mfx_flanger: Flanger::default(),
+            mfx_svf: [Svf::default(); 2],
+            mfx_tail: [0; 2],
             dj: [Svf::default(); 2],
             filt: 0.0,
             filt_target: 0.0,
@@ -669,6 +701,52 @@ impl Engine {
             trash,
             notices,
         }
+    }
+
+    /// Rack d'effets du master, calé sur les temps : filtre balayé, flanger, phaser, puis écho et reverb
+    /// ajoutés au son (leur traîne continue quand on les coupe).
+    #[inline]
+    fn master_fx(&mut self, mut l: f32, mut r: f32) -> (f32, f32) {
+        for u in self.mfx.iter_mut() {
+            let target = if u.on { u.amt } else { 0.0 };
+            u.cur += (target - u.cur) * 0.002;
+        }
+        let beat = (self.pos * 4.0) as f32;
+        let phase = |beats: f32| (beat / beats).rem_euclid(1.0);
+        let [echo, reverb, phaser, flanger, filter] = self.mfx;
+        if filter.cur > 1e-3 {
+            // Passe-bas qui s'ouvre et se referme sur la période.
+            let v = -filter.cur * 0.8 * (0.5 - 0.5 * (std::f32::consts::TAU * phase(filter.beats)).cos());
+            if v.abs() > 0.002 {
+                dj_filter(&mut self.mfx_svf, v, self.sr, &mut l, &mut r);
+            }
+        }
+        if flanger.cur > 1e-3 {
+            let ms = 0.5 + 4.5 * (0.5 - 0.5 * (std::f32::consts::TAU * phase(flanger.beats)).cos());
+            (l, r) = self.mfx_flanger.process(l, r, ms * 0.001 * self.sr, flanger.cur);
+        }
+        if phaser.cur > 1e-3 {
+            (l, r) = self.mfx_phaser.process_at(l, r, phaser.cur * 1.6, self.sr, phase(phaser.beats));
+        }
+        let tail = (self.sr * 10.0) as u32;
+        for (k, u) in [echo, reverb].into_iter().enumerate() {
+            if u.cur > 1e-4 {
+                self.mfx_tail[k] = tail;
+            } else if self.mfx_tail[k] == 0 {
+                continue;
+            } else {
+                self.mfx_tail[k] -= 1;
+            }
+            let (wl, wr) = if k == 0 {
+                let time = u.beats * 60.0 / self.bpm * self.sr;
+                self.mfx_echo.process(l * u.cur, r * u.cur, time, 0.55)
+            } else {
+                self.mfx_reverb.process((l + r) * u.cur * 2.0)
+            };
+            l += wl;
+            r += wr;
+        }
+        (l, r)
     }
 
     fn samples_per_cycle(&self) -> f32 {
@@ -695,6 +773,11 @@ impl Engine {
 
     pub fn set_cue_output(&mut self, p: rtrb::Producer<f32>) {
         self.cue_out = Some(p);
+    }
+
+    /// Plus de casque (le tampon est rendu à l'appelant, hors du thread audio).
+    pub fn clear_cue_output(&mut self) {
+        self.cue_out = None;
     }
 
     /// Entrée audio (stéréo entrelacé) et écoute décimée pour l'analyse du tempo.
@@ -964,6 +1047,13 @@ impl Engine {
             }
             Cmd::Pad(_) => {}
             Cmd::PadVol(v) => self.pad_vol = v.clamp(0.0, 2.0),
+            Cmd::MasterFx { slot, on, amt, beats } => {
+                if let Some(u) = self.mfx.get_mut(slot) {
+                    u.on = on;
+                    u.amt = amt.clamp(0.0, 1.0);
+                    u.beats = beats.clamp(1.0 / 16.0, 32.0);
+                }
+            }
             Cmd::CueMix { mix, vol, split } => {
                 self.cue_mix = mix.clamp(0.0, 1.0);
                 self.cue_vol = vol.clamp(0.0, 1.5);
@@ -1080,6 +1170,7 @@ impl Engine {
                         }
                         p.nudge(x);
                     }
+                    DeckOp::Scratch(s) => p.scratch(s),
                     DeckOp::Scrub(s) => {
                         if !p.playing {
                             p.scrub(s);
@@ -1684,6 +1775,7 @@ impl Engine {
         // Toujours actif (somme plate en amplitude) : aucun saut de phase quand on coupe une bande.
         l = self.iso[0].process(l, self.eq, self.sr);
         r = self.iso[1].process(r, self.eq, self.sr);
+        (l, r) = self.master_fx(l, r);
         // Sampler : enregistre le master avant les pads (un pad ne se réenregistre pas lui-même).
         if let Some((_, start, bars, buf)) = &mut self.capture
             && self.playing
@@ -1889,6 +1981,51 @@ mod tests {
         e.handle(Cmd::Xfade { to: 1.0, bars: 0.0 });
         run(&mut e, 1.0);
         assert!(sh.take_track_peak(0) > 0.1);
+    }
+
+    #[test]
+    fn rack_du_master_traines_et_balayage() {
+        let _cpu = crate::heavy_test();
+        // Énergie de la sortie juste après avoir coupé la piste, avec l'effet `slot` (ou aucun).
+        let after_cut = |slot: Option<usize>| {
+            let (mut e, _) = engine("bpm 120\nkick \"bd*4\"");
+            if let Some(s) = slot {
+                e.handle(Cmd::MasterFx { slot: s, on: true, amt: 1.0, beats: MFX[s].1 });
+            }
+            run(&mut e, 2.0);
+            e.handle(Cmd::Fader { hash: crate::lang::name_hash("kick"), gain: 0.0 });
+            run(&mut e, 0.05);
+            let mut buf = vec![0f32; 1024];
+            let mut energy = 0f64;
+            for _ in 0..(0.4 * 48000.0 / 512.0) as usize {
+                e.process(&mut buf);
+                for x in &buf {
+                    assert!(x.is_finite() && x.abs() < 2.0, "son stable");
+                    energy += (*x as f64).powi(2);
+                }
+            }
+            energy
+        };
+        let dry = after_cut(None);
+        assert!(after_cut(Some(0)) > dry * 10.0 + 1e-3, "la traîne de l'écho continue");
+        assert!(after_cut(Some(1)) > dry * 10.0 + 1e-4, "la traîne de la reverb continue");
+        // Phaser, flanger et filtre : le son change, sans exploser.
+        for (s, (name, beats)) in MFX.iter().enumerate().skip(2) {
+            let (mut a, _) = engine("bpm 120\nkick \"bd*4\"\nhats \"hh*8\"");
+            let (mut b, _) = engine("bpm 120\nkick \"bd*4\"\nhats \"hh*8\"");
+            b.handle(Cmd::MasterFx { slot: s, on: true, amt: 1.0, beats: *beats });
+            let (mut ba, mut bb) = (vec![0f32; 1024], vec![0f32; 1024]);
+            let mut diff = 0f64;
+            for _ in 0..(3.0 * 48000.0 / 512.0) as usize {
+                a.process(&mut ba);
+                b.process(&mut bb);
+                for (x, y) in ba.iter().zip(&bb) {
+                    assert!(y.is_finite() && y.abs() < 2.0, "{name} stable");
+                    diff += ((x - y) as f64).powi(2);
+                }
+            }
+            assert!(diff > 1e-2, "{name} change le son ({diff})");
+        }
     }
 
     /// Énergie (mid, side) d'un rendu de `secs` secondes.

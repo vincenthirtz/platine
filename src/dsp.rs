@@ -344,6 +344,12 @@ impl Phaser {
 
     pub fn process(&mut self, l: f32, r: f32, amount: f32, sr: f32) -> (f32, f32) {
         self.ph = (self.ph + 0.25 / sr).fract();
+        self.process_at(l, r, amount, sr, self.ph)
+    }
+
+    /// Balayage piloté de l'extérieur : `ph` (0 … 1) avance au rythme voulu (calé sur les temps).
+    pub fn process_at(&mut self, l: f32, r: f32, amount: f32, sr: f32, ph: f32) -> (f32, f32) {
+        self.ph = ph;
         let mut out = [l, r];
         for (k, x) in out.iter_mut().enumerate() {
             // Les deux canaux balaient en décalé : effet plus large.

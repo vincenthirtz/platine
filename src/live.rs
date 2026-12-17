@@ -1,7 +1,7 @@
 //! Mode live : sortie audio, rechargement à chaud du fichier, commandes,
 //! synchro MIDI, enregistrement du set en WAV.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -61,16 +61,66 @@ pub fn list_devices() -> Result<(), String> {
     Ok(())
 }
 
-fn pick_device(index: Option<usize>) -> Result<Device, String> {
+/// Noms des sorties audio, dans l'ordre des numéros, et laquelle est celle par défaut de Windows.
+pub fn output_names() -> Vec<(String, bool)> {
     let host = cpal::default_host();
-    match index {
-        None => host.default_output_device().ok_or_else(|| "aucune sortie audio".to_string()),
-        Some(i) => host
-            .output_devices()
-            .map_err(|e| e.to_string())?
-            .nth(i)
-            .ok_or_else(|| format!("sortie {i} introuvable (voir `platine devices`)")),
+    let default = host.default_output_device().and_then(|d| d.description().ok()).map(|d| d.to_string());
+    host.output_devices()
+        .map(|it| {
+            it.map(|d| {
+                let n = d.description().map(|x| x.to_string()).unwrap_or_else(|_| "?".into());
+                let def = Some(&n) == default.as_ref();
+                (n, def)
+            })
+            .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Sortie audio : `spec` (numéro, nom ou morceau de nom, comme `platine devices`), sinon celle par défaut.
+fn output_device(spec: Option<&str>) -> Result<(Device, String), String> {
+    match spec {
+        Some(s) => find_output(s),
+        None => {
+            let d = cpal::default_host().default_output_device().ok_or_else(|| "aucune sortie audio".to_string())?;
+            let name = d.description().map(|x| x.to_string()).unwrap_or_default();
+            Ok((d, name))
+        }
     }
+}
+
+/// Sorties choisies pendant une soirée (`sortie`, `casque`), reprises au lancement suivant
+/// quand ni `--device` ni `--cue` ne sont donnés. Gardées par leur nom (les numéros changent).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SavedOutputs {
+    pub main: Option<String>,
+    pub cue: Option<String>,
+}
+
+impl SavedOutputs {
+    fn file() -> PathBuf {
+        media::data_dir().join("sorties.txt")
+    }
+    pub fn load() -> SavedOutputs {
+        std::fs::read_to_string(Self::file()).map(|t| Self::parse(&t)).unwrap_or_default()
+    }
+    fn parse(t: &str) -> SavedOutputs {
+        let get = |k: &str| t.lines().find_map(|l| l.strip_prefix(k)).map(str::trim).filter(|v| !v.is_empty()).map(str::to_string);
+        SavedOutputs { main: get("sortie="), cue: get("casque=") }
+    }
+    fn text(&self) -> String {
+        format!("sortie={}\ncasque={}\n", self.main.as_deref().unwrap_or(""), self.cue.as_deref().unwrap_or(""))
+    }
+    pub fn save(&self) {
+        let _ = std::fs::create_dir_all(media::data_dir());
+        let _ = std::fs::write(Self::file(), self.text());
+    }
+}
+
+/// Demande au gardien de la sortie audio : changer de sortie principale, ou de casque (None : plus de casque).
+pub enum OutReq {
+    Main(Option<String>),
+    Cue(Option<String>),
 }
 
 #[derive(Default)]
@@ -352,6 +402,23 @@ pub fn bars_label(bars: f32) -> String {
 }
 
 /// Longueur en temps lisible : « 1/4 », « 1 temps », « 8 temps ».
+/// Retard ou période d'un effet : « 3/4 temps », « 1/2 temps », « 8 temps ».
+/// « ★★★☆☆ » (0 : « pas noté »).
+pub fn stars_text(n: u8) -> String {
+    if n == 0 { "pas noté".into() } else { (0..5).map(|i| if i < n { '★' } else { '☆' }).collect() }
+}
+
+pub fn fx_time(b: f32) -> String {
+    let q = b * 4.0;
+    if b < 1.0 && (q - q.round()).abs() < 0.01 && q.round() as u32 % 2 == 1 {
+        format!("{}/4 temps", q.round() as u32)
+    } else if b < 0.99 {
+        format!("{} temps", beats_label(b))
+    } else {
+        beats_label(b)
+    }
+}
+
 pub fn beats_label(b: f32) -> String {
     if b < 0.99 {
         format!("1/{}", (1.0 / b).round() as u32)
@@ -446,6 +513,9 @@ pub struct Control {
     /// Listes de morceaux (« crates ») et celle où `Inser` ajoute dans la bibliothèque.
     pub crates: Vec<crate::library::Crate>,
     pub crate_cur: String,
+    /// Notes de préparation (étoiles, énergie), lues au premier besoin, et leur fichier.
+    notes: Option<HashMap<PathBuf, crate::library::Note>>,
+    pub notes_file: PathBuf,
     /// Cues et hot cues posés sur le temps le plus proche de la grille.
     pub quantize: bool,
     /// Mode slip par deck : après une boucle ou un roll, on repart où le morceau en serait.
@@ -455,6 +525,8 @@ pub struct Control {
     /// Pads : ce qu'il y a sur chacun, et leur volume.
     pub pads: [Option<crate::pads::Source>; crate::pads::PADS],
     pub pad_vol: f32,
+    /// Rack d'effets du master (ordre de `engine::MFX`) : en marche, dosage, période ou retard en temps.
+    pub mfx: [(bool, f32, f32); 5],
     /// Fréquence de la sortie (pour fabriquer les sons des pads).
     pub sr: f32,
     /// Effet rythmique par deck : genre (0 aucun, 1 gate, 2 flanger), période en temps, dosage.
@@ -541,6 +613,9 @@ pub struct Control {
     /// Pré-écoute au casque (si une sortie casque est ouverte).
     pub cue: CueTarget,
     pub cue_name: Option<String>,
+    /// Sortie principale en cours, et la ligne vers son gardien (changer de sortie en direct).
+    pub out_name: String,
+    out_tx: Option<Sender<OutReq>>,
     /// Casque : dosage pré-écoute → master (0 … 1), volume, mode split.
     pub cue_mix: f32,
     pub cue_vol: f32,
@@ -585,11 +660,14 @@ impl Control {
             library: Vec::new(),
             crates: Vec::new(),
             crate_cur: "favoris".into(),
+            notes: None,
+            notes_file: crate::library::notes_file(),
             quantize: true,
             slip: [false; DECKS],
             roll_size: 0.25,
             pads: Default::default(),
             pad_vol: 1.0,
+            mfx: crate::engine::MFX.map(|(_, beats)| (false, 0.5, beats)),
             sr: 48000.0,
             fx: [(0, 0.125, 0.8); DECKS],
             mixing: None,
@@ -626,6 +704,8 @@ impl Control {
             watched: Arc::new(Mutex::new(Vec::new())),
             cue: CueTarget::Off,
             cue_name: None,
+            out_name: String::new(),
+            out_tx: None,
             cue_mix: 0.0,
             cue_vol: 1.0,
             cue_split: false,
@@ -676,10 +756,58 @@ impl Control {
         v
     }
 
+    /// `sortie` / `casque` sans argument : les sorties audio, numérotées, avec celles en service.
+    pub fn list_outputs(&self) {
+        let names = output_names();
+        if names.is_empty() {
+            say("  aucune sortie audio trouvée");
+            return;
+        }
+        let mut out = String::from("  sorties audio :");
+        for (i, (n, default)) in names.iter().enumerate() {
+            let mut tags = Vec::new();
+            if *n == self.out_name {
+                tags.push("◀ principale");
+            }
+            if self.cue_name.as_ref() == Some(n) {
+                tags.push("◀ casque");
+            }
+            if *default {
+                tags.push("(par défaut)");
+            }
+            out.push_str(&format!("\n  {i:>3}: {n}  {}", tags.join(" ")));
+        }
+        out.push_str("\n  `sortie 2` change la sortie principale, `casque 3` celle du casque (`casque off`) — en direct, retenues pour la prochaine fois");
+        say(out);
+    }
+
+    /// Demande au gardien des sorties de passer sur `spec` (None : sortie par défaut / plus de casque).
+    pub fn switch_output(&self, cue: bool, spec: Option<String>) {
+        // « casque a » : on voulait sûrement pré-écouter le deck A, pas envoyer le casque sur une sortie au hasard.
+        if let Some(s) = &spec
+            && s.chars().count() < 2
+            && !s.chars().all(|ch| ch.is_ascii_digit())
+        {
+            say(format!("  « {s} » : donne le numéro ou le nom d'une sortie (`sortie` pour la liste) — pour pré-écouter un deck : `cue {s}`"));
+            return;
+        }
+        let Some(tx) = &self.out_tx else {
+            say("  sorties audio : pas disponible ici");
+            return;
+        };
+        say(match (cue, &spec) {
+            (false, Some(s)) => format!("  sortie principale → « {s} »…"),
+            (false, None) => "  sortie principale → celle par défaut…".into(),
+            (true, Some(s)) => format!("  casque → « {s} »…"),
+            (true, None) => "  casque : arrêt…".into(),
+        });
+        let _ = tx.send(if cue { OutReq::Cue(spec) } else { OutReq::Main(spec) });
+    }
+
     /// Pré-écoute au casque : `a`, `b`, une piste, ou `off`.
     pub fn cue(&mut self, what: &str) {
         if self.cue_name.is_none() {
-            say("  pas de sortie casque : relance avec --cue <sortie> (voir `platine devices`)");
+            say("  pas de casque : `casque` liste les sorties, `casque 2` en choisit une");
             return;
         }
         let target = match what {
@@ -1255,6 +1383,7 @@ impl Control {
                     root.display().to_string().trim_start_matches(r"\\?\")
                 ));
                 c.library = lib;
+                c.apply_notes();
                 c.reload_crates();
                 c.scanning = false;
             }
@@ -1374,6 +1503,66 @@ impl Control {
     /// Relit les listes (celles de Platine et celles du dossier de musique).
     pub fn reload_crates(&mut self) {
         self.crates = crate::library::load_crates(&crate::library::Crate::dir(), self.music_root.as_deref());
+    }
+
+    /// Notes gardées (lues dans `notes.txt` au premier besoin).
+    fn notes_mut(&mut self) -> &mut HashMap<PathBuf, crate::library::Note> {
+        let file = self.notes_file.clone();
+        self.notes.get_or_insert_with(|| crate::library::load_notes(&file))
+    }
+
+    /// Recopie les notes dans la bibliothèque (après l'avoir parcourue).
+    pub fn apply_notes(&mut self) {
+        let notes = self.notes_mut().clone();
+        for e in &mut self.library {
+            e.note = notes.get(&e.path).copied().unwrap_or_default();
+        }
+    }
+
+    /// Note un morceau : étoiles et/ou énergie (0 à 5 ; 0 efface).
+    pub fn set_note(&mut self, path: &Path, stars: Option<u8>, energy: Option<u8>) {
+        let notes = self.notes_mut();
+        let n = notes.entry(path.to_path_buf()).or_default();
+        if let Some(s) = stars {
+            n.stars = s.min(5);
+        }
+        if let Some(e) = energy {
+            n.energy = e.min(5);
+        }
+        let n = *n;
+        if n.is_empty() {
+            notes.remove(path);
+        }
+        if let Err(e) = crate::library::save_notes(&self.notes_file, self.notes.as_ref().unwrap()) {
+            say(format!("  ✗ {e}"));
+        }
+        for e in self.library.iter_mut().filter(|e| e.path == path) {
+            e.note = n;
+        }
+        let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        say(format!("  « {title} » : {} · énergie {}", stars_text(n.stars), if n.energy == 0 { "—".to_string() } else { format!("{}/5", n.energy) }));
+    }
+
+    /// Crée une liste vide (on la remplit ensuite en y glissant des morceaux, ou avec `list add`).
+    pub fn crate_new(&mut self, name: &str) {
+        let name = name.trim();
+        if name.is_empty() || name.contains(['/', '\\', ':', '*', '?', '"', '<', '>', '|']) {
+            say("  nom de liste invalide (pas de / \\ : * ? \" < > |)");
+            return;
+        }
+        if self.crates.iter().any(|c| crate::library::fold(&c.name) == crate::library::fold(name)) {
+            say(format!("  la liste « {name} » existe déjà"));
+            return;
+        }
+        let c = crate::library::Crate::new(name);
+        match c.save() {
+            Ok(()) => {
+                say(format!("  liste « {name} » créée : glisse-y des morceaux (ou `list add {name} b`)"));
+                self.crates.insert(0, c);
+                self.crate_cur = name.to_string();
+            }
+            Err(e) => say(format!("  ✗ {e}")),
+        }
     }
 
     /// Ajoute un morceau à une liste de Platine (créée au besoin).
@@ -2451,6 +2640,26 @@ impl Control {
         say(format!("  pads (Ctrl+F1…F8, `pad N`) : {}   · volume {:.0}%", v.join("  "), self.pad_vol * 100.0));
     }
 
+    /// Règle un effet du rack du master (None : on garde) et l'annonce si `say_it`.
+    pub fn set_mfx(&mut self, slot: usize, on: Option<bool>, amt: Option<f32>, beats: Option<f32>, say_it: bool) {
+        let Some(u) = self.mfx.get_mut(slot) else { return };
+        u.0 = on.unwrap_or(u.0);
+        u.1 = amt.unwrap_or(u.1).clamp(0.0, 1.0);
+        u.2 = beats.unwrap_or(u.2).clamp(1.0 / 16.0, 32.0);
+        let (on, amt, beats) = *u;
+        let _ = self.tx.send(Cmd::MasterFx { slot, on, amt, beats });
+        if say_it {
+            let name = crate::engine::MFX[slot].0;
+            say(if on { format!("  effet {name} : {:.0} %, {}", amt * 100.0, fx_time(beats)) } else { format!("  effet {name} coupé") });
+        }
+    }
+
+    /// `effet` : l'état du rack.
+    pub fn show_mfx(&self) {
+        let v: Vec<String> = self.mfx.iter().zip(crate::engine::MFX).map(|((on, amt, beats), (name, _))| if *on { format!("{name} {:.0} % · {}", amt * 100.0, fx_time(*beats)) } else { format!("{name} —") }).collect();
+        say(format!("  effets du master : {}   (`effet echo 0.5`, `effet echo time 3/4`, `effet echo off`, `effet off`)", v.join("  ")));
+    }
+
     pub fn set_pad_vol(&mut self, v: f32) {
         self.pad_vol = v.clamp(0.0, 2.0);
         let _ = self.tx.send(Cmd::PadVol(self.pad_vol));
@@ -2591,6 +2800,10 @@ impl Control {
         media::save_meta(&m.path, &m.meta);
         if let Some(w) = &m.wave {
             m.parts = Some(Arc::new(crate::structure::analyse(w, &m.meta, m.secs)));
+        }
+        let (path, meta) = (m.path.clone(), m.meta.clone());
+        for e in self.library.iter_mut().filter(|e| e.path == path) {
+            e.meta = Some(meta.clone());
         }
         let (bpm, first_beat) = (m.meta.bpm, m.meta.first_beat);
         let _ = self.tx.send(Cmd::Deck { deck: d, op: DeckOp::Grid { bpm, first_beat } });
@@ -3082,6 +3295,8 @@ Commandes (le fichier reste la source de vérité : ce sont des « boutons » de
   cue b | cue kick | cue off  pré-écoute au casque (avec --cue <sortie>)
   cuemix 0.3 | cuemix split dosage casque : 0 = pré-écoute seule, 1 = master | split : pré-écoute à gauche, master à droite
   cuevol 0.8               volume du casque (0 … 1.5)
+  sortie | sortie 2 | sortie défaut   sorties audio | change la sortie principale en direct (numéro ou nom, retenue)
+  casque 3 | casque off    sortie du casque en direct (retenue pour la prochaine fois)
 Console (D = deck a, b, c ou d)
   vol D 0.8                volume de la tranche
   eq D low 0 | eq D reset  EQ de la tranche | kill D low : coupe / rétablit
@@ -3107,6 +3322,8 @@ Morceaux
   fx D gate 1/8 | fx D off effet rythmique calé sur le tempo : gate (coupe le son en rythme) ou flanger 8 (balayage sur 8 temps)
   fx D 0.6                 dosage de l'effet (Alt+F : gate → flanger → rien)
   spinback D [1]           le disque lancé en arrière jusqu'à l'arrêt (Alt+W)
+  effet echo|reverb|phaser|flanger|filtre [on|off|0.5] [3/4]  rack d'effets du master, calés sur le tempo (Ctrl+1…5) | effet : état | effet off
+  effet echo time 1/2      retard de l'écho, période du phaser, du flanger ou du filtre (en temps)
   pad 1 | pads | padvol 0.8  déclenche un pad (Ctrl+F1…F8) | liste | volume
   pad 3 jingle.wav         met un son sur le pad 3 (airhorn, sirene : sons fournis) | pad 3 off
   sample 5 [4]             sampler : enregistre les 4 prochaines mesures du master dans le pad 5, rejouées en boucle calée (Ctrl+Maj+F5)
@@ -3130,6 +3347,7 @@ Morceaux
   suggest                  ce qui se mixe le mieux après le morceau qui joue (tempo, tonalité, pas encore joué)
   list | list NOM          listes de morceaux | contenu d'une liste (numéroté pour `load b 3`)
   list add NOM [D|N]       ajoute le morceau du deck D (ou le n° N de find / suggest) | list del NOM N
+  list new NOM             crée une liste vide (dans la fenêtre : glisse des morceaux dessus)
   spotify | spotify import N  tes playlists Spotify | en faire une liste Platine (connexion : `platine spotify login`)
   spotify import likes     tes titres likés → liste « Titres likés » (si Spotify refuse : refais `platine spotify login` une fois)
   spotify sync             réimporte les playlists modifiées sur Spotify, et celles qui avaient des manquants
@@ -3140,6 +3358,7 @@ Morceaux
   restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
   seek D 1:30              va à 1 min 30
   grid D bpm 127.5         corrige la grille | grid D here (1er temps ici) | grid D +10 (ms) | x2 | /2
+  note D 4 / energie D 3    note le morceau du deck D (étoiles, énergie de 0 à 5 ; tri « note » / « énergie » dans la bibliothèque)
   master D | master off    le tempo de Platine suit ce morceau joué au pitch
   decks                    état des quatre decks
 Synchro
@@ -3175,6 +3394,18 @@ pub fn bpm_from_taps(t: &[f64]) -> Option<f32> {
     let good: Vec<f64> = iv.into_iter().filter(|d| (d - med).abs() < med * 0.2).collect();
     let period = good.iter().sum::<f64>() / good.len().max(1) as f64;
     Some(((60.0 / period) as f32).clamp(20.0, 400.0))
+}
+
+/// Nom d'un effet du rack → emplacement.
+fn mfx_slot(s: &str) -> Option<usize> {
+    match s {
+        "echo" | "écho" | "delay" => Some(0),
+        "reverb" | "réverb" | "rev" => Some(1),
+        "phaser" => Some(2),
+        "flanger" => Some(3),
+        "filtre" | "filter" | "sweep" => Some(4),
+        _ => None,
+    }
 }
 
 fn deck_index(s: &str) -> Option<usize> {
@@ -3387,6 +3618,16 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
             None => usage("seek D 1:30"),
         },
         ["grid", _, rest @ ..] => c.grid(d, rest, shared),
+        ["note" | "etoiles" | "étoiles", _, n] => match (n.parse::<u8>().ok().filter(|v| *v <= 5), c.media[d].as_ref().map(|m| m.path.clone())) {
+            (Some(v), Some(p)) => c.set_note(&p, Some(v), None),
+            (None, _) => usage("note D 0..5 (étoiles ; 0 efface)"),
+            _ => say(format!("  pas de morceau sur le deck {}", deck_letter(d))),
+        },
+        ["energie" | "énergie" | "energy", _, n] => match (n.parse::<u8>().ok().filter(|v| *v <= 5), c.media[d].as_ref().map(|m| m.path.clone())) {
+            (Some(v), Some(p)) => c.set_note(&p, None, Some(v)),
+            (None, _) => usage("energie D 0..5 (0 efface)"),
+            _ => say(format!("  pas de morceau sur le deck {}", deck_letter(d))),
+        },
         ["master", _] => c.set_leader(Some(d)),
         _ => return false,
     }
@@ -3599,6 +3840,34 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             Ok(n @ 1..=8) => c.set_pad(n, Some(crate::pads::Source::parse(&src.join(" ")))),
             _ => say("  usage : pad N fichier.wav | airhorn | sirene"),
         },
+        ["sortie" | "sorties" | "output" | "outputs" | "casque"] => c.list_outputs(),
+        ["sortie" | "output", "défaut" | "defaut" | "default"] => c.switch_output(false, None),
+        ["casque", "off" | "non" | "aucun"] => c.switch_output(true, None),
+        [w @ ("sortie" | "output" | "casque"), rest @ ..] => c.switch_output(*w == "casque", Some(rest.join(" ").trim_matches('"').to_string())),
+        ["effet" | "effets" | "mfx"] => c.show_mfx(),
+        ["effet" | "effets" | "mfx", "off"] => {
+            for s in 0..c.mfx.len() {
+                c.set_mfx(s, Some(false), None, None, false);
+            }
+            say("  effets du master coupés");
+        }
+        ["effet" | "effets" | "mfx", name, rest @ ..] => match (mfx_slot(name), rest) {
+            (Some(s), []) => {
+                let on = !c.mfx[s].0;
+                c.set_mfx(s, Some(on), None, None, true);
+            }
+            (Some(s), [v @ ("on" | "off")]) => c.set_mfx(s, Some(*v == "on"), None, None, true),
+            (Some(s), ["time" | "temps", b]) => match beats_arg(b) {
+                Some(b) => c.set_mfx(s, None, None, Some(b), true),
+                None => say("  usage : effet echo time 3/4 (temps : 1/16 … 32)"),
+            },
+            (Some(s), [v, b @ ..]) if b.len() <= 1 => match (v.replace(',', ".").parse::<f32>(), b.first().map(|b| beats_arg(b))) {
+                (Ok(x), None) => c.set_mfx(s, Some(x > 0.0), Some(x), None, true),
+                (Ok(x), Some(Some(b))) => c.set_mfx(s, Some(x > 0.0), Some(x), Some(b), true),
+                _ => say("  usage : effet echo 0.5 [3/4] (dosage 0 … 1, temps)"),
+            },
+            _ => say("  usage : effet echo|reverb|phaser|flanger|filtre [on|off|0.5] [3/4] | effet echo time 1/2 | effet off"),
+        },
         ["padvol", v] => match v.replace(',', ".").parse::<f32>() {
             Ok(x) => {
                 c.set_pad_vol(x);
@@ -3656,6 +3925,7 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             Some(p) => c.crate_add(name, &p),
             None => say("  usage : list add NOM [D | N] (morceau du deck D, ou n° de `find` / `suggest` ; par défaut celui qui joue)"),
         },
+        ["list" | "liste", "new" | "nouvelle" | "cree" | "crée", name @ ..] if !name.is_empty() => c.crate_new(&name.join(" ")),
         ["list" | "liste", "del" | "retire", name, n] => match n.parse::<usize>().ok().and_then(|n| c.found.get(n.wrapping_sub(1)).cloned()) {
             Some(p) => c.crate_remove(name, &p),
             None => say("  usage : list del NOM N (n° affiché par `list NOM`)"),
@@ -3862,10 +4132,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 87] = [
+            const CMDS: [&str; 92] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -3888,11 +4158,22 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         let _ = LOG.set(log_tx);
     }
 
-    let device = pick_device(opts.device)?;
+    // Sortie principale : `--device`, sinon celle choisie à la dernière soirée (`sortie`), sinon celle par défaut.
+    let saved = SavedOutputs::load();
+    let mut notes: Vec<String> = Vec::new();
+    let mut main_spec = opts.device.map(|i| i.to_string()).or_else(|| saved.main.clone());
+    let (device, dev_name) = match output_device(main_spec.as_deref()) {
+        Ok(x) => x,
+        Err(e) if opts.device.is_none() => {
+            notes.push(format!("sortie retenue indisponible ({e}) : sortie par défaut — `sortie N` pour en choisir une"));
+            main_spec = None;
+            output_device(None)?
+        }
+        Err(e) => return Err(e),
+    };
     let supported = device.default_output_config().map_err(|e| e.to_string())?;
     let config: StreamConfig = supported.into();
     let sr = config.sample_rate as f32;
-    let dev_name = device.description().map(|d| d.to_string()).unwrap_or_default();
 
     let shared = Arc::new(Shared::new());
     let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
@@ -3921,32 +4202,20 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     let mut engine = Engine::new(sr, shared.clone(), Some(trash_tx), Some(note_tx));
 
     // Casque : deuxième sortie audio, alimentée par le moteur via un tampon sans verrou.
+    // Celui de la ligne de commande doit s'ouvrir ; celui retenu d'une soirée précédente, si possible.
     let mut cue_stream = None;
     let mut cue_name = None;
-    if let Some(spec) = &opts.cue {
-        let (dev, name) = find_output(spec)?;
-        let sup = dev.default_output_config().map_err(|e| e.to_string())?;
-        if sup.sample_rate() != config.sample_rate {
-            return Err(format!(
-                "casque « {name} » à {} Hz, sortie principale à {} Hz : règle-les sur la même fréquence (Paramètres son de Windows → Propriétés → Format)",
-                sup.sample_rate(),
-                config.sample_rate
-            ));
+    let cue_spec = opts.cue.clone().or_else(|| saved.cue.clone());
+    if let Some(spec) = &cue_spec {
+        match open_cue(spec, config.sample_rate) {
+            Ok((st, name, prod)) => {
+                engine.set_cue_output(prod);
+                cue_stream = Some(st);
+                cue_name = Some(name);
+            }
+            Err(e) if opts.cue.is_some() => return Err(e),
+            Err(e) => notes.push(format!("casque retenu « {spec} » indisponible ({e}) : `casque N` pour en choisir un")),
         }
-        let (prod, cons) = rtrb::RingBuffer::<f32>::new(sr as usize / 5 * 2); // 200 ms
-        engine.set_cue_output(prod);
-        let fmt = sup.sample_format();
-        let ccfg: StreamConfig = sup.into();
-        let st = match fmt {
-            SampleFormat::F32 => build_cue::<f32>(&dev, ccfg, cons),
-            SampleFormat::I16 => build_cue::<i16>(&dev, ccfg, cons),
-            SampleFormat::U16 => build_cue::<u16>(&dev, ccfg, cons),
-            SampleFormat::I32 => build_cue::<i32>(&dev, ccfg, cons),
-            SampleFormat::F64 => build_cue::<f64>(&dev, ccfg, cons),
-            f => return Err(format!("format audio du casque non géré : {f}")),
-        }?;
-        cue_stream = Some(st);
-        cue_name = Some(name);
     }
 
     // Entrée audio : un deck de plus (platine vinyle, autre table, ou ce que joue le PC).
@@ -3975,6 +4244,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     let core = Arc::new(Mutex::new(AudioCore { engine, rx: cmd_rx, rec: Some(prod), buf: vec![0f32; 1024] }));
 
     let mut info = vec![format!("sortie : {dev_name} · {} Hz", sr as u32)];
+    info.append(&mut notes);
     if let Some(n) = &cue_name {
         info.push(format!("casque : {n}"));
     }
@@ -4014,12 +4284,23 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         info.push(format!("● enregistrement : {}", r.display()));
     }
     // La sortie principale, tenue par son gardien (qui la rouvre si la carte son décroche).
+    let (out_tx, out_rx) = mpsc::channel::<OutReq>();
     let keeper_stop = Arc::new(AtomicBool::new(false));
     let keeper = {
         let (ready_tx, ready_rx) = mpsc::channel();
-        let (core, shared, stop) = (core.clone(), shared.clone(), keeper_stop.clone());
-        let (spec, want) = (opts.device, config.sample_rate);
-        let h = thread::spawn(move || audio_keeper(spec, want, core, shared, stop, ready_tx));
+        let keeper = Keeper {
+            spec: main_spec.clone(),
+            name: dev_name.clone(),
+            want_sr: config.sample_rate,
+            core: core.clone(),
+            shared: shared.clone(),
+            stop: keeper_stop.clone(),
+            cue: cue_stream.take(),
+            cue_name: cue_name.clone(),
+            switch: out_rx,
+            console: console.clone(),
+        };
+        let h = thread::spawn(move || keeper.run(ready_tx));
         ready_rx.recv().map_err(|_| "sortie audio : échec à l'ouverture".to_string())??;
         h
     };
@@ -4029,6 +4310,8 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         let mut c = ctl.lock().unwrap();
         c.cue_name = cue_name.clone();
         c.me = Arc::downgrade(&ctl);
+        c.out_tx = Some(out_tx);
+        c.out_name = dev_name.clone();
         let _ = console.set(Arc::downgrade(&ctl));
         c.rec_tx = Some(rec_tx.clone());
         if let Some(r) = &opts.rec {
@@ -4038,9 +4321,6 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         if let Some(n) = &input_name {
             c.info.push(format!("entrée : {n}"));
         }
-    }
-    if let Some(s) = &cue_stream {
-        s.play().map_err(|e| e.to_string())?;
     }
     if let Some(s) = &input_stream {
         s.play().map_err(|e| e.to_string())?;
@@ -4159,8 +4439,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         let _ = std::fs::remove_file(f);
     }
     keeper_stop.store(true, Ordering::Relaxed);
-    let _ = keeper.join(); // ferme la sortie principale
-    drop(cue_stream);
+    let _ = keeper.join(); // ferme la sortie principale et le casque
     drop(input_stream);
     let rec_file = {
         let mut c = ctl.lock().unwrap();
@@ -4442,9 +4721,8 @@ struct AudioCore {
 }
 
 /// Ouvre la sortie (numéro `spec`, sinon celle par défaut) à la fréquence du moteur.
-fn open_output(spec: Option<usize>, want_sr: u32, core: &Arc<Mutex<AudioCore>>, shared: &Arc<Shared>, lost: &Arc<AtomicBool>) -> Result<(Stream, String), String> {
-    let device = pick_device(spec)?;
-    let name = device.description().map(|d| d.to_string()).unwrap_or_default();
+fn open_output(spec: Option<&str>, want_sr: u32, core: &Arc<Mutex<AudioCore>>, shared: &Arc<Shared>, lost: &Arc<AtomicBool>) -> Result<(Stream, String), String> {
+    let (device, name) = output_device(spec)?;
     let sup = device.default_output_config().map_err(|e| e.to_string())?;
     if sup.sample_rate() != want_sr {
         return Err(format!("« {name} » est à {} Hz, Platine tourne à {want_sr} Hz", sup.sample_rate()));
@@ -4464,55 +4742,125 @@ fn open_output(spec: Option<usize>, want_sr: u32, core: &Arc<Mutex<AudioCore>>, 
     Ok((stream, name))
 }
 
-/// Garde la sortie audio en vie : si la carte son décroche (erreur, ou plus aucun bloc
-/// demandé pendant 2 s), on rouvre la même sortie dès qu'elle revient. Le set continue
-/// d'avancer dans le moteur : on retombe dans la musique là où elle en est.
-fn audio_keeper(spec: Option<usize>, want_sr: u32, core: Arc<Mutex<AudioCore>>, shared: Arc<Shared>, stop: Arc<AtomicBool>, ready: Sender<Result<(), String>>) {
-    let lost = Arc::new(AtomicBool::new(false));
-    let mut stream = match open_output(spec, want_sr, &core, &shared, &lost) {
-        Ok((s, _)) => {
-            let _ = ready.send(Ok(()));
-            Some(s)
-        }
-        Err(e) => {
-            let _ = ready.send(Err(e));
-            return;
-        }
-    };
-    let (mut seen, mut still) = (shared.callbacks.load(Ordering::Relaxed), 0u32);
-    while !stop.load(Ordering::Relaxed) {
-        thread::sleep(Duration::from_millis(250));
-        let n = shared.callbacks.load(Ordering::Relaxed);
-        if n != seen {
-            (seen, still) = (n, 0);
-        } else {
-            still += 1;
-        }
-        if !lost.swap(false, Ordering::Relaxed) && still < 8 {
-            continue;
-        }
-        say("  ! sortie audio perdue : reconnexion… (le set continue)");
-        drop(stream.take());
-        let mut tries = 0u32;
-        while !stop.load(Ordering::Relaxed) {
-            match open_output(spec, want_sr, &core, &shared, &lost) {
-                Ok((s, name)) => {
-                    say(format!("  ✓ son rétabli sur « {name} »"));
-                    stream = Some(s);
-                    break;
+/// Gardien des sorties audio (thread à part) : il tient la sortie principale et le casque.
+/// Si la carte son décroche (erreur, ou plus aucun bloc demandé pendant 2 s), il rouvre la même
+/// sortie dès qu'elle revient ; sur demande (`sortie`, `casque`), il passe sur une autre en direct.
+/// Le set continue d'avancer dans le moteur : on retombe dans la musique là où elle en est.
+struct Keeper {
+    /// Sortie principale demandée (None : celle par défaut) et son nom.
+    spec: Option<String>,
+    name: String,
+    want_sr: u32,
+    core: Arc<Mutex<AudioCore>>,
+    shared: Arc<Shared>,
+    stop: Arc<AtomicBool>,
+    cue: Option<Stream>,
+    cue_name: Option<String>,
+    switch: Receiver<OutReq>,
+    console: Arc<OnceLock<Weak<Mutex<Control>>>>,
+}
+
+impl Keeper {
+    fn run(mut self, ready: Sender<Result<(), String>>) {
+        let lost = Arc::new(AtomicBool::new(false));
+        let mut stream = match open_output(self.spec.as_deref(), self.want_sr, &self.core, &self.shared, &lost) {
+            Ok((s, name)) => {
+                self.name = name;
+                let _ = ready.send(Ok(()));
+                Some(s)
+            }
+            Err(e) => {
+                let _ = ready.send(Err(e));
+                return;
+            }
+        };
+        let (mut seen, mut still) = (self.shared.callbacks.load(Ordering::Relaxed), 0u32);
+        while !self.stop.load(Ordering::Relaxed) {
+            match self.switch.recv_timeout(Duration::from_millis(250)) {
+                Ok(req) => {
+                    self.on_request(req, &mut stream, &lost);
+                    (seen, still) = (self.shared.callbacks.load(Ordering::Relaxed), 0);
+                    continue;
                 }
-                Err(e) => {
-                    if tries.is_multiple_of(10) {
-                        say(format!("  … sortie audio indisponible ({e}) : nouvel essai chaque seconde"));
+                Err(mpsc::RecvTimeoutError::Timeout) => {}
+                Err(mpsc::RecvTimeoutError::Disconnected) => thread::sleep(Duration::from_millis(250)),
+            }
+            let n = self.shared.callbacks.load(Ordering::Relaxed);
+            if n != seen {
+                (seen, still) = (n, 0);
+            } else {
+                still += 1;
+            }
+            if !lost.swap(false, Ordering::Relaxed) && still < 8 {
+                continue;
+            }
+            say("  ! sortie audio perdue : reconnexion… (le set continue)");
+            drop(stream.take());
+            let mut tries = 0u32;
+            while !self.stop.load(Ordering::Relaxed) {
+                match open_output(self.spec.as_deref(), self.want_sr, &self.core, &self.shared, &lost) {
+                    Ok((s, name)) => {
+                        say(format!("  ✓ son rétabli sur « {name} »"));
+                        stream = Some(s);
+                        break;
                     }
-                    tries += 1;
-                    thread::sleep(Duration::from_secs(1));
+                    Err(e) => {
+                        if tries.is_multiple_of(10) {
+                            say(format!("  … sortie audio indisponible ({e}) : nouvel essai chaque seconde"));
+                        }
+                        tries += 1;
+                        thread::sleep(Duration::from_secs(1));
+                    }
                 }
             }
+            (seen, still) = (self.shared.callbacks.load(Ordering::Relaxed), 0);
         }
-        (seen, still) = (shared.callbacks.load(Ordering::Relaxed), 0);
+        drop(stream);
+        drop(self.cue.take());
     }
-    drop(stream);
+
+    /// Changement de sortie demandé : la nouvelle s'ouvre d'abord, l'ancienne se ferme ensuite
+    /// (au pire un bloc de silence). En cas d'échec, on garde celle qui marche.
+    fn on_request(&mut self, req: OutReq, stream: &mut Option<Stream>, lost: &Arc<AtomicBool>) {
+        match req {
+            OutReq::Main(spec) => match open_output(spec.as_deref(), self.want_sr, &self.core, &self.shared, lost) {
+                Ok((s, name)) => {
+                    drop(stream.replace(s));
+                    say(format!("  ✓ sortie principale : « {name} »"));
+                    self.spec = spec.map(|_| name.clone());
+                    self.name = name;
+                }
+                Err(e) => say(format!("  ✗ sortie : {e} — on reste sur « {} »", self.name)),
+            },
+            OutReq::Cue(Some(spec)) => match open_cue(&spec, self.want_sr) {
+                Ok((st, name, prod)) => {
+                    // Le verrou du moteur, un instant : le thread audio joue un bloc de silence au pire.
+                    self.core.lock().unwrap().engine.set_cue_output(prod);
+                    drop(self.cue.replace(st));
+                    say(format!("  ✓ casque : « {name} » (`cue a` pour pré-écouter un deck)"));
+                    self.cue_name = Some(name);
+                }
+                Err(e) => say(format!("  ✗ casque : {e}")),
+            },
+            OutReq::Cue(None) => {
+                self.core.lock().unwrap().engine.clear_cue_output();
+                drop(self.cue.take());
+                self.cue_name = None;
+                say("  casque débranché de Platine");
+            }
+        }
+        // La console connaît les noms ; le choix est retenu pour les prochaines soirées.
+        if let Some(c) = self.console.get().and_then(Weak::upgrade) {
+            let mut c = c.lock().unwrap();
+            c.out_name = self.name.clone();
+            if c.cue_name.is_some() && self.cue_name.is_none() {
+                c.cue = CueTarget::Off;
+                let _ = c.tx.send(Cmd::Cue(CueTarget::Off));
+            }
+            c.cue_name = self.cue_name.clone();
+        }
+        SavedOutputs { main: self.spec.clone(), cue: self.cue_name.clone() }.save();
+    }
 }
 
 fn build<T>(device: &Device, config: StreamConfig, core: Arc<Mutex<AudioCore>>, shared: Arc<Shared>, lost: Arc<AtomicBool>) -> Result<Stream, String>
@@ -4583,7 +4931,7 @@ where
 /// Sortie audio par numéro ou morceau de nom (comme les ports MIDI).
 fn find_output(spec: &str) -> Result<(Device, String), String> {
     let host = cpal::default_host();
-    let devs: Vec<(Device, String)> = host
+    let mut devs: Vec<(Device, String)> = host
         .output_devices()
         .map_err(|e| e.to_string())?
         .map(|d| {
@@ -4594,8 +4942,37 @@ fn find_output(spec: &str) -> Result<(Device, String), String> {
     if let Ok(i) = spec.parse::<usize>() {
         return devs.into_iter().nth(i).ok_or_else(|| format!("sortie {i} introuvable (voir `platine devices`)"));
     }
+    // Le nom exact d'abord (« Haut-parleurs » ne doit pas prendre « Haut-parleurs (2) »), sinon un morceau du nom.
     let s = spec.to_lowercase();
+    if let Some(i) = devs.iter().position(|(_, n)| n.to_lowercase() == s) {
+        return Ok(devs.swap_remove(i));
+    }
     devs.into_iter().find(|(_, n)| n.to_lowercase().contains(&s)).ok_or_else(|| format!("aucune sortie audio ne contient '{spec}' (voir `platine devices`)"))
+}
+
+/// Ouvre le casque `spec` à la fréquence du moteur, déjà en lecture ; le moteur y écrira par le producteur rendu.
+fn open_cue(spec: &str, want_sr: u32) -> Result<(Stream, String, rtrb::Producer<f32>), String> {
+    let (dev, name) = find_output(spec)?;
+    let sup = dev.default_output_config().map_err(|e| e.to_string())?;
+    if sup.sample_rate() != want_sr {
+        return Err(format!(
+            "casque « {name} » à {} Hz, sortie principale à {want_sr} Hz : règle-les sur la même fréquence (Paramètres son de Windows → Propriétés → Format)",
+            sup.sample_rate()
+        ));
+    }
+    let (prod, cons) = rtrb::RingBuffer::<f32>::new(want_sr as usize / 5 * 2); // 200 ms
+    let fmt = sup.sample_format();
+    let ccfg: StreamConfig = sup.into();
+    let st = match fmt {
+        SampleFormat::F32 => build_cue::<f32>(&dev, ccfg, cons),
+        SampleFormat::I16 => build_cue::<i16>(&dev, ccfg, cons),
+        SampleFormat::U16 => build_cue::<u16>(&dev, ccfg, cons),
+        SampleFormat::I32 => build_cue::<i32>(&dev, ccfg, cons),
+        SampleFormat::F64 => build_cue::<f64>(&dev, ccfg, cons),
+        f => return Err(format!("format audio du casque non géré : {f}")),
+    }?;
+    st.play().map_err(|e| e.to_string())?;
+    Ok((st, name, prod))
 }
 
 /// Flux du casque : lit la pré-écoute poussée par le moteur. Si les deux cartes son
@@ -4920,6 +5297,100 @@ mod tests {
         assert!((c.gain_for(&meta, 1) - 10f32.powf(1.0 / 20.0)).abs() < 1e-6, "réglage seul");
         c.set_trim(1, 40.0);
         assert_eq!(c.trim[1], 12.0, "borné");
+    }
+
+    #[test]
+    fn sorties_retenues_et_changees_en_direct() {
+        let s = SavedOutputs::parse("sortie=Haut-parleurs (Realtek)\ncasque=\n");
+        assert_eq!(s.main.as_deref(), Some("Haut-parleurs (Realtek)"));
+        assert_eq!(s.cue, None, "vide : pas de casque");
+        let back = SavedOutputs::parse(&SavedOutputs { main: None, cue: Some("Casque USB".into()) }.text());
+        assert_eq!((back.main, back.cue.as_deref()), (None, Some("Casque USB")));
+
+        let (tx, _rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let (otx, orx) = mpsc::channel();
+        ctl.lock().unwrap().out_tx = Some(otx);
+        exec("casque a", &ctl, &tx, &sh);
+        assert!(orx.try_recv().is_err(), "« casque a » : sûrement `cue a`, on ne touche pas aux sorties");
+        exec("sortie 2", &ctl, &tx, &sh);
+        exec("casque Casque USB", &ctl, &tx, &sh);
+        exec("casque off", &ctl, &tx, &sh);
+        exec("sortie défaut", &ctl, &tx, &sh);
+        let got: Vec<OutReq> = orx.try_iter().collect();
+        assert!(matches!(&got[..], [OutReq::Main(Some(a)), OutReq::Cue(Some(b)), OutReq::Cue(None), OutReq::Main(None)] if a == "2" && b == "Casque USB"));
+    }
+
+    #[test]
+    fn preparation_notes_tri_et_grille() {
+        use crate::library::{Note, Sort};
+        let notes = crate::library::parse_notes("4 2\tC:/m/a.mp3\n0 0\tC:/m/vide.mp3\nfaux\n9 3\tC:/m/b.mp3\n");
+        assert_eq!(notes.len(), 2, "les notes vides et les lignes abîmées sont ignorées");
+        assert_eq!(notes[Path::new("C:/m/b.mp3")], Note { stars: 5, energy: 3 }, "plafonné à 5");
+        assert_eq!(crate::library::parse_notes(&crate::library::notes_text(&notes)), notes);
+
+        let dir = std::env::temp_dir().join(format!("platine-notes-{}", std::process::id()));
+        let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+        c.notes_file = dir.join("notes.txt");
+        let sh = Shared::new();
+        let root = Path::new("C:/m");
+        c.library = ["Calme.mp3", "Banger.mp3", "Moyen.mp3", "Rien.mp3"].iter().map(|f| crate::library::Entry::new(root, root.join(f))).collect();
+        c.apply_notes();
+        let p = |i: usize, c: &Control| c.library[i].path.clone();
+        c.set_note(&p(0, &c), Some(3), Some(1));
+        c.set_note(&p(1, &c), Some(5), Some(5));
+        c.set_note(&p(2, &c), Some(3), Some(3));
+        c.set_note(&p(1, &c), None, Some(4));
+        assert_eq!(c.library[1].note, Note { stars: 5, energy: 4 }, "l'énergie seule ne touche pas aux étoiles");
+        let names = |v: Vec<usize>, c: &Control| v.iter().map(|&i| c.library[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(c.browse("", Sort::Stars, &sh), &c), ["Banger", "Moyen", "Calme", "Rien"]);
+        assert_eq!(names(c.browse("", Sort::Energy, &sh), &c), ["Banger", "Moyen", "Calme", "Rien"]);
+        // Gardé dans le fichier, relu au prochain parcours de la bibliothèque.
+        let mut again = Control::new(mpsc::channel().0, false, Vec::new());
+        again.notes_file = c.notes_file.clone();
+        again.library = c.library.iter().map(|e| crate::library::Entry::new(root, e.path.clone())).collect();
+        again.apply_notes();
+        assert_eq!(again.library[2].note, Note { stars: 3, energy: 3 });
+        // Reclique sur la même valeur dans la fenêtre : 0 efface ; tout effacé, la ligne disparaît.
+        c.set_note(&p(0, &c), Some(0), Some(0));
+        assert!(!std::fs::read_to_string(&c.notes_file).unwrap().contains("Calme"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        // Grille corrigée sur un deck : la bibliothèque affiche aussitôt le nouveau tempo.
+        let track = root.join("Test grille platine.mp3");
+        c.library.push(crate::library::Entry::new(root, track.clone()));
+        c.media[0] = Some(TrackDeck { path: track.clone(), name: "t".into(), meta: media::Meta { bpm: 64.0, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
+        c.grid(0, &["x2"], &sh);
+        media::forget_meta(&track);
+        assert_eq!(c.library.last().unwrap().bpm(), Some(128.0));
+    }
+
+    #[test]
+    fn rack_d_effets_en_console() {
+        assert_eq!(fx_time(0.75), "3/4 temps");
+        assert_eq!(fx_time(0.5), "1/2 temps");
+        assert_eq!(fx_time(0.125), "1/8 temps");
+        assert_eq!(fx_time(8.0), "8 temps");
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        exec("effet echo 0.6 1/2", &ctl, &tx, &sh);
+        exec("effet reverb", &ctl, &tx, &sh);
+        exec("effet phaser time 16", &ctl, &tx, &sh);
+        exec("effet filtre on", &ctl, &tx, &sh);
+        {
+            let c = ctl.lock().unwrap();
+            assert_eq!(c.mfx[0], (true, 0.6, 0.5));
+            assert!(c.mfx[1].0, "reverb basculée");
+            assert_eq!(c.mfx[2], (false, 0.5, 16.0), "la période ne met pas en marche");
+            assert!(c.mfx[4].0);
+        }
+        exec("effet off", &ctl, &tx, &sh);
+        assert!(ctl.lock().unwrap().mfx.iter().all(|u| !u.0));
+        let sent: Vec<Cmd> = rx.try_iter().collect();
+        assert!(sent.iter().any(|m| matches!(m, Cmd::MasterFx { slot: 0, on: true, beats, .. } if *beats == 0.5)));
+        assert!(matches!(sent.last(), Some(Cmd::MasterFx { on: false, .. })));
     }
 
     #[test]

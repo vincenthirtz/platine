@@ -36,6 +36,7 @@ const RED: Color32 = Color32::from_rgb(255, 72, 72);
 const TEAL: Color32 = Color32::from_rgb(40, 190, 196);
 const BLUE: Color32 = Color32::from_rgb(70, 140, 255);
 const VIOLET: Color32 = Color32::from_rgb(190, 120, 255);
+const GOLD: Color32 = Color32::from_rgb(255, 200, 60);
 /// Couleur de chaque deck (A, B, C, D).
 const DECK: [Color32; 4] = [
     Color32::from_rgb(64, 182, 255),
@@ -210,6 +211,8 @@ struct Snap {
     pads_on: u32,
     pad_vol: f32,
     spotify: bool,
+    /// Rack d'effets du master : (en marche, dosage, temps).
+    mfx: [(bool, f32, f32); 5],
     set: Settings,
 }
 
@@ -227,6 +230,7 @@ struct ReqSnap {
 #[derive(Clone)]
 struct Settings {
     music: Option<PathBuf>,
+    out_name: String,
     cue_name: Option<String>,
     cue_mix: f32,
     cue_vol: f32,
@@ -253,6 +257,7 @@ struct Row {
     played: bool,
     loaded: bool,
     score: Option<f32>,
+    note: crate::library::Note,
 }
 
 /// Une action à rejouer sur la console.
@@ -283,6 +288,7 @@ enum Tab {
     Spotify,
     Requests,
     Sampler,
+    Fx,
 }
 
 /// Panneau Spotify : playlists lues en arrière-plan (le réseau ne bloque jamais la fenêtre).
@@ -329,6 +335,7 @@ impl Tab {
             Tab::Spotify => "spotify",
             Tab::Requests => "demandes",
             Tab::Sampler => "sampler",
+            Tab::Fx => "effets",
         }
     }
     fn from_key(s: &str) -> Tab {
@@ -336,6 +343,7 @@ impl Tab {
             "spotify" => Tab::Spotify,
             "demandes" => Tab::Requests,
             "sampler" => Tab::Sampler,
+            "effets" => Tab::Fx,
             _ => Tab::Tracks,
         }
     }
@@ -372,6 +380,10 @@ struct Gui {
     rolling: Option<usize>,
     /// Platine attrapée : dernier angle du pointeur.
     jog: [Option<f32>; DECKS],
+    /// Mode vinyle : le disque et la forme d'onde scratchent (sinon ils poussent / retiennent).
+    vinyl: bool,
+    /// Scratch en cours : position de la main (secondes).
+    scratch_at: [Option<f64>; DECKS],
     /// Deck actif pour le clavier (Espace, 1…8, Alt+lettre…).
     focus: usize,
     /// Largeur des formes d'onde défilantes, en temps (commune aux deux decks : les grilles s'alignent).
@@ -391,7 +403,12 @@ struct Gui {
     sampling: Option<(usize, Instant)>,
     /// Alt+R tenu : roll en cours depuis le clavier.
     roll_key: bool,
-    devices: Option<Vec<String>>,
+    devices: Option<Vec<(String, bool)>>,
+    /// Fenêtre « grille » ouverte par deck, et le tempo tapé dedans.
+    grid_open: [bool; DECKS],
+    grid_bpm: [String; DECKS],
+    /// Nom de la liste à créer (panneau des listes).
+    new_list: String,
     /// Mesures enregistrées par le sampler (menu des pads).
     sample_bars: f32,
 }
@@ -427,6 +444,8 @@ impl Gui {
             overview: Default::default(),
             rolling: None,
             jog: [None; DECKS],
+            vinyl: true,
+            scratch_at: [None; DECKS],
             focus: 0,
             zoom: 8.0,
             bands3: true,
@@ -441,6 +460,9 @@ impl Gui {
             sampling: None,
             roll_key: false,
             devices: None,
+            grid_open: [false; DECKS],
+            grid_bpm: Default::default(),
+            new_list: String::new(),
             sample_bars: 4.0,
         }
     }
@@ -449,11 +471,12 @@ impl Gui {
     fn prefs(&self) -> String {
         let pads: Vec<&str> = self.pads.iter().map(|m| m.key()).collect();
         format!(
-            "left={}\nright={}\nzoom={}\nbands3={}\ntab={}\npads={}\n",
+            "left={}\nright={}\nzoom={}\nbands3={}\nvinyl={}\ntab={}\npads={}\n",
             self.left,
             self.right,
             self.zoom,
             self.bands3,
+            self.vinyl,
             self.tab.key(),
             pads.join(",")
         )
@@ -467,6 +490,7 @@ impl Gui {
                 "right" => self.right = v.parse().ok().filter(|d| [1, 3].contains(d)).unwrap_or(1),
                 "zoom" => self.zoom = v.parse().ok().filter(|z| ZOOMS.contains(z)).unwrap_or(8.0),
                 "bands3" => self.bands3 = v != "false",
+                "vinyl" => self.vinyl = v != "false",
                 "tab" => self.tab = Tab::from_key(v),
                 "pads" => {
                     for (d, m) in v.split(',').take(DECKS).enumerate() {
@@ -607,9 +631,11 @@ impl Gui {
             pads: c.pads.iter().map(|p| p.as_ref().map(|s| (s.label(), s.bars() > 0.0))).collect(),
             pads_on: shared.pads_on.load(std::sync::atomic::Ordering::Relaxed),
             pad_vol: c.pad_vol,
+            mfx: c.mfx,
             spotify: self.spot_ok.0,
             set: Settings {
                 music: c.music_root.clone(),
+                out_name: c.out_name.clone(),
                 cue_name: c.cue_name.clone(),
                 cue_mix: c.cue_mix,
                 cue_vol: c.cue_vol,
@@ -650,6 +676,7 @@ impl Gui {
                         played: c.tracklist.contains(&e.path),
                         loaded: c.media.iter().flatten().any(|m| m.path == e.path),
                         score: target.as_ref().and_then(|t| crate::library::score(e, t)),
+                        note: e.note,
                     }
                 })
                 .collect();
@@ -750,7 +777,7 @@ impl eframe::App for Gui {
 // ─── Clavier ────────────────────────────────────────────────────────────────
 
 /// Aide des raccourcis de la fenêtre (F1).
-const KEYS_HELP: [(&str, &str); 24] = [
+const KEYS_HELP: [(&str, &str); 25] = [
     ("Espace", "lecture / pause du deck actif"),
     ("1 … 8", "hot cues du deck actif (touches du haut du clavier, AZERTY ou QWERTY)"),
     ("Alt+← / Alt+→", "change de deck actif (cadre lumineux) ; un clic sur un deck aussi"),
@@ -769,6 +796,7 @@ const KEYS_HELP: [(&str, &str); 24] = [
     ("Maj+F1 … F8", "hot cues du deck actif"),
     ("Ctrl+F1 … F8", "pads du sampler"),
     ("Ctrl+Maj+F1 … F8", "sampler : enregistre 4 mesures dans le pad"),
+    ("Ctrl+1 … 5", "effets du master : écho, reverb, phaser, flanger, filtre"),
     ("← / →  ·  Échap", "filtre master  ·  filtre au neutre"),
     ("PgPréc / PgSuiv", "crossfader vers A / vers B ; Début / Fin : tout A / tout B"),
     ("F3", "tap tempo"),
@@ -866,6 +894,12 @@ impl Gui {
                         _ => {}
                     }
                 }
+                // Ctrl+1 … 5 : effets du rack du master.
+                _ if m.ctrl && !m.alt && !repeat && physical_key.and_then(digit).is_some_and(|n| n <= 5) => {
+                    let slot = physical_key.and_then(digit).unwrap_or(1) - 1;
+                    let on = !s.mfx[slot].0;
+                    acts.op(move |c, _| c.set_mfx(slot, Some(on), None, None, true));
+                }
                 // Le reste : seulement quand on ne tape pas une commande ou une recherche.
                 _ if typing || m.ctrl || m.alt || repeat => {}
                 Key::Space => acts.op(move |c, sh| c.play_deck(d, sh)),
@@ -948,11 +982,40 @@ impl Gui {
                     ui.label(RichText::new("Gardé pour les prochaines fois ; la bibliothèque est relue aussitôt.").small().color(DIM));
 
                     section(ui, "Sortie audio");
-                    let devices = self.devices.get_or_insert_with(output_devices);
-                    for (i, name) in devices.iter().enumerate() {
-                        ui.label(RichText::new(format!("{i} : {name}")).monospace());
-                    }
-                    ui.label(RichText::new("La sortie se choisit au lancement : `platine live set.dj --device N` (sinon celle par défaut de Windows).").small().color(DIM));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(format!("salle : {}", set.out_name)).strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.small_button("⟳ actualiser").on_hover_text("Relire la liste (après avoir branché une carte son)").clicked() {
+                                self.devices = None;
+                            }
+                        });
+                    });
+                    ui.label(format!("casque : {}", set.cue_name.as_deref().unwrap_or("aucun")));
+                    let devices = self.devices.get_or_insert_with(crate::live::output_names);
+                    egui::Grid::new("sorties").num_columns(3).striped(true).spacing([10.0, 4.0]).show(ui, |ui| {
+                        for (name, default) in devices.iter() {
+                            let main = *name == set.out_name;
+                            let cue = set.cue_name.as_deref() == Some(name.as_str());
+                            let shown = if *default { format!("{name}  (par défaut)") } else { name.clone() };
+                            ui.label(RichText::new(shown).monospace());
+                            if ui.add(pill("salle", main, ORANGE)).on_hover_text("Envoyer le master ici").clicked() && !main {
+                                acts.cmd(format!("sortie {name}"));
+                            }
+                            if ui.add(pill("casque", cue, TEAL)).on_hover_text("Pré-écoute ici").clicked() && !cue {
+                                acts.cmd(format!("casque {name}"));
+                            }
+                            ui.end_row();
+                        }
+                    });
+                    ui.horizontal(|ui| {
+                        if ui.add_enabled(set.cue_name.is_some(), egui::Button::new("Pas de casque")).clicked() {
+                            acts.cmd("casque off");
+                        }
+                        if ui.button("Sortie par défaut de Windows").clicked() {
+                            acts.cmd("sortie défaut");
+                        }
+                    });
+                    ui.label(RichText::new("Change à chaud (la musique continue) et c'est retenu pour les prochains lancements.").small().color(DIM));
 
                     section(ui, "Casque (pré-écoute)");
                     match &set.cue_name {
@@ -972,7 +1035,7 @@ impl Gui {
                             }
                         }
                         None => {
-                            ui.label(RichText::new("Pas de casque : lance avec `--cue <sortie>` (le nom d'une sortie ci-dessus, ex. --cue Casque).").color(DIM));
+                            ui.label(RichText::new("Pas de casque : choisis-en un ci-dessus (bouton « casque »).").color(DIM));
                         }
                     }
 
@@ -1051,22 +1114,6 @@ fn on_off(v: bool) -> &'static str {
     if v { "on" } else { "off" }
 }
 
-/// Noms des sorties audio, dans l'ordre de `--device N`.
-fn output_devices() -> Vec<String> {
-    use cpal::traits::{DeviceTrait, HostTrait};
-    let host = cpal::default_host();
-    let default = host.default_output_device().and_then(|d| d.description().ok()).map(|d| d.to_string());
-    host.output_devices()
-        .map(|it| {
-            it.map(|d| {
-                let name = d.description().map(|d| d.to_string()).unwrap_or_else(|_| "?".into());
-                if Some(&name) == default.as_ref() { format!("{name}  (par défaut)") } else { name }
-            })
-            .collect()
-        })
-        .unwrap_or_default()
-}
-
 /// F1 … F12 → 1 … 12.
 fn fkey(k: egui::Key) -> Option<usize> {
     use egui::Key::*;
@@ -1133,6 +1180,11 @@ impl Gui {
             ui.add_space(12.0);
             if let Some(n) = s.link {
                 ui.label(RichText::new(format!("LINK ⏺ {n}")).color(GREEN));
+            }
+            // Effets du master en marche : visibles même quand l'onglet est fermé.
+            let names: Vec<&str> = crate::engine::MFX.iter().zip(s.mfx).filter(|(_, u)| u.0).map(|((n, _), _)| *n).collect();
+            if !names.is_empty() && ui.add(pill(&format!("FX : {}", names.join(" · ")), true, TEAL)).on_hover_text("Effets du master en marche — clic : l'onglet EFFETS").clicked() {
+                self.tab = Tab::Fx;
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 ui.label(
@@ -1286,14 +1338,29 @@ impl Gui {
             }
         }
         // Glisser la forme d'onde : à l'arrêt, on se déplace au temps près ; en lecture, on pousse ou retient.
+        // En mode vinyle : la forme d'onde se scratche comme le disque (la main la tient, le son suit).
         if zr.drag_started() {
             self.scrub[d] = 0.0;
             self.focus = d;
+            if self.vinyl {
+                let at = ds.view.secs;
+                self.scratch_at[d] = Some(at);
+                acts.op(move |c, _| c.deck_cmd(d, DeckOp::Scratch(Some(at))));
+            }
+        }
+        if zr.drag_stopped() && self.scratch_at[d].take().is_some() {
+            acts.op(move |c, _| c.deck_cmd(d, DeckOp::Scratch(None)));
         }
         if zr.dragged() && t.secs > 0.0 {
             let dx = zr.drag_delta().x;
             let spp = self.zoom as f64 * 60.0 / t.meta.bpm.max(1.0) / zoom.width() as f64;
-            if ds.view.playing {
+            if let Some(at) = self.scratch_at[d] {
+                if dx != 0.0 {
+                    let at = (at - dx as f64 * spp).clamp(0.0, t.secs);
+                    self.scratch_at[d] = Some(at);
+                    acts.op(move |c, _| c.deck_cmd(d, DeckOp::Scratch(Some(at))));
+                }
+            } else if ds.view.playing {
                 self.scrub[d] -= dx;
                 let steps = (self.scrub[d] / 4.0).trunc();
                 if steps != 0.0 {
@@ -1306,7 +1373,11 @@ impl Gui {
                 acts.op(move |c, _| c.deck_cmd(d, DeckOp::Seek(to)));
             }
         }
-        zr.on_hover_text("Glisse : à l'arrêt, déplace la lecture ; en lecture, pousse ou retient · molette : zoom");
+        zr.on_hover_text(if self.vinyl {
+            "VINYL : glisse pour scratcher (le son suit ta main) · molette : zoom"
+        } else {
+            "Glisse : à l'arrêt, déplace la lecture ; en lecture, pousse ou retient · molette : zoom"
+        });
     }
 
     fn draw_overview(
@@ -1611,6 +1682,16 @@ impl Gui {
                                 self.set_focus(o);
                             }
                         }
+                        if matches!(ds.content, Content::Track(_)) {
+                            ui.add_space(8.0);
+                            if ui.add(pill("VINYL", self.vinyl, TEAL)).on_hover_text("Mode vinyle (tous les decks) : le disque et la forme d'onde scratchent. Coupé : ils poussent ou retiennent le morceau (pour caler à l'oreille)").clicked() {
+                                self.vinyl = !self.vinyl;
+                            }
+                            if ui.add(pill("GRILLE", self.grid_open[d], ORANGE)).on_hover_text("Corriger le tempo et le premier temps du morceau (gardé pour la suite)").clicked() {
+                                self.grid_open[d] = !self.grid_open[d];
+                                self.grid_bpm[d].clear();
+                            }
+                        }
                     });
                 });
                 ui.add_space(4.0);
@@ -1638,11 +1719,71 @@ impl Gui {
                 }
             })
             .response;
+        if self.grid_open[d]
+            && let Content::Track(t) = &ds.content
+        {
+            self.grid_window(ui.ctx(), d, t, resp.rect, acts);
+        }
         let zone = ui.interact(resp.rect, ui.scope_id().with(("deck", d)), Sense::hover());
         drop_track(&zone, d, acts);
         if ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| resp.rect.contains(p))) {
             self.focus = d;
         }
+    }
+
+    /// Petite fenêtre de correction de la grille d'un deck (tempo, premier temps).
+    fn grid_window(&mut self, ctx: &egui::Context, d: usize, t: &TrackSnap, at: egui::Rect, acts: &mut Acts) {
+        let l = deck_letter(d).to_ascii_lowercase();
+        let mut open = true;
+        egui::Window::new(RichText::new(format!("Grille du deck {}", deck_letter(d))).color(DECK[d]))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(at.left_top() + Vec2::new(24.0, at.height() * 0.55))
+            .show(ctx, |ui| {
+                let m = &t.meta;
+                let how = if m.manual { "corrigée à la main" } else { "analyse automatique" };
+                ui.label(RichText::new(format!("{:.2} bpm · 1er temps à {:.3} s · {how}", m.bpm, m.first_beat)).monospace());
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Tempo :");
+                    let r = ui.add(egui::TextEdit::singleline(&mut self.grid_bpm[d]).hint_text(format!("{:.2}", m.bpm)).desired_width(70.0));
+                    let typed = self.grid_bpm[d].trim().replace(',', ".").parse::<f64>().ok().filter(|b| (40.0..=300.0).contains(b));
+                    let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    if let Some(b) = typed
+                        && (ui.button("Appliquer").clicked() || enter)
+                    {
+                        acts.cmd(format!("grid {l} bpm {b}"));
+                        self.grid_bpm[d].clear();
+                    }
+                    if ui.button("×2").on_hover_text("Tempo doublé (analyse à la moitié)").clicked() {
+                        acts.cmd(format!("grid {l} x2"));
+                    }
+                    if ui.button("÷2").on_hover_text("Tempo divisé par deux (analyse au double)").clicked() {
+                        acts.cmd(format!("grid {l} /2"));
+                    }
+                });
+                ui.horizontal(|ui| {
+                    ui.label("Premier temps :");
+                    for (label, ms) in [("◀ 10 ms", -10), ("◀ 1", -1), ("1 ▶", 1), ("10 ms ▶", 10)] {
+                        if ui.button(label).on_hover_text("Décale la grille (millisecondes)").clicked() {
+                            acts.cmd(format!("grid {l} {ms:+}"));
+                        }
+                    }
+                    if ui.add(pill("ICI", false, ORANGE)).on_hover_text("La position actuelle devient un premier temps de mesure").clicked() {
+                        acts.cmd(format!("grid {l} here"));
+                    }
+                });
+                ui.label(RichText::new("Arrête le morceau sur le coup de grosse caisse qui ouvre une mesure, puis ICI. La forme d'onde zoomée montre la grille ; c'est gardé pour les prochaines fois.").small().color(DIM));
+            });
+        if !open {
+            self.grid_open[d] = false;
+        }
+    }
+
+    /// La bibliothèque sera relue à la prochaine image (après une note ou un ajout à une liste).
+    fn refresh_rows(&mut self) {
+        self.rows_key.0 = "\u{0}".into();
     }
 
     fn track_deck(
@@ -1839,31 +1980,51 @@ impl Gui {
             [c + dir * r * 0.34, c + dir * r * 0.95],
             Stroke::new(3.0, Color32::WHITE),
         );
+        let vinyl = self.vinyl;
         if resp.dragged()
             && let Some(pos) = resp.interact_pointer_pos()
         {
             let a = (pos.y - c.y).atan2(pos.x - c.x);
-            if let Some(prev) = self.jog[d] {
-                let mut delta = a - prev;
-                if delta > std::f32::consts::PI {
-                    delta -= std::f32::consts::TAU;
-                } else if delta < -std::f32::consts::PI {
-                    delta += std::f32::consts::TAU;
+            match self.jog[d] {
+                Some(prev) => {
+                    let mut delta = a - prev;
+                    if delta > std::f32::consts::PI {
+                        delta -= std::f32::consts::TAU;
+                    } else if delta < -std::f32::consts::PI {
+                        delta += std::f32::consts::TAU;
+                    }
+                    if vinyl {
+                        // Un tour de disque = 1,8 s de musique (33 ⅓ tours par minute).
+                        let at = (self.scratch_at[d].unwrap_or(v.secs) + delta as f64 / std::f64::consts::TAU * 1.8).clamp(0.0, t.secs);
+                        self.scratch_at[d] = Some(at);
+                        self.jog[d] = Some(a);
+                        acts.op(move |c, _| c.deck_cmd(d, DeckOp::Scratch(Some(at))));
+                    } else {
+                        let steps = (delta.to_degrees() / 3.0).round() as i32;
+                        if steps != 0 {
+                            acts.op(move |c, sh| c.jog(d, steps, sh));
+                            self.jog[d] = Some(a);
+                        }
+                    }
                 }
-                let steps = (delta.to_degrees() / 3.0).round() as i32;
-                if steps != 0 {
-                    acts.op(move |c, sh| c.jog(d, steps, sh));
+                None => {
                     self.jog[d] = Some(a);
+                    if vinyl {
+                        // La main se pose : le disque s'arrête sous elle.
+                        let at = v.secs;
+                        self.scratch_at[d] = Some(at);
+                        acts.op(move |c, _| c.deck_cmd(d, DeckOp::Scratch(Some(at))));
+                    }
                 }
-            } else {
-                self.jog[d] = Some(a);
             }
-        } else {
-            self.jog[d] = None;
+        } else if self.jog[d].take().is_some() && self.scratch_at[d].take().is_some() {
+            acts.op(move |c, _| c.deck_cmd(d, DeckOp::Scratch(None)));
         }
-        resp.on_hover_text(
-            "Attrape le disque : en lecture, pousse ou retient ; à l'arrêt, avance ou recule",
-        );
+        resp.on_hover_text(if vinyl {
+            "VINYL : attrape le disque pour scratcher (le son suit ta main) ; lâche-le, il repart (en SLIP : là où il en serait)"
+        } else {
+            "Attrape le disque : en lecture, pousse ou retient ; à l'arrêt, avance ou recule"
+        });
     }
 
     fn pads(&mut self, ui: &mut Ui, d: usize, t: &TrackSnap, ds: &DeckSnap, acts: &mut Acts) {
@@ -2142,6 +2303,7 @@ impl Gui {
             Tab::Spotify => self.spotify_tab(ui, s, acts),
             Tab::Requests => self.requests_tab(ui, s, acts),
             Tab::Sampler => self.sampler_tab(ui, s, acts),
+            Tab::Fx => self.fx_tab(ui, s, acts),
         }
     }
 
@@ -2150,7 +2312,9 @@ impl Gui {
         let waiting = s.requests.as_ref().map_or(0, |(_, r)| r.iter().filter(|r| !r.played).count());
         let req = if waiting > 0 { format!("DEMANDES ({waiting})") } else { "DEMANDES".into() };
         let sampler = if self.sampling.is_some() { "SAMPLER ●".to_string() } else { "SAMPLER".into() };
-        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE)] {
+        let on = s.mfx.iter().filter(|u| u.0).count();
+        let fx = if on > 0 { format!("EFFETS ({on})") } else { "EFFETS".into() };
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
             if ui.add(pill(&label, self.tab == tab, color)).clicked() {
                 self.tab = tab;
             }
@@ -2172,7 +2336,7 @@ impl Gui {
             egui::ComboBox::from_id_salt("tri")
                 .selected_text(format!("tri : {}", self.sort.label()))
                 .show_ui(ui, |ui| {
-                    for so in [Sort::Name, Sort::Bpm, Sort::Key, Sort::Suggest] {
+                    for so in [Sort::Name, Sort::Bpm, Sort::Key, Sort::Stars, Sort::Energy, Sort::Suggest] {
                         ui.selectable_value(&mut self.sort, so, so.label());
                     }
                 });
@@ -2188,7 +2352,7 @@ impl Gui {
         });
         ui.horizontal_top(|ui| {
             // Listes à gauche.
-            ui.allocate_ui(Vec2::new(170.0, ui.available_height()), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(170.0, ui.available_height()), egui::Layout::top_down(egui::Align::Min), |ui| {
                 egui::ScrollArea::vertical()
                     .id_salt("listes")
                     .auto_shrink([false; 2])
@@ -2211,20 +2375,104 @@ impl Gui {
                             self.sort = Sort::Suggest;
                         }
                         ui.separator();
+                        let mut dirty = false;
                         for name in &s.crates {
                             let q = format!("@{name}");
-                            if ui
+                            let r = ui
                                 .selectable_label(self.query.trim() == q, format!("☰ {name}"))
-                                .clicked()
-                            {
+                                .on_hover_text("Glisse un morceau ici pour l'ajouter à la liste");
+                            if r.dnd_hover_payload::<PathBuf>().is_some() {
+                                ui.painter().rect_stroke(r.rect, CornerRadius::same(4), Stroke::new(1.5, DECK[0]), egui::StrokeKind::Inside);
+                            }
+                            if let Some(p) = r.dnd_release_payload::<PathBuf>() {
+                                let (n, p) = (name.clone(), (*p).clone());
+                                acts.op(move |c, _| c.crate_add(&n, &p));
+                                dirty = true;
+                            }
+                            if r.clicked() {
                                 self.query = q;
                             }
+                        }
+                        ui.add_space(6.0);
+                        ui.horizontal(|ui| {
+                            let r = ui.add(egui::TextEdit::singleline(&mut self.new_list).hint_text("nouvelle liste…").desired_width(118.0));
+                            let name = self.new_list.trim().to_string();
+                            let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            if !name.is_empty() && (ui.button("+").on_hover_text("Créer la liste").clicked() || enter) {
+                                acts.op(move |c, _| c.crate_new(&name));
+                                self.new_list.clear();
+                            } else if let Some(p) = r.dnd_release_payload::<PathBuf>()
+                                && !name.is_empty()
+                            {
+                                // Un morceau lâché sur le nom tapé : la liste est créée avec lui.
+                                let p = (*p).clone();
+                                acts.op(move |c, _| c.crate_add(&name, &p));
+                                self.new_list.clear();
+                            }
+                        });
+                        if dirty {
+                            self.refresh_rows();
                         }
                     });
             });
             ui.separator();
-            ui.vertical(|ui| self.track_table(ui, s, acts));
+            ui.vertical(|ui| {
+                self.prep_bar(ui, s, acts);
+                self.track_table(ui, s, acts);
+            });
         });
+    }
+
+    /// Préparation du morceau choisi dans la liste : étoiles, énergie, listes.
+    fn prep_bar(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        let row = self.selected.as_ref().and_then(|p| self.rows.iter().find(|r| r.path == *p)).cloned();
+        let Some(row) = row else {
+            ui.label(RichText::new("Clique un morceau pour le noter (étoiles, énergie) ou le ranger ; glisse-le sur une liste à gauche.").small().color(DIM));
+            return;
+        };
+        let viewed = self.query.trim().strip_prefix('@').map(|q| q.split(' ').next().unwrap_or(q).to_string());
+        let mut dirty = false;
+        egui::Frame::new().fill(PANEL).corner_radius(CornerRadius::same(6)).inner_margin(egui::Margin::symmetric(8, 3)).show(ui, |ui| {
+            ui.horizontal(|ui| {
+                cell(ui, 220.0, 18.0, false, RichText::new(&row.name).strong());
+                ui.separator();
+                if let Some(n) = star_picker(ui, row.note.stars) {
+                    let p = row.path.clone();
+                    acts.op(move |c, _| c.set_note(&p, Some(n), None));
+                    dirty = true;
+                }
+                ui.separator();
+                ui.label(RichText::new("énergie").small().color(DIM));
+                if let Some(n) = energy_picker(ui, row.note.energy) {
+                    let p = row.path.clone();
+                    acts.op(move |c, _| c.set_note(&p, None, Some(n)));
+                    dirty = true;
+                }
+                ui.separator();
+                egui::ComboBox::from_id_salt("dans-liste").selected_text("+ liste").width(110.0).show_ui(ui, |ui| {
+                    if s.crates.is_empty() {
+                        ui.label(RichText::new("crée d'abord une liste (à gauche)").color(DIM));
+                    }
+                    for name in &s.crates {
+                        if ui.button(name).clicked() {
+                            let (n, p) = (name.clone(), row.path.clone());
+                            acts.op(move |c, _| c.crate_add(&n, &p));
+                            dirty = true;
+                        }
+                    }
+                });
+                if let Some(l) = &viewed
+                    && ui.button(format!("Retirer de « {l} »")).clicked()
+                {
+                    let (n, p) = (l.clone(), row.path.clone());
+                    acts.op(move |c, _| c.crate_remove(&n, &p));
+                    dirty = true;
+                }
+            });
+        });
+        if dirty {
+            self.refresh_rows();
+        }
     }
 
     fn track_table(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
@@ -2235,13 +2483,15 @@ impl Gui {
             return;
         }
         let w = ui.available_width();
-        let name_w = (w - 380.0).max(160.0);
+        let name_w = (w - 500.0).max(160.0);
         ui.horizontal(|ui| {
             for (label, width) in [
                 ("", 24.0),
                 ("BPM", 54.0),
                 ("TON", 40.0),
                 ("DURÉE", 52.0),
+                ("NOTE", 70.0),
+                ("ÉNERGIE", 50.0),
                 ("TITRE", name_w),
                 ("DOSSIER", 120.0),
             ] {
@@ -2256,6 +2506,7 @@ impl Gui {
         });
         let master = s.bpm as f64;
         let (left, right) = (self.left, self.right);
+        let mut dirty = false;
         egui::ScrollArea::vertical()
             .id_salt("morceaux")
             .auto_shrink([false; 2])
@@ -2313,6 +2564,14 @@ impl Gui {
                                         .monospace()
                                         .color(DIM),
                                 );
+                                let stars = if row.note.stars > 0 { crate::live::stars_text(row.note.stars) } else { String::new() };
+                                cell(ui, 70.0, ROW - 4.0, false, RichText::new(stars).color(GOLD));
+                                ui.allocate_ui(Vec2::new(50.0, ROW - 4.0), |ui| {
+                                    ui.set_min_size(Vec2::new(50.0, ROW - 4.0));
+                                    if row.note.energy > 0 {
+                                        energy_bars(ui, Vec2::new(40.0, ROW - 9.0), row.note.energy, Sense::hover());
+                                    }
+                                });
                                 let color = if row.loaded {
                                     DECK[0]
                                 } else if row.played {
@@ -2384,9 +2643,36 @@ impl Gui {
                             load(right, acts);
                             ui.close();
                         }
+                        if !s.crates.is_empty() {
+                            ui.separator();
+                            ui.menu_button("Ajouter à une liste", |ui| {
+                                for name in &s.crates {
+                                    if ui.button(name).clicked() {
+                                        let (n, p) = (name.clone(), row.path.clone());
+                                        acts.op(move |c, _| c.crate_add(&n, &p));
+                                        dirty = true;
+                                        ui.close();
+                                    }
+                                }
+                            });
+                        }
+                        ui.menu_button("Étoiles", |ui| {
+                            for n in (0..=5u8).rev() {
+                                let label = if n == 0 { "effacer".to_string() } else { crate::live::stars_text(n) };
+                                if ui.button(label).clicked() {
+                                    let p = row.path.clone();
+                                    acts.op(move |c, _| c.set_note(&p, Some(n), None));
+                                    dirty = true;
+                                    ui.close();
+                                }
+                            }
+                        });
                     });
                 }
             });
+        if dirty {
+            self.refresh_rows();
+        }
     }
 
     // ─── Journal et ligne de commande ───────────────────────────────────────
@@ -2765,6 +3051,62 @@ impl Gui {
         ui.label(RichText::new("Les boucles (⟲) jouent calées sur le tempo ; « Enregistrer » capte ce qui sort, à partir de la mesure suivante. Ctrl+F1…F8 : jouer · Ctrl+Maj+F1…F8 : enregistrer 4 mesures.").small().color(DIM));
     }
 
+    /// Rack d'effets du master : un bloc par effet (marche, dosage, temps), calés sur le tempo.
+    fn fx_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        ui.horizontal(|ui| {
+            self.tabs(ui, s);
+            if ui.add_enabled(s.mfx.iter().any(|u| u.0), egui::Button::new("Tout couper")).clicked() {
+                acts.cmd("effet off");
+            }
+            ui.label(RichText::new("sur le master, après le filtre · Ctrl+1…5 · double-clic sur un bouton : 50 %").small().color(DIM));
+        });
+        // Temps proposés : retards pour l'écho, périodes de balayage pour les autres.
+        const TIMES: [&[f32]; 5] = [&[0.25, 0.5, 0.75, 1.0, 2.0], &[], &[2.0, 4.0, 8.0, 16.0, 32.0], &[2.0, 4.0, 8.0, 16.0, 32.0], &[1.0, 2.0, 4.0, 8.0, 16.0]];
+        const HINT: [&str; 5] = [
+            "répétitions calées sur le tempo ; la traîne continue quand on coupe",
+            "salle : la traîne continue quand on coupe",
+            "balayage de phase sur la période",
+            "le « jet » qui balaie sur la période",
+            "passe-bas qui s'ouvre et se ferme sur la période",
+        ];
+        let gap = 8.0;
+        let w = ((ui.available_width() - gap * 4.0) / 5.0).max(120.0);
+        let h = ui.available_height();
+        ui.horizontal_top(|ui| {
+            ui.spacing_mut().item_spacing.x = gap;
+            for (slot, (name, _)) in crate::engine::MFX.iter().enumerate() {
+                let (on, amt, beats) = s.mfx[slot];
+                let frame = egui::Frame::new()
+                    .fill(if on { TEAL.gamma_multiply(0.12) } else { PANEL })
+                    .stroke(Stroke::new(1.0, if on { TEAL } else { PANEL2 }))
+                    .corner_radius(CornerRadius::same(8))
+                    .inner_margin(egui::Margin::same(8));
+                ui.allocate_ui(Vec2::new(w, h), |ui| {
+                    frame.show(ui, |ui| {
+                        ui.set_width(w - 18.0);
+                        ui.horizontal(|ui| {
+                            if ui.add(pill(&format!("{} {}", slot + 1, name.to_uppercase()), on, TEAL)).on_hover_text(HINT[slot]).clicked() {
+                                acts.op(move |c, _| c.set_mfx(slot, Some(!on), None, None, true));
+                            }
+                            if let Some(v) = knob(ui, ui.scope_id().with(("mfx", slot)), amt, 0.0, 1.0, 0.5, TEAL, 30.0) {
+                                acts.op(move |c, _| c.set_mfx(slot, None, Some(v), None, false));
+                            }
+                            ui.label(RichText::new(format!("{:.0} %", amt * 100.0)).small().color(DIM));
+                        });
+                        ui.horizontal_wrapped(|ui| {
+                            for &b in TIMES[slot] {
+                                let label = crate::live::fx_time(b).replace(" temps", "");
+                                if ui.add(pill(&label, (beats - b).abs() < 1e-3, TEAL)).on_hover_text(crate::live::fx_time(b)).clicked() {
+                                    acts.op(move |c, _| c.set_mfx(slot, None, None, Some(b), true));
+                                }
+                            }
+                        });
+                    });
+                });
+            }
+        });
+    }
+
     /// Sampler : enregistre `bars` mesures du master dans le pad `n` (1 … 8) ; le pad clignote jusqu'à la fin.
     fn start_sample(&mut self, n: usize, bars: f32, bpm: f32, acts: &mut Acts) {
         let bar = 240.0 / bpm.max(20.0) as f64;
@@ -2861,6 +3203,56 @@ fn input_deck(ui: &mut Ui, follow: bool, level: f32, acts: &mut Acts) {
 // ─── Petits éléments dessinés ───────────────────────────────────────────────
 
 /// Case de tableau de largeur fixe, texte calé à gauche (ou à droite pour les nombres), coupé s'il déborde.
+/// Couleur d'un niveau d'énergie (1 calme … 5 explosif).
+fn energy_color(n: u8) -> Color32 {
+    match n {
+        1 => BLUE,
+        2 => TEAL,
+        3 => GREEN,
+        4 => ORANGE,
+        _ => RED,
+    }
+}
+
+/// Cinq barres de hauteur croissante ; `n` allumées. Rend la zone (pour la rendre cliquable).
+fn energy_bars(ui: &mut Ui, size: Vec2, n: u8, sense: Sense) -> (egui::Response, Option<u8>) {
+    let (rect, resp) = ui.allocate_exact_size(size, sense);
+    let w = rect.width() / 5.0;
+    let hover = resp.hover_pos().filter(|_| sense.senses_click()).map(|p| (((p.x - rect.left()) / w).floor() as u8 + 1).min(5));
+    for i in 0..5u8 {
+        let h = rect.height() * (0.35 + 0.13 * i as f32);
+        let x = rect.left() + w * i as f32;
+        let bar = egui::Rect::from_min_max(egui::pos2(x + 1.0, rect.bottom() - h), egui::pos2(x + w - 1.0, rect.bottom()));
+        let lit = i < hover.unwrap_or(n);
+        let color = if lit { energy_color(hover.unwrap_or(n)) } else { Color32::from_gray(48) };
+        ui.painter().rect_filled(bar, CornerRadius::same(1), color);
+    }
+    let picked = resp.clicked().then_some(hover).flatten().map(|h| if h == n { 0 } else { h });
+    (resp, picked)
+}
+
+/// Énergie à cliquer (même valeur : efface).
+fn energy_picker(ui: &mut Ui, n: u8) -> Option<u8> {
+    let (resp, picked) = energy_bars(ui, Vec2::new(60.0, 16.0), n, Sense::click());
+    resp.on_hover_text("Énergie du morceau, de 1 (calme) à 5 (explosif) ; reclique pour effacer");
+    picked
+}
+
+/// Étoiles à cliquer (même valeur : efface).
+fn star_picker(ui: &mut Ui, n: u8) -> Option<u8> {
+    let mut picked = None;
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.x = 1.0;
+        for i in 1..=5u8 {
+            let r = ui.add(egui::Label::new(RichText::new(if i <= n { "★" } else { "☆" }).size(17.0).color(if i <= n { GOLD } else { DIM })).sense(Sense::click()));
+            if r.on_hover_text(format!("{i} étoile{} (reclique pour effacer)", if i > 1 { "s" } else { "" })).clicked() {
+                picked = Some(if i == n { 0 } else { i });
+            }
+        }
+    });
+    picked
+}
+
 fn cell(ui: &mut Ui, w: f32, h: f32, right: bool, text: RichText) {
     let layout = if right {
         egui::Layout::right_to_left(egui::Align::Center)
