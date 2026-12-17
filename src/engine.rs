@@ -140,6 +140,8 @@ pub enum DeckOp {
     Grid { bpm: f64, first_beat: f64 },
     /// Keylock : le pitch change le tempo sans changer la hauteur.
     Keylock(bool),
+    /// Key sync : transposition en demi-tons (−6 … +6), sans changer le tempo.
+    Transpose(i32),
     /// Gain du morceau (linéaire), lissé.
     Gain(f32),
     /// Écho du deck (après le fader) : niveau envoyé (0 = coupé), réinjection, retard en temps.
@@ -244,6 +246,10 @@ pub struct Shared {
     cpu: AtomicU32,
     /// Réduction max du limiteur (1 - gain) depuis la dernière lecture.
     gr: AtomicU32,
+    /// La même, lue seulement par le bilan de soirée (l'écran remet l'autre à zéro).
+    gr_night: AtomicU32,
+    /// Niveau moyen de la sortie (puissance, moyenne glissante sur ~1 s).
+    level: AtomicU32,
     /// Voix actives.
     pub voices: AtomicU32,
     /// Pads en train de jouer (un bit par pad).
@@ -287,6 +293,8 @@ impl Shared {
             xf: AtomicU32::new(0),
             cpu: AtomicU32::new(0),
             gr: AtomicU32::new(0),
+            gr_night: AtomicU32::new(0),
+            level: AtomicU32::new(0),
             voices: AtomicU32::new(0),
             pads_on: AtomicU32::new(0),
             recording: AtomicBool::new(false),
@@ -310,6 +318,15 @@ impl Shared {
     pub fn take_limiter_db(&self) -> f32 {
         let red = f32::from_bits(self.gr.swap(0, SeqCst));
         20.0 * (1.0 / (1.0 - red).max(1e-4)).log10()
+    }
+    /// Pour le bilan : réduction max du limiteur (dB) depuis sa dernière lecture.
+    pub fn take_limiter_night_db(&self) -> f32 {
+        let red = f32::from_bits(self.gr_night.swap(0, SeqCst));
+        20.0 * (1.0 / (1.0 - red).max(1e-4)).log10()
+    }
+    /// Niveau moyen de la sortie, en dB (≈ -90 : silence).
+    pub fn level_db(&self) -> f32 {
+        10.0 * f32::from_bits(self.level.load(SeqCst)).max(1e-9).log10()
     }
     /// Position réelle du crossfader (suit les fondus automatiques).
     pub fn xf(&self) -> f32 {
@@ -1073,6 +1090,7 @@ impl Engine {
                         p.first_beat = first_beat;
                     }
                     DeckOp::Keylock(on) => p.set_keylock(on),
+                    DeckOp::Transpose(s) => p.set_transpose(s),
                     DeckOp::Gain(g) => p.gain = g.clamp(0.0, 8.0),
                     DeckOp::Slip(on) => p.set_slip(on),
                     DeckOp::Spinback(beats) => p.spinback(beats.clamp(0.25, 8.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
@@ -1128,7 +1146,7 @@ impl Engine {
                 let _ = c.pop();
             }
         }
-        let (mut pl, mut pr, mut gmin) = (0f32, 0f32, 1f32);
+        let (mut pl, mut pr, mut gmin, mut ss) = (0f32, 0f32, 1f32, 0f32);
         for fr in out.as_chunks_mut::<2>().0 {
             if running && self.at_n > 0 {
                 self.run_due();
@@ -1148,9 +1166,19 @@ impl Engine {
             }
             pl = pl.max(l.abs());
             pr = pr.max(r.abs());
+            ss += l * l + r * r;
             gmin = gmin.min(self.limiter.gain());
         }
         Shared::hold_max(&self.shared.gr, 1.0 - gmin);
+        Shared::hold_max(&self.shared.gr_night, 1.0 - gmin);
+        // Niveau moyen (bilan) : moyenne glissante de la puissance, constante de temps ~1 s.
+        let frames = out.len() / 2;
+        if frames > 0 {
+            let k = (frames as f32 / self.sr).min(1.0);
+            let prev = f32::from_bits(self.shared.level.load(SeqCst));
+            let now = prev + (ss / (2 * frames) as f32 - prev) * k;
+            self.shared.level.store(now.to_bits(), SeqCst);
+        }
         self.shared.voices.store(self.voices.iter().filter(|v| v.active).count() as u32, SeqCst);
         self.shared.pads_on.store(self.pads_on, SeqCst);
         Shared::hold_max(&self.shared.peak_l, pl);

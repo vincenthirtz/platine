@@ -335,6 +335,7 @@ fn deck_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, shared: &Shared) -> 
             'g' => c.set_slip(d, None),
             'f' => c.cycle_fx(d),
             'w' => c.spinback(d, 1.0, shared),
+            't' => c.key_match(d, shared),
             'm' => match c.mix_target(shared).map(|(f, _)| f).filter(|f| *f != d) {
                 Some(from) => {
                     let bars = c.mix_bars;
@@ -386,7 +387,7 @@ fn blink_on() -> bool {
 /// vert = se mixe bien (roue de Camelot), rouge = risque de fausse note, violet = rien à comparer.
 fn key_color(c: &Control, shared: &Shared, key: Option<crate::key::Key>, except: Option<usize>) -> Color {
     let playing: Vec<crate::key::Key> =
-        (0..DECKS).filter(|&d| Some(d) != except && shared.deck(d).playing).filter_map(|d| c.media[d].as_ref()?.meta.tonality()).collect();
+        (0..DECKS).filter(|&d| Some(d) != except && shared.deck(d).playing).filter_map(|d| c.deck_key(d)).collect();
     match key {
         None => DIM,
         Some(_) if playing.is_empty() => Color::LightMagenta,
@@ -468,7 +469,7 @@ const KEYS: &str = "\
 Raccourcis : Alt+1…9 mute/démute la piste N · ←/→ filtre DJ · Échap filtre à 0 (ou efface la saisie)
              PgPréc/PgSuiv crossfader ∓0.1 · Début/Fin tout A / tout B
              F3 tap tempo · F9/F10 nudge -/+5 ms · F6/F7/F8 kill basses/médiums/aigus · ↑/↓ historique · F2 play/stop · F5 recharger · Ctrl+C quitter
-Deck actif (lettre surlignée, Alt+←/→ pour changer) : Alt+P lecture · Alt+C cue · Alt+S sync · Alt+K keylock · Alt+L boucle · Alt+H casque · Alt+E écho · Alt+O echo out · Alt+B frein · Alt+R roll (tenu) · Alt+G slip · Alt+F gate/flanger · Alt+W spinback · Ctrl+F1…F8 pads · Ctrl+Maj+F1…F8 sampler (4 mesures) · Alt+M transition vers le deck actif
+Deck actif (lettre surlignée, Alt+←/→ pour changer) : Alt+P lecture · Alt+C cue · Alt+S sync · Alt+K keylock · Alt+L boucle · Alt+H casque · Alt+E écho · Alt+O echo out · Alt+B frein · Alt+R roll (tenu) · Alt+G slip · Alt+F gate/flanger · Alt+W spinback · Ctrl+F1…F8 pads · Ctrl+Maj+F1…F8 sampler (4 mesures) · Alt+M transition vers le deck actif · Alt+T key sync
              Alt+↑/↓ saut avant / arrière (en boucle : déplace la boucle) · Alt+< / Alt+> boucle ÷2 / ×2 · Maj+F1…F8 hot cues
 Bibliothèque : Tab ouvre / ferme · tape pour chercher (@nom : une liste) · ↑/↓ choisir · Entrée charge sur un deck libre · Ctrl+←/→ sur A / B
              F4 tri (nom, tempo, tonalité, suggestions) · Inser ajoute à la liste en cours · Suppr retire de la liste affichée";
@@ -980,8 +981,9 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                 {
                     spans.push(section_tag(x.part, left));
                 }
-                if let Some(k) = m.meta.key.as_deref() {
-                    spans.push(Span::styled(format!("{k:>3} "), Style::new().fg(key_color(c, shared, m.meta.tonality(), Some(d))).add_modifier(Modifier::BOLD)));
+                if let Some(k) = c.deck_key(d) {
+                    let shift = if c.semis[d] == 0 { String::new() } else { format!("{:+}", c.semis[d]) };
+                    spans.push(Span::styled(format!("{:>3}{shift} ", k.camelot()), Style::new().fg(key_color(c, shared, Some(k), Some(d))).add_modifier(Modifier::BOLD)));
                 }
                 if v.sync {
                     spans.push(Span::styled("SYNC ", Style::new().fg(Color::LightCyan).add_modifier(Modifier::BOLD)));

@@ -1,6 +1,8 @@
 //! Platine — DJ live coding en Rust.
 
 mod analysis;
+mod bilan;
+mod demandes;
 mod dsp;
 mod engine;
 mod key;

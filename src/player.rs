@@ -27,6 +27,8 @@ const MATCH: f64 = 0.015;
 struct Grain {
     s: f64,
     k: u32,
+    /// Pas de lecture du grain (trames du fichier par trame de sortie) : 1 × la hauteur voulue.
+    st: f64,
 }
 
 pub struct Player {
@@ -58,6 +60,8 @@ pub struct Player {
     corr: f64,
     /// Keylock : le tempo change sans changer la hauteur.
     pub keylock: bool,
+    /// Transposition (key sync) : rapport de hauteur, 2^(demi-tons/12) ; passe par le keylock.
+    pub shift: f64,
     /// Grains en cours : [plus ancien (2e moitié), plus récent (1re moitié)].
     grains: [Grain; 2],
     /// Les grains suivent la lecture (sinon, ils repartent de la position actuelle).
@@ -101,6 +105,7 @@ impl Player {
             old_left: 0,
             corr: 0.0,
             keylock: true,
+            shift: 1.0,
             grains: [Grain::default(); 2],
             kl_live: false,
             kl_n: 0,
@@ -146,14 +151,31 @@ impl Player {
 
     /// Démarre un fondu depuis la position entendue (avec le keylock : celle du grain le plus récent).
     fn begin_xfade(&mut self) {
-        self.old = if self.keylock && self.kl_live {
+        self.old = if self.stretching() && self.kl_live {
             let g = self.grains[1];
-            g.s + g.k as f64 * self.step
+            g.s + g.k as f64 * g.st
         } else {
             self.pos
         };
         self.old_left = XFADE;
         self.kl_live = false;
+    }
+
+    /// Le son passe par les grains : keylock, ou transposition.
+    fn stretching(&self) -> bool {
+        self.keylock || self.shift != 1.0
+    }
+
+    /// Transpose de `semis` demi-tons (−6 … +6) sans changer le tempo.
+    pub fn set_transpose(&mut self, semis: i32) {
+        let shift = 2f64.powf(semis.clamp(-6, 6) as f64 / 12.0);
+        if (shift - self.shift).abs() > 1e-9 {
+            // Entrée dans les grains (ou sortie) : fondu depuis ce qu'on entend.
+            if self.playing && self.stretching() != (self.keylock || shift != 1.0) {
+                self.begin_xfade();
+            }
+            self.shift = shift;
+        }
     }
 
     /// Active / coupe le keylock sans clic.
@@ -369,7 +391,7 @@ impl Player {
         }
         let rate = self.step * tempo * (1.0 + self.corr + self.bend) * speed;
         // Pendant le freinage, pas de keylock : la hauteur descend avec la vitesse, comme un disque.
-        let (mut l, mut r) = if self.keylock && !braking { self.stretch(out_sr) } else { read(&self.audio.data, self.pos) };
+        let (mut l, mut r) = if self.stretching() && !braking { self.stretch(out_sr) } else { read(&self.audio.data, self.pos) };
         if self.old_left > 0 {
             let a = self.old_left as f32 / XFADE as f32;
             let (ol, or) = read(&self.audio.data, self.old);
@@ -419,21 +441,23 @@ impl Player {
             self.kl_n = ((out_sr * GRAIN) as u32).max(64) & !1;
             // Un grain à mi-course qui lit `pos` maintenant : on entre à plein volume, sans fondu.
             let h = self.kl_n / 2;
-            self.grains = [Grain { s: 0.0, k: self.kl_n }, Grain { s: self.pos - h as f64 * self.step, k: h }];
+            let st = self.step * self.shift;
+            self.grains = [Grain { s: 0.0, k: self.kl_n, st }, Grain { s: self.pos - h as f64 * st, k: h, st }];
             self.kl_live = true;
         }
         let (n, h) = (self.kl_n, self.kl_n / 2);
         if self.grains[1].k >= h {
             let g = self.grains[1];
-            let s = self.splice(self.pos, g.s + h as f64 * self.step);
-            self.grains = [g, Grain { s, k: 0 }];
+            let s = self.splice(self.pos, g.s + h as f64 * g.st);
+            // Le nouveau grain prend la transposition du moment (le précédent finit à la sienne : pas de clic).
+            self.grains = [g, Grain { s, k: 0, st: self.step * self.shift }];
         }
         let (mut l, mut r) = (0.0, 0.0);
         for g in self.grains.iter_mut() {
             if g.k < n {
                 // Hann périodique : deux fenêtres décalées d'une demi-longueur somment à 1.
                 let w = 0.5 - 0.5 * (std::f32::consts::TAU * g.k as f32 / n as f32).cos();
-                let (a, b) = read(&self.audio.data, g.s + g.k as f64 * self.step);
+                let (a, b) = read(&self.audio.data, g.s + g.k as f64 * g.st);
                 l += a * w;
                 r += b * w;
             }
@@ -746,6 +770,26 @@ mod tests {
             assert!((f - want).abs() < 3.0, "keylock {keylock} : {f:.1} Hz au lieu de {want}");
             // Le tempo, lui, change dans les deux cas : 2 s à +10 % = 2,2 s de morceau.
             assert!((p.secs() - 3.2).abs() < 0.01, "position {:.3}", p.secs());
+        }
+    }
+
+    #[test]
+    fn transposition_sans_changer_le_tempo() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        // +1 demi-ton (466 Hz), -2 (392 Hz), +1 à 10 % plus vite : la hauteur suit la transposition seule.
+        for (semis, pitch, want) in [(1, 0.0, 466.16), (-2, 0.0, 392.0), (1, 0.1, 466.16)] {
+            let mut p = Player::new(sine(440.0, 10.0, 44100.0), 120.0, 0.0, 1.0);
+            p.sync = false;
+            p.pitch = pitch;
+            p.set_keylock(false); // la transposition passe quand même par les grains
+            p.set_transpose(semis);
+            p.play();
+            let out: Vec<f32> = (0..sr as usize * 2).map(|_| p.render(120.0, None, sr).0).collect();
+            let f = freq(&out[4800..], sr);
+            assert!((f - want).abs() < 3.0, "{semis:+} demi-ton(s) : {f:.1} Hz au lieu de {want}");
+            let secs = 1.0 + 2.0 * (1.0 + pitch);
+            assert!((p.secs() - secs).abs() < 0.01, "le tempo ne bouge pas : position {:.3}", p.secs());
         }
     }
 

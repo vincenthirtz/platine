@@ -322,7 +322,7 @@ fn wants_button(a: &lang::MapAction) -> bool {
     use lang::MapAction as A;
     matches!(
         a,
-        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Slip(_) | A::Pad(_) | A::Sample(..) | A::Spinback(_) | A::Fx(..)
+        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Slip(_) | A::Pad(_) | A::Sample(..) | A::KeySync(_) | A::Spinback(_) | A::Fx(..)
     )
 }
 
@@ -334,6 +334,11 @@ fn describe_action(a: &lang::MapAction) -> String {
 }
 
 /// « 4 mesures », « 1 mesure », ou en temps sous la mesure.
+/// « (+1) » après une tonalité transposée, rien sinon.
+pub fn semis_label(s: i32) -> String {
+    if s == 0 { String::new() } else { format!(" ({s:+})") }
+}
+
 pub fn bars_label(bars: f32) -> String {
     if bars < 0.99 {
         beats_label(bars * 4.0)
@@ -464,6 +469,8 @@ pub struct Control {
     pub rec: Option<Recording>,
     /// Page « en ce moment » (OBS, écran) et ce qu'elle affiche.
     pub now: Option<crate::now::Server>,
+    /// Demandes du public (page sur le réseau local).
+    pub crowd: Option<crate::demandes::Server>,
     now_state: crate::now::State,
     pub music_root: Option<PathBuf>,
     pub scanning: bool,
@@ -481,6 +488,8 @@ pub struct Control {
     pub echo_beats: [f32; DECKS],
     /// Morceaux passés dans la salle ce soir (et leur fichier d'historique).
     pub tracklist: crate::session::Tracklist,
+    /// Bilan de la soirée : transitions, niveau, limiteur.
+    pub night: crate::bilan::Night,
     /// Secondes d'écoute dans la salle du morceau de chaque deck, et s'il est déjà noté.
     heard: [f32; DECKS],
     logged: [bool; DECKS],
@@ -492,6 +501,12 @@ pub struct Control {
     pending_seek: [Option<f64>; DECKS],
     /// Keylock voulu par deck (gardé quand on change de morceau).
     pub keylock: [bool; DECKS],
+    /// Key sync : transposition de chaque deck (demi-tons), remise à 0 au chargement.
+    pub semis: [i32; DECKS],
+    /// Cues automatiques (début des sections), sur les emplacements de hot cue libres ; jamais enregistrés.
+    pub auto_cues: [[Option<(f64, crate::structure::Part)>; 8]; DECKS],
+    /// Poser les cues automatiques au chargement.
+    pub autocue: bool,
     /// Affectations du fichier de contrôleur (`learn`, `--map`).
     ctl_maps: Vec<lang::Mapping>,
     pub map_path: Option<PathBuf>,
@@ -546,6 +561,9 @@ impl Control {
             link: None,
             link_peers: 0,
             keylock: [true; DECKS],
+            semis: [0; DECKS],
+            auto_cues: [[None; 8]; DECKS],
+            autocue: true,
             autogain: true,
             jump_size: 16.0,
             loop_size: 4.0,
@@ -553,6 +571,7 @@ impl Control {
             echo: [0.0; DECKS],
             echo_beats: [0.75; DECKS],
             tracklist: Default::default(),
+            night: Default::default(),
             heard: [0.0; DECKS],
             logged: [false; DECKS],
             session_file: None,
@@ -576,6 +595,7 @@ impl Control {
             rec_tx: None,
             rec: None,
             now: None,
+            crowd: None,
             now_state: Default::default(),
             music_root: None,
             scanning: false,
@@ -693,6 +713,8 @@ impl Control {
         self.mix_tick(shared);
         self.automix_tick(shared);
         self.now_tick(shared);
+        self.night_tick(shared, dt);
+        self.crowd_tick(shared);
         const HEARD: f32 = 30.0;
         let mut logged = Vec::new();
         for d in 0..DECKS {
@@ -713,6 +735,48 @@ impl Control {
         for d in logged {
             self.rec_mark(d, self.heard[d]);
         }
+    }
+
+    /// Ce qui s'entend dans la salle, pour le bilan.
+    fn night_tick(&mut self, shared: &Shared, dt: f32) {
+        let heard: Vec<crate::bilan::Heard> = (0..DECKS)
+            .filter_map(|d| {
+                let m = self.media[d].as_ref().filter(|m| !m.loading)?;
+                let v = shared.deck(d);
+                (v.playing && self.audible(d, shared)).then(|| crate::bilan::Heard {
+                    name: m.name.clone(),
+                    phase: v.phase,
+                    tempo: v.bpm,
+                    bpm: m.meta.bpm,
+                    key: self.deck_key(d),
+                })
+            })
+            .collect();
+        let lim = shared.take_limiter_night_db();
+        self.night.tick(&heard, lim, shared.level_db(), shared.bpm(), &crate::session::clock_now(), dt);
+    }
+
+    /// `bilan` : le rapport, écrit à côté de l'historique de la soirée. Renvoie le fichier.
+    pub fn save_bilan(&self) -> Option<PathBuf> {
+        self.night.start.as_ref()?;
+        let file = match &self.tracklist.file {
+            Some(f) => f.with_file_name(format!("{} bilan.txt", f.file_stem()?.to_string_lossy())),
+            None => {
+                let (y, mo, d, h, mi, _) = crate::session::local_now();
+                crate::session::Tracklist::dir().join(format!("{y:04}-{mo:02}-{d:02} {h:02}h{mi:02} bilan.txt"))
+            }
+        };
+        std::fs::create_dir_all(file.parent()?).ok()?;
+        std::fs::write(&file, format!("Platine — {}\n", self.night.report(self.tracklist.played.len()))).ok()?;
+        Some(file)
+    }
+
+    pub fn show_bilan(&self) {
+        let mut out: String = self.night.report(self.tracklist.played.len()).lines().map(|l| format!("\n  {l}")).collect();
+        if let Some(f) = self.save_bilan() {
+            out.push_str(&format!("\n  → {}", f.display()));
+        }
+        say(out.trim_start_matches('\n').to_string());
     }
 
     pub fn show_tracklist(&self) {
@@ -1053,6 +1117,8 @@ impl Control {
         self.forget_deck(deck);
         self.input_deck = self.input_deck.filter(|d| *d != deck);
         self.heard[deck] = 0.0;
+        self.semis[deck] = 0;
+        self.auto_cues[deck] = [None; 8];
         self.logged[deck] = false;
         let placeholder = media::Meta { bpm: 120.0, ..Default::default() };
         self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true, wave: None, parts: None });
@@ -1101,6 +1167,12 @@ impl Control {
                         m.loading = false;
                         m.wave = Some(Arc::new(wave));
                         m.parts = Some(Arc::new(parts));
+                    }
+                    if c.autocue {
+                        let n = c.place_auto_cues(deck);
+                        if n > 0 {
+                            say(format!("  {dl} : {n} cue(s) automatique(s) sur la structure — {}", c.cues_line(deck)));
+                        }
                     }
                     c.last_deck = deck;
                 }
@@ -1234,8 +1306,8 @@ impl Control {
             .find(|&d| shared.deck(d).leader)
             .or_else(|| playing.iter().copied().find(|&d| self.audible(d, shared)))
             .or_else(|| playing.first().copied())?;
-        let m = self.track(d)?;
-        Some((d, crate::library::Target { bpm: shared.deck(d).bpm as f64, key: m.meta.tonality() }))
+        self.track(d)?;
+        Some((d, crate::library::Target { bpm: shared.deck(d).bpm as f64, key: self.deck_key(d) }))
     }
 
     /// Recherche dans la bibliothèque. `@liste mots` : dans une liste seulement.
@@ -1470,7 +1542,7 @@ impl Control {
         let v = shared.deck(d);
         let Some(m) = self.track(d) else { return };
         let i = n.clamp(1, 8) - 1;
-        match m.meta.hot[i] {
+        match m.meta.hot[i].or(self.auto_cues[d][i].map(|c| c.0)) {
             Some(secs) => self.deck_cmd(d, DeckOp::Cue { secs, play: true }),
             None => {
                 let secs = if self.quantize { m.meta.snap(v.secs) } else { v.secs };
@@ -1484,7 +1556,36 @@ impl Control {
         }
     }
 
+    /// Cues automatiques : un par début de section, sur les emplacements que l'utilisateur n'a pas pris.
+    /// Rien n'est écrit dans le cache du morceau. Renvoie le nombre de cues posés.
+    pub fn place_auto_cues(&mut self, d: usize) -> usize {
+        self.auto_cues[d] = [None; 8];
+        let Some(m) = self.track(d) else { return 0 };
+        let Some(s) = m.parts.clone() else { return 0 };
+        let free: Vec<usize> = (0..8).filter(|&i| m.meta.hot[i].is_none()).collect();
+        let cues = s.cues(&m.meta);
+        let n = free.len().min(cues.len());
+        for (&i, cue) in free.iter().zip(cues) {
+            self.auto_cues[d][i] = Some(cue);
+        }
+        n
+    }
+
+    /// `cues D` : les 8 emplacements, les tiens (★) et les automatiques (nom de la section).
+    pub fn cues_line(&self, d: usize) -> String {
+        let Some(m) = self.track(d) else { return "pas de morceau".into() };
+        let all: Vec<String> = (0..8)
+            .filter_map(|i| match (m.meta.hot[i], self.auto_cues[d][i]) {
+                (Some(secs), _) => Some(format!("{} ★ {}", i + 1, clock(secs))),
+                (None, Some((secs, part))) => Some(format!("{} {} {}", i + 1, part.label(), clock(secs))),
+                _ => None,
+            })
+            .collect();
+        if all.is_empty() { "aucun cue".into() } else { all.join(" · ") }
+    }
+
     pub fn hot_delete(&mut self, d: usize, n: usize) {
+        self.auto_cues[d][n.clamp(1, 8) - 1] = None;
         if let Some(m) = self.media[d].as_mut() {
             m.meta.hot[n.clamp(1, 8) - 1] = None;
             media::save_meta(&m.path, &m.meta);
@@ -1930,6 +2031,129 @@ impl Control {
         }
     }
 
+    // ─── Demandes du public ─────────────────────────────────────────────────
+
+    /// `demandes on` : la page des demandes sur le réseau local, avec son QR code.
+    pub fn crowd_start(&mut self, port: u16) {
+        self.crowd = None;
+        match crate::demandes::Server::start(true, port) {
+            Ok(s) => {
+                let url = s.url();
+                let mut out = format!("  ✉ demandes du public : {url}");
+                if let Some(q) = crate::demandes::qr(&url) {
+                    for l in q.lines() {
+                        out.push_str(&format!("\n  {l}"));
+                    }
+                }
+                out.push_str("\n    les invités du même Wi-Fi scannent le QR code, proposent un morceau et votent (une demande par minute et par téléphone)");
+                out.push_str("\n    réseau local seulement · le pare-feu Windows peut demander d'autoriser Platine · `demandes` : la liste · `demandes off` : fermer");
+                say(out);
+                self.crowd = Some(s);
+            }
+            Err(e) => say(format!("  ✗ demandes : {e}")),
+        }
+    }
+
+    /// Nouvelles demandes et votes dans la console ; morceaux joués cochés sur la page.
+    fn crowd_tick(&mut self, shared: &Shared) {
+        let Some(srv) = &self.crowd else { return };
+        let now = self.mix_target(shared).and_then(|(d, _)| self.media[d].as_ref().filter(|m| !m.loading).map(|m| m.name.clone())).unwrap_or_default();
+        let Ok(mut b) = srv.board.lock() else { return };
+        b.now = now;
+        for n in std::mem::take(&mut b.news) {
+            match n {
+                crate::demandes::News::New(id) => {
+                    let Some(text) = b.get(id).map(|r| r.text.clone()) else { continue };
+                    let found = crate::demandes::find(&text, &self.library).map(|i| self.library[i].path.clone());
+                    let what = match &found {
+                        Some(p) => format!("dans ta bibliothèque : {} · `demandes load b {id}`", p.file_stem().unwrap_or_default().to_string_lossy()),
+                        None if self.library.is_empty() => "bibliothèque vide : `music <dossier>`".into(),
+                        None => "pas dans ta bibliothèque".into(),
+                    };
+                    if let Some(r) = b.reqs.iter_mut().find(|r| r.id == id) {
+                        r.found = found;
+                    }
+                    say(format!("  ✉ demande #{id} : « {text} » → {what}"));
+                }
+                crate::demandes::News::Votes(id, v) => {
+                    if let Some(r) = b.get(id) {
+                        say(format!("  ♥ {v} votes pour « {} » (#{id})", r.text));
+                    }
+                }
+            }
+        }
+        for r in b.reqs.iter_mut().filter(|r| !r.played) {
+            if r.found.as_ref().is_some_and(|p| self.tracklist.contains(p)) {
+                r.played = true;
+                say(format!("  ✓ demande #{} jouée : « {} » ({} vote(s))", r.id, r.text, r.votes));
+            }
+        }
+    }
+
+    /// `demandes` : la liste, les plus demandées d'abord.
+    pub fn crowd_list(&self) {
+        let Some(srv) = &self.crowd else {
+            say("  demandes fermées : `demandes on` ouvre la page sur le réseau local");
+            return;
+        };
+        let Ok(b) = srv.board.lock() else { return };
+        let mut out = format!("  demandes ({}) — {}", b.reqs.len(), srv.url());
+        if b.reqs.is_empty() {
+            out.push_str("\n  aucune pour l'instant · `demandes qr` réaffiche le QR code");
+        }
+        for r in b.ranked() {
+            let file = match (&r.found, r.played) {
+                (_, true) => "  ✓ jouée".to_string(),
+                (Some(p), _) => format!("  → {}", p.file_stem().unwrap_or_default().to_string_lossy()),
+                (None, _) => "  (pas trouvée)".into(),
+            };
+            out.push_str(&format!("\n  #{:<3} ♥ {:<3} {}  {}{file}", r.id, r.votes, r.at, r.text));
+        }
+        if !b.reqs.is_empty() {
+            out.push_str("\n  `demandes load b 3` charge la #3 · `demandes ok 3` : jouée · `demandes del 3` : retirée");
+        }
+        say(out);
+    }
+
+    /// Une action sur la demande #id (chargement, jouée, retirée).
+    fn crowd_do(&mut self, id: &str, what: &str, deck: Option<usize>, shared: &Shared) {
+        let Some(srv) = &self.crowd else {
+            say("  demandes fermées : `demandes on`");
+            return;
+        };
+        let board = srv.board.clone();
+        let Ok(id) = id.trim_start_matches('#').parse::<u32>() else {
+            say("  usage : demandes load b 3 | demandes ok 3 | demandes del 3");
+            return;
+        };
+        let Ok(mut b) = board.lock() else { return };
+        let Some(r) = b.get(id).cloned() else {
+            say(format!("  pas de demande #{id} (`demandes` pour la liste)"));
+            return;
+        };
+        match what {
+            "load" => match (r.found, deck) {
+                (Some(p), Some(d)) => {
+                    drop(b);
+                    if let Err(e) = self.load_checked(d, &p, shared, false) {
+                        say(format!("  ✗ {e}"));
+                    }
+                }
+                _ => say(format!("  « {} » n'est pas dans ta bibliothèque : `find` pour chercher autrement", r.text)),
+            },
+            "ok" => {
+                if let Some(r) = b.reqs.iter_mut().find(|r| r.id == id) {
+                    r.played = true;
+                }
+                say(format!("  ✓ demande #{id} marquée jouée"));
+            }
+            _ => {
+                b.remove(id);
+                say(format!("  demande #{id} retirée de la page"));
+            }
+        }
+    }
+
     // ─── Spotify (titres seulement, en arrière-plan : le réseau ne bloque jamais l'interface) ───
 
     pub fn spotify_playlists(&self) {
@@ -2187,6 +2411,46 @@ impl Control {
     }
 
     /// Keylock : le pitch (ou la sync) change le tempo sans changer la hauteur.
+    /// La tonalité qu'on entend sur le deck : celle du morceau, transposée.
+    pub fn deck_key(&self, d: usize) -> Option<crate::key::Key> {
+        self.media[d].as_ref()?.meta.tonality().map(|k| k.transpose(self.semis[d]))
+    }
+
+    /// `key b +1` : transpose le deck (sans changer son tempo).
+    pub fn transpose(&mut self, d: usize, semis: i32) {
+        let Some(m) = self.track(d) else { return };
+        let semis = semis.clamp(-6, 6);
+        let orig = m.meta.tonality();
+        self.semis[d] = semis;
+        self.deck_cmd(d, DeckOp::Transpose(semis));
+        let key = orig.map(|k| format!(" : {} → {} ({})", k.camelot(), k.transpose(semis).camelot(), k.transpose(semis).name())).unwrap_or_default();
+        say(format!("  {} : {}{key}", deck_letter(d), if semis == 0 { "tonalité d'origine".to_string() } else { format!("transposé de {semis:+} demi-ton(s)") }));
+    }
+
+    /// `key b match` (Alt+T) : la transposition (−2 … +2) qui accorde le deck au morceau qui joue.
+    /// Encore une fois (déjà transposé) : retour à la tonalité d'origine.
+    pub fn key_match(&mut self, d: usize, shared: &Shared) {
+        let Some(m) = self.track(d) else { return };
+        if self.semis[d] != 0 {
+            self.transpose(d, 0);
+            return;
+        }
+        let Some(mine) = m.meta.tonality() else {
+            say(format!("  {} : tonalité inconnue (morceau pas encore analysé)", deck_letter(d)));
+            return;
+        };
+        let other = self.mix_target(shared).filter(|(o, _)| *o != d).and_then(|(_, t)| t.key);
+        let Some(playing) = other else {
+            say(format!("  {} : rien d'autre ne joue — rien à quoi s'accorder", deck_letter(d)));
+            return;
+        };
+        match mine.best_shift(&playing) {
+            (0, sc) if sc >= 0.85 => say(format!("  {} : {} se mixe déjà avec {} — rien à changer", deck_letter(d), mine.camelot(), playing.camelot())),
+            (0, _) => say(format!("  {} : aucune transposition de ±2 demi-tons n'accorde {} avec {}", deck_letter(d), mine.camelot(), playing.camelot())),
+            (s, _) => self.transpose(d, s),
+        }
+    }
+
     pub fn set_keylock(&mut self, d: usize, on: Option<bool>) {
         let on = on.unwrap_or(!self.keylock[d]);
         self.keylock[d] = on;
@@ -2213,8 +2477,12 @@ impl Control {
         if let Some(w) = &m.wave {
             m.parts = Some(Arc::new(crate::structure::analyse(w, &m.meta, m.secs)));
         }
-        let _ = self.tx.send(Cmd::Deck { deck: d, op: DeckOp::Grid { bpm: m.meta.bpm, first_beat: m.meta.first_beat } });
-        say(format!("  {} : grille {:.2} bpm, 1er temps à {:.3} s", deck_letter(d), m.meta.bpm, m.meta.first_beat));
+        let (bpm, first_beat) = (m.meta.bpm, m.meta.first_beat);
+        let _ = self.tx.send(Cmd::Deck { deck: d, op: DeckOp::Grid { bpm, first_beat } });
+        say(format!("  {} : grille {bpm:.2} bpm, 1er temps à {first_beat:.3} s", deck_letter(d)));
+        if self.autocue {
+            self.place_auto_cues(d);
+        }
     }
 
     /// `grid D bpm 128 | here | +10 | -10 | x2 | /2`
@@ -2558,6 +2826,7 @@ impl Control {
                 A::Brake(d) => self.brake(d, 2.0, shared),
                 A::Roll(d, b) => self.roll(d, b, shared),
                 A::Slip(d) => self.set_slip(d, None),
+                A::KeySync(d) => self.key_match(d, shared),
                 A::Pad(n) => self.pad(n as usize),
                 A::Sample(n, b) => self.sample(n as usize, b as f32, shared),
                 A::Spinback(d) => self.spinback(d, 1.0, shared),
@@ -2596,11 +2865,15 @@ impl Control {
                 }
                 A::Sync(d) => loaded(*d) && shared.deck(*d).sync,
                 A::Keylock(d) => self.keylock[*d],
-                A::Hot(d, k) => self.media[*d].as_ref().is_some_and(|t| t.meta.hot[(*k as usize).clamp(1, 8) - 1].is_some()),
+                A::Hot(d, k) => {
+                    let i = (*k as usize).clamp(1, 8) - 1;
+                    self.auto_cues[*d][i].is_some() || self.media[*d].as_ref().is_some_and(|t| t.meta.hot[i].is_some())
+                }
                 A::Loop(d, _) | A::LoopScale(d, _) => shared.deck(*d).looping,
                 A::Echo(d) => self.echo[*d] > 0.0,
                 A::Roll(d, _) => shared.deck(*d).rolling,
                 A::Slip(d) => self.slip[*d],
+                A::KeySync(d) => self.semis[*d] != 0,
                 A::Fx(d, k) => self.fx[*d].0 == *k,
                 A::Pad(n) => shared.pads_on.load(Ordering::Relaxed) & (1 << (n.saturating_sub(1))) != 0,
                 A::Mute(t) => self.mutes.contains(t),
@@ -2709,6 +2982,8 @@ Morceaux
   jump D 16 | jump D -16   saut de 16 temps en avant / en arrière (jump D | jump D - : taille réglée)
   jump D drop|break|outro  saute à la prochaine section, à la même place dans la mesure (reste en phase)
   struct D                 structure du morceau : intro, breaks, drops, outro (mesures)
+  cues D | cues D auto|clear cues : les tiens (★) et les automatiques (un par section, sur les emplacements libres)
+  autocue on|off           poser les cues automatiques au chargement (actif au départ)
   loopsize 8 | jumpsize 32 tailles par défaut de la boucle et du saut (Alt+L, Alt+↑/↓)
   echo D [on|off|0.5]      écho calé sur le tempo, après le fader (la traîne continue quand on coupe)
   echo D time 3/4          retard de l'écho en temps (1/4, 1/2, 3/4, 1…)
@@ -2730,9 +3005,13 @@ Morceaux
   sync D [on|off]          calé sur le tempo et la phase du maître (ou joue au pitch)
   pitch D 2.5              pitch en % (sync coupée)
   key D [on|off]           keylock : le tempo change sans changer la hauteur (actif par défaut)
+  key D +1 | key D match   key sync : transpose de ±N demi-tons sans changer le tempo | match : s'accorde au morceau qui joue (Alt+T) | key D 0
   gain D +2 | gain D 0      gain du morceau en dB, en plus du gain automatique
   autogain on|off          gain automatique : tous les morceaux au même niveau sonore (actif)
   tracklist                morceaux passés ce soir (notés après 30 s dans la salle, fichier dans l'historique)
+  bilan                    bilan de la soirée : transitions hors phase, tonalités qui se heurtent, sauts de niveau, limiteur
+  demandes on|off|qr       demandes du public : page sur le réseau local (QR code), les invités proposent et votent
+  demandes [load D N|ok N|del N|clear]  la liste (plus demandées d'abord) | charge la #N | jouée | retirée | tout effacer
   suggest                  ce qui se mixe le mieux après le morceau qui joue (tempo, tonalité, pas encore joué)
   list | list NOM          listes de morceaux | contenu d'une liste (numéroté pour `load b 3`)
   list add NOM [D|N]       ajoute le morceau du deck D (ou le n° N de find / suggest) | list del NOM N
@@ -2925,6 +3204,15 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
             None => usage("fx D gate 1/8 | fx D flanger 8 | fx D 0.6 | fx D off"),
         },
         ["struct" | "structure", _] => c.show_structure(d, shared),
+        ["cues", _] => say(format!("  {} : {}", deck_letter(d), c.cues_line(d))),
+        ["cues", _, "auto"] => {
+            let n = c.place_auto_cues(d);
+            say(format!("  {} : {n} cue(s) automatique(s) — {}", deck_letter(d), c.cues_line(d)));
+        }
+        ["cues", _, "clear" | "off"] => {
+            c.auto_cues[d] = [None; 8];
+            say(format!("  {} : cues automatiques retirés — {}", deck_letter(d), c.cues_line(d)));
+        }
         ["spinback" | "spin", _] => c.spinback(d, 1.0, shared),
         ["spinback" | "spin", _, n] => match beats_arg(n) {
             Some(b) => c.spinback(d, b, shared),
@@ -2956,6 +3244,11 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
         ["key" | "keylock", _] => c.set_keylock(d, None),
         ["key" | "keylock", _, "on"] => c.set_keylock(d, Some(true)),
         ["key" | "keylock", _, "off"] => c.set_keylock(d, Some(false)),
+        ["key", _, "match" | "sync" | "auto"] => c.key_match(d, shared),
+        ["key", _, n] => match n.trim_start_matches('+').parse::<i32>() {
+            Ok(s) if (-6..=6).contains(&s) => c.transpose(d, s),
+            _ => usage("key D on|off (keylock) | key D +1 | key D -2 | key D 0 | key D match"),
+        },
         ["pitch", _, v] => match num(v) {
             Some(p) if p.abs() <= 50.0 => {
                 if c.track(d).is_some() {
@@ -3035,7 +3328,7 @@ impl Control {
                         if v.sync { " · sync" } else { " · pitch" },
                         if v.looping { " · boucle" } else { "" },
                         if v.keylock { " · keylock" } else { "" },
-                        m.meta.tonality().map(|k| format!(" · {} ({})", k.camelot(), k.name())).unwrap_or_default()
+                        self.deck_key(d).map(|k| format!(" · {} ({}){}", k.camelot(), k.name(), semis_label(self.semis[d]))).unwrap_or_default()
                     )
                 }
             } else if self.input_deck == Some(d) {
@@ -3104,6 +3397,38 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             Err(_) => say("  usage : cuevol 0.8 (0 … 1.5)"),
         },
         ["tracklist" | "setlist" | "joues"] => c.show_tracklist(),
+        ["bilan" | "rapport" | "debrief"] => c.show_bilan(),
+        ["demandes" | "requests"] => c.crowd_list(),
+        ["demandes" | "requests", "on"] => c.crowd_start(crate::demandes::PORT),
+        ["demandes" | "requests", "on", p] => match p.parse::<u16>() {
+            Ok(p) if p >= 1024 => c.crowd_start(p),
+            _ => say("  usage : demandes on [port] (1024 à 65535)"),
+        },
+        ["demandes" | "requests", "off"] => {
+            c.crowd = None;
+            say("  page des demandes fermée");
+        }
+        ["demandes" | "requests", "qr"] => match &c.crowd {
+            Some(s) => {
+                let url = s.url();
+                let q = crate::demandes::qr(&url).unwrap_or_default();
+                say(format!("  {url}{}", q.lines().map(|l| format!("\n  {l}")).collect::<String>()));
+            }
+            None => say("  demandes fermées : `demandes on`"),
+        },
+        ["demandes" | "requests", "clear"] => {
+            if let Some(s) = &c.crowd
+                && let Ok(mut b) = s.board.lock()
+            {
+                b.clear();
+            }
+            say("  demandes effacées");
+        }
+        ["demandes" | "requests", "load", deck, id] => match deck_index(deck) {
+            Some(d) => c.crowd_do(id, "load", Some(d), shared),
+            None => say("  usage : demandes load a|b|c|d N"),
+        },
+        ["demandes" | "requests", what @ ("ok" | "joue" | "del" | "x"), id] => c.crowd_do(id, if matches!(*what, "ok" | "joue") { "ok" } else { "del" }, None, shared),
         ["mix", "cancel" | "stop" | "annule"] => c.mix_cancel(),
         ["mix", a, rest @ ..] if deck_of(a).is_some() => {
             let a = deck_of(a).unwrap_or(0);
@@ -3163,6 +3488,11 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             }
             Err(_) => say("  usage : padvol 0.8"),
         },
+        ["autocue"] => say(format!("  cues automatiques au chargement : {} (`autocue on|off`)", if c.autocue { "oui" } else { "non" })),
+        ["autocue", v @ ("on" | "off")] => {
+            c.autocue = *v == "on";
+            say(format!("  cues automatiques au chargement : {}", if c.autocue { "oui" } else { "non" }));
+        }
         ["quantize" | "quantise"] => say(format!("  quantize {} (`quantize on|off`)", if c.quantize { "actif : cues posés sur le temps" } else { "coupé" })),
         ["quantize" | "quantise", v @ ("on" | "off")] => {
             c.quantize = *v == "on";
@@ -3402,10 +3732,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 83] = [
+            const CMDS: [&str; 87] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -3685,6 +4015,9 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         repl(&ctl, &cmd_tx, &shared);
     }
 
+    if let Some(f) = ctl.lock().unwrap().save_bilan() {
+        println!("bilan de la soirée : {} (`bilan` pendant la soirée)", f.display());
+    }
     // Sortie normale : pas de session à reprendre.
     if let Some(f) = ctl.lock().unwrap().session_file.take() {
         let _ = std::fs::remove_file(f);
@@ -3698,6 +4031,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         c.watcher = None;
         c.link = None; // Link dit au revoir aux autres pairs
         c.now = None;
+        c.crowd = None;
         c.rec.take().map(|r| {
             let _ = r.write_chapters();
             r.file
@@ -4615,6 +4949,93 @@ mod tests {
         assert!(c.mixing.is_none() && c.planned.is_empty());
         assert!(rx.try_iter().any(|c| matches!(c, Cmd::AtClear)));
         assert_eq!((c.strips[0].eq[0], c.strips[1].eq[0]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn key_sync_sur_le_morceau_qui_joue() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let track = |key: &str| Some(TrackDeck {
+            path: format!("{key}.mp3").into(),
+            name: key.into(),
+            meta: media::Meta { bpm: 124.0, key: Some(key.into()), ..Default::default() },
+            secs: 300.0,
+            loading: false,
+            wave: None,
+            parts: None,
+        });
+        c.media[0] = track("8A");
+        c.media[1] = track("3A");
+        c.key_match(1, &sh);
+        assert_eq!(c.semis[1], 0, "rien ne joue : rien à quoi s'accorder");
+        sh.test_playing(0, true);
+        c.key_match(1, &sh);
+        assert_eq!(c.semis[1], -1, "3A (Bbm) un demi-ton plus bas = 8A (Am)");
+        assert_eq!(c.deck_key(1).unwrap().camelot(), "8A");
+        assert!(rx.try_iter().any(|m| matches!(m, Cmd::Deck { deck: 1, op: DeckOp::Transpose(-1) })));
+        // Les suggestions comparent à la tonalité entendue.
+        assert_eq!(c.mix_target(&sh).unwrap().1.key.unwrap().camelot(), "8A");
+        // Encore : retour à l'origine.
+        c.key_match(1, &sh);
+        assert_eq!(c.semis[1], 0);
+        // Déjà compatible : on ne touche à rien.
+        c.media[1] = track("9A");
+        c.key_match(1, &sh);
+        assert_eq!(c.semis[1], 0);
+        c.transpose(1, 9);
+        assert_eq!(c.semis[1], 6, "limité à ±6");
+    }
+
+    #[test]
+    fn cues_automatiques_sur_les_emplacements_libres() {
+        use crate::structure::{Part, Section, Structure};
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let sec = |bar, bars, part| Section { bar, bars, part };
+        // 120 bpm : une mesure = 2 s.
+        let parts = Structure { bars: 64, sections: vec![sec(0, 8, Part::Intro), sec(8, 24, Part::Main), sec(32, 8, Part::Break), sec(40, 24, Part::Drop)] };
+        let mut meta = media::Meta { bpm: 120.0, ..Default::default() };
+        meta.hot[0] = Some(5.0); // le tien, sur l'emplacement 1
+        c.media[0] = Some(TrackDeck { path: "a.mp3".into(), name: "a".into(), meta, secs: 128.0, loading: false, wave: None, parts: Some(Arc::new(parts)) });
+        assert_eq!(c.place_auto_cues(0), 4);
+        assert_eq!(c.auto_cues[0][0], None, "l'emplacement 1 reste le tien");
+        assert_eq!(c.auto_cues[0][1], Some((0.0, Part::Intro)));
+        assert_eq!(c.auto_cues[0][4], Some((80.0, Part::Drop)));
+        let l = |p: Part| p.label();
+        assert_eq!(c.cues_line(0), format!("1 ★ {} · 2 {} {} · 3 {} {} · 4 {} {} · 5 {} {}", clock(5.0), l(Part::Intro), clock(0.0), l(Part::Main), clock(16.0), l(Part::Break), clock(64.0), l(Part::Drop), clock(80.0)));
+        // `hot A 5` saute au drop, sans rien écrire.
+        c.hot(0, 5, &sh);
+        assert!(rx.try_iter().any(|m| matches!(m, Cmd::Deck { deck: 0, op: DeckOp::Cue { secs, play: true } } if secs == 80.0)));
+        assert_eq!(c.media[0].as_ref().unwrap().meta.hot[4], None, "jamais dans le cache du morceau");
+        // Au chargement d'un autre morceau, ils disparaissent avec lui.
+        c.auto_cues[0] = [None; 8];
+        assert_eq!(c.cues_line(0), format!("1 ★ {}", clock(5.0)));
+    }
+
+    #[test]
+    fn demandes_du_public_dans_la_console() {
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let root = Path::new("/m");
+        c.library = vec![crate::library::Entry::new(root, root.join("Deadmau5 - Strobe.mp3"))];
+        // Sur ce PC seulement (pas de pare-feu à ouvrir pendant les tests).
+        c.crowd = Some(crate::demandes::Server::start(false, 18_191).unwrap());
+        let board = c.crowd.as_ref().unwrap().board.clone();
+        let ip = std::net::IpAddr::from([192, 168, 1, 7]);
+        board.lock().unwrap().ask(ip, "strobe deadmau5", std::time::Instant::now(), "23:00:00");
+        c.crowd_tick(&sh);
+        let found = board.lock().unwrap().get(1).unwrap().found.clone();
+        assert_eq!(found.as_deref(), Some(root.join("Deadmau5 - Strobe.mp3").as_path()));
+        assert!(board.lock().unwrap().news.is_empty(), "annoncée une fois");
+        // Passée 30 s dans la salle : cochée sur la page.
+        c.tracklist.played.push(crate::session::Played { at: "23:10:00".into(), deck: 0, path: root.join("Deadmau5 - Strobe.mp3"), name: "Deadmau5 - Strobe".into(), bpm: 128.0, key: None });
+        c.crowd_tick(&sh);
+        assert!(board.lock().unwrap().get(1).unwrap().played);
+        c.crowd_do("#1", "del", None, &sh);
+        assert!(board.lock().unwrap().reqs.is_empty());
     }
 
     #[test]

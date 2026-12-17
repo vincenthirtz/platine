@@ -99,7 +99,7 @@ impl Drop for Server {
 }
 
 /// L'adresse de ce PC sur le réseau local (aucun paquet n'est envoyé : la route suffit).
-fn lan_ip() -> Option<String> {
+pub(crate) fn lan_ip() -> Option<String> {
     let s = UdpSocket::bind("0.0.0.0:0").ok()?;
     s.connect("192.168.0.1:9").ok()?;
     Some(s.local_addr().ok()?.ip().to_string())

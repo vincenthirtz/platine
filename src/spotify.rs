@@ -67,7 +67,7 @@ const NOISE: &[&str] = &[
 /// Mots qui font une autre version du morceau : présents d'un seul côté, ce n'est pas le même.
 const VERSION: &[&str] = &["remix", "rmx", "bootleg", "rework", "vip", "dub", "flip", "live", "acoustic", "acoustique", "instrumental", "acapella", "cover", "reprise", "sped", "slowed"];
 
-fn words(s: &str) -> Vec<String> {
+pub(crate) fn words(s: &str) -> Vec<String> {
     fold(s).split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty() && !NOISE.contains(w)).map(str::to_string).collect()
 }
 

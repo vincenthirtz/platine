@@ -183,6 +183,7 @@ Un morceau chargé seul impose son tempo au set.
 | `play D` / `pause D` | lecture / pause |
 | `cp D` | bouton CUE : à l'arrêt, pose le point de cue ; en lecture, y revient |
 | `hot D 1` / `hot D 1 del` | hot cue 1 à 8 : le pose s'il est libre, sinon y saute / l'efface |
+| `cues D` | les 8 hot cues : les tiens (★) et les cues automatiques, avec le nom de leur section |
 | `loop D 4` / `loop D off` | boucle de 4 temps (calée sur la grille) / sortie de boucle ; `loop D` seul : taille réglée |
 | `loop D /2` / `loop D x2` | divise / double la boucle en cours, sans perdre le rythme (sans boucle : règle la taille de la suivante) |
 | `loop D move 4` | décale la boucle de 4 temps (`-4` : en arrière) |
@@ -192,6 +193,8 @@ Un morceau chargé seul impose son tempo au set.
 | `seek D 1:30` | va à 1 min 30 |
 | `sync D off` / `pitch D 2.5` | joue au pitch, en %, comme sur une platine |
 | `key D` / `key D off` | keylock (actif par défaut) : le tempo change sans changer la hauteur ; coupé, la hauteur suit le tempo comme sur un vinyle |
+| `key D match` | **key sync** : transpose le morceau d'un ou deux demi-tons pour qu'il s'accorde avec celui qui joue (encore : retour à sa tonalité) |
+| `key D +1` / `key D -2` / `key D 0` | transposition à la main, de -6 à +6 demi-tons, sans changer le tempo |
 | `master D` / `master off` | le tempo du set suit ce morceau joué au pitch |
 | `grid D bpm 127.5` | corrige le tempo détecté ; aussi `grid D here` (1er temps ici), `grid D +10` (décale de 10 ms), `grid D x2`, `grid D /2` |
 | `gain D +2` / `gain D 0` | gain du morceau en dB (-12 … +12), en plus du gain automatique |
@@ -211,6 +214,8 @@ Dans l'interface, chaque morceau a sa ligne :
 En dessous, une **forme d'onde défilante** montre 8 temps autour de la tête de lecture `┃`, pour voir arriver un break ou un drop. Ses couleurs suivent le contenu : basses en rouge, médiums en ambre, aigus en bleu. En fond, les temps sont marqués en gris et le premier temps de chaque mesure plus clair ; le point de cue apparaît en orange et les hot cues en vert. Il faut un terminal qui affiche les couleurs 24 bits, comme Windows Terminal ou VS Code.
 
 Le keylock étire le son par petits grains de 30 ms recalés les uns sur les autres (WSOLA). Il est transparent quand le tempo ne change pas. Au-delà de ±10 % environ, on peut entendre un léger flou ou un dédoublement des attaques.
+
+**Key sync** : deux morceaux dans des tonalités qui se heurtent (8A et 3A, par exemple) sonnent faux pendant le mélange. `key D match` (ou `Alt+T`) cherche le plus petit décalage, un ou deux demi-tons, qui rend le morceau compatible avec celui qui joue, et le transpose sans toucher au tempo. La ligne du deck affiche la tonalité entendue et le décalage (`8A -1`), et les suggestions de `suggest` en tiennent compte : un morceau à un demi-ton d'écart y est proposé, un peu moins bien classé qu'un morceau déjà compatible. Au-delà de deux demi-tons, la voix et les instruments commencent à sonner artificiels ; Platine ne va donc pas plus loin tout seul.
 
 ### Ta bibliothèque
 
@@ -296,6 +301,7 @@ Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck 
 | `Alt+P` | lecture / pause |
 | `Alt+C` | bouton CUE |
 | `Alt+S` / `Alt+K` | sync / keylock |
+| `Alt+T` | key sync (encore : retour à la tonalité d'origine) |
 | `Alt+L` | boucle de la taille réglée (encore : sortie de boucle) |
 | `Alt+<` / `Alt+>` | boucle ÷2 / ×2 (en QWERTY : `Alt+,` / `Alt+.`) |
 | `Alt+↑` / `Alt+↓` | saut avant / arrière (en boucle : déplace la boucle) |
@@ -390,6 +396,10 @@ L'intro court jusqu'au premier bloc plein et l'outro suit le dernier. Le retour 
 |---|---|
 | `struct a` | « intro 16 mes. · corps 17 (32) · break 49 (16) · drop 65 (32) · outro 97 (16) », et où en est la lecture |
 | `jump a drop` / `break` / `outro` | saute à la prochaine section de ce type, à la même place dans la mesure (reste en phase) |
+| `cues a` / `cues a auto` / `cues a clear` | liste / recalcule / retire les cues automatiques |
+| `autocue off` / `on` | ne plus / de nouveau les poser au chargement |
+
+**Cues automatiques** : au chargement, Platine pose un hot cue au début de chaque section (intro, corps, break, drop, outro), sur les emplacements que tu n'as pas pris, dans l'ordre. `hot a 4` saute donc au break comme à un cue posé à la main, depuis le clavier (`Maj+F4`) ou le contrôleur. Ils ne sont jamais enregistrés : tes propres cues restent les seuls gardés avec le morceau. Pour mettre le tien à la place d'un cue automatique, libère l'emplacement (`hot a 4 del`) puis pose-le (`hot a 4`).
 
 À l'écran :
 - la ligne du deck affiche la section en cours et ce qu'il en reste (`BREAK 6`) ;
@@ -447,7 +457,7 @@ Touche le bouton ou tourne le potard demandé. `skip` passe un contrôle absent.
 ```
 map note 11 ch 1 play a         // ch : canal MIDI (1 à 16), si le contrôleur en utilise un par deck
 map note 12 ch 1 cuepoint a
-map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, loop a 4, jump a -16
+map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, keysync a, loop a 4, jump a -16
 map note 20 ch 1 loop a /2      // boucle ÷2 ; loop a x2 la double
 map note 21 ch 1 echo a         // écho ; aussi : echoout a, brake a
 map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : slip a, spinback a
@@ -467,9 +477,9 @@ map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à 
 |---|---|
 | play | allumée en lecture ; clignote en rythme si le morceau est prêt ou attend son départ |
 | CUE | allumée à l'arrêt sur le point de cue ; clignote à l'arrêt ailleurs |
-| sync, keylock, boucle, roll, slip, effet, écho, kill, solo, scène, casque | allumée quand c'est actif |
+| sync, keylock, key sync, boucle, roll, slip, effet, écho, kill, solo, scène, casque | allumée quand c'est actif |
 | pad | allumée pendant que le pad joue |
-| hot cue | allumée si le hot cue est posé |
+| hot cue | allumée si le hot cue est posé, par toi ou automatiquement |
 | mute | allumée quand la piste est coupée |
 | tap | flashe sur chaque temps |
 
@@ -492,6 +502,24 @@ Pour synchroniser une machine ou un logiciel **sans Link**, utilise l'horloge MI
 ### Pendant la soirée
 
 **Historique (tracklist)** : un morceau est noté quand il a joué 30 s **dans la salle**, c'est-à-dire volume ouvert et crossfader de son côté. Un morceau écouté seulement au casque ne compte pas. `tracklist` affiche la liste avec les heures. Elle est recopiée au fil de l'eau dans `%LOCALAPPDATA%\platine\historique\AAAA-MM-JJ HHhMM.txt`, prête à publier ou à déclarer.
+
+**Bilan de soirée** : pendant que tu joues, Platine observe ce qui s'entend dans la salle. `bilan` affiche le rapport ; il est aussi écrit en quittant, à côté de l'historique (`… bilan.txt`) :
+
+```
+bilan de la soirée (depuis 22:04:12, 2 h 13 de musique, 31 morceau(x) noté(s))
+transitions : 29 — 26 propre(s), 3 à revoir
+  23:41:05  « Acid Rain » → « Strobe » (48 s)
+      hors phase pendant 21 s (jusqu'à 42 ms) — sync coupée ou grille fausse ?
+      tonalités qui se heurtent (8A / 3A) — `key D match` aurait pu les accorder
+niveau : +5.2 dB à 00:12:40, de « Strobe » à « Opus » — `gain D` ou le fader
+limiteur : 1 min 10 à plus de 3 dB (jusqu'à 6.8 dB) — le son a été écrasé : baisse les gains ou le master
+```
+
+- une **transition**, c'est quand deux morceaux s'entendent ensemble plus de 4 s ; elle est à revoir si elle a passé plus de 2 s hors phase (plus de 25 ms d'écart, la zone rouge du phasemètre), si les tonalités entendues se heurtent (après key sync), ou si un morceau est étiré de plus de 8 % ;
+- le **niveau** de chaque morceau est mesuré quand il joue seul, sur la sortie ; un écart de plus de 4 dB avec le précédent est signalé ;
+- le **limiteur** compte le temps où il a réduit le son de plus de 3 dB.
+
+Le bilan repart de zéro au lancement : il n'est pas repris par `restore`.
 
 **Plantage, coupure de courant** : toutes les 5 s, Platine sauvegarde la session. Elle contient les morceaux et leur position, la console, le crossfader, le keylock, le gain, l'écho et l'historique. Si Platine ne s'est pas fermé normalement, il le signale au lancement suivant :
 - `restore` recharge tout, chaque morceau à sa place, **en pause** ;
@@ -526,6 +554,28 @@ Un chapitre commence quand le morceau s'entend dans la salle, avec les mêmes r�
 - **Source texte d'OBS** : le fichier `%LOCALAPPDATA%\platine\en-cours.txt` contient « ♪ Artiste - Titre ».
 
 La page ne fait que lire : elle ne peut rien commander. Avec `now lan`, n'importe qui sur le même réseau peut la voir ; garde `now on` (ce PC seul) sur un Wi-Fi public.
+
+### Demandes du public
+
+`demandes on` ouvre une petite page sur le réseau local et affiche son **QR code** dans la console. Les invités du même Wi-Fi le scannent, écrivent un morceau (« daft punk one more time ») et votent pour les demandes des autres. Tu les vois arriver :
+
+```
+✉ demande #3 : « daft punk one more time » → dans ta bibliothèque : One More Time · `demandes load b 3`
+♥ 5 votes pour « Strobe » (#1)
+✓ demande #3 jouée : « daft punk one more time » (4 vote(s))
+```
+
+| | |
+|---|---|
+| `demandes on` / `demandes on 9000` | ouvre la page (port 8091, ou le suivant libre) |
+| `demandes` | la liste, les plus demandées d'abord, avec le fichier trouvé dans ta bibliothèque |
+| `demandes load b 3` | charge la demande #3 sur le deck B |
+| `demandes ok 3` / `demandes del 3` | marque la #3 jouée / la retire de la page (texte déplacé, doublon) |
+| `demandes qr` / `demandes clear` / `demandes off` | réaffiche le QR code / efface tout / ferme la page |
+
+Une demande est cochée « joué » sur la page dès que son morceau entre dans l'historique (30 s dans la salle). La même demande écrite deux fois compte comme un vote.
+
+**Garde-fous** : la page n'est visible que du réseau local ; à la première ouverture, le pare-feu Windows peut demander d'autoriser Platine sur le réseau **privé** (refuse pour le réseau public). Chaque téléphone peut envoyer une demande par minute et voter une fois par demande ; 100 demandes au plus, 80 caractères chacune. La page ne montre jamais tes fichiers, seulement le texte des invités. Ce texte est affiché tel quel, sans filtre : `demandes del N` retire ce qui ne doit pas rester à l'écran.
 
 ## Le langage `.dj`
 
@@ -703,7 +753,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.7.0.vsix --force
+code --install-extension platine-dj-0.8.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -716,14 +766,16 @@ src/
   tui.rs      interface plein écran (ratatui), bibliothèque, raccourcis du deck actif
   library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8
   spotify.rs  Spotify (OAuth PKCE, API Web) : playlists → listes associées à tes fichiers, tracklist → playlist
-  structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses
+  structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses, cues automatiques
   now.rs      page « en ce moment » (petit serveur HTTP local, lecture seule) pour OBS ou un écran
+  demandes.rs demandes du public : page sur le réseau local, votes, limites, QR code, correspondance avec la bibliothèque
   key.rs      détection de tonalité (chroma, profils de Krumhansl), roue de Camelot
   session.rs  heure locale, historique de la soirée (tracklist)
+  bilan.rs    bilan de soirée : transitions (phase, tonalités, étirement), sauts de niveau, limiteur
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock (WSOLA), frein, spinback, slip, roll, Hermite
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, Hermite
   media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)

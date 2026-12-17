@@ -79,6 +79,24 @@ impl Key {
         if self.minor == other.minor { matches!((a + 12 - b) % 12, 0 | 1 | 11) } else { a == b }
     }
 
+    /// La même tonalité, `semis` demi-tons plus haut (négatif : plus bas).
+    pub fn transpose(&self, semis: i32) -> Key {
+        Key { tonic: (self.tonic as i32 + semis).rem_euclid(12) as u8, ..*self }
+    }
+
+    /// Key sync : la transposition de `self` (−2 … +2 demi-tons) qui se mixe le mieux après `playing`.
+    /// À note égale, la plus petite (0 si rien ne s'améliore).
+    pub fn best_shift(&self, playing: &Key) -> (i32, f32) {
+        let mut best = (0, playing.mix_score(self));
+        for s in [1, -1, 2, -2] {
+            let sc = playing.mix_score(&self.transpose(s));
+            if sc > best.1 + 1e-6 {
+                best = (s, sc);
+            }
+        }
+        best
+    }
+
     /// Note de mix vers `next` (0 … 1) : même tonalité 1, voisine ou relative 0.85,
     /// « energy boost » (+2 sur la roue) 0.5, le reste 0.1.
     pub fn mix_score(&self, next: &Key) -> f32 {
@@ -527,6 +545,23 @@ mod tests {
         // A = 446 Hz (+24 cents) puis 434 Hz (-24 cents).
         check(&track(7, &MIN_PROG_A, 446.0, 8.0), "Gm");
         check(&track(10, &MAJ_PROG_B, 434.0, 8.0), "Bb");
+    }
+
+    #[test]
+    fn transposition_et_key_sync() {
+        let k = |s: &str| Key::from_camelot(s).unwrap();
+        // +1 demi-ton = +7 sur la roue (une quinte = 1 pas, un demi-ton = 7 pas).
+        assert_eq!(k("8A").transpose(1).camelot(), "3A");
+        assert_eq!(k("8A").transpose(-1).camelot(), "1A");
+        assert_eq!(k("8B").transpose(12).camelot(), "8B");
+        assert_eq!(k("8B").transpose(2).camelot(), "10B");
+        // Am (8A) joue, F#m (11A) est chargé : parmi −2 … +2, le meilleur est −2 → Em (9A), voisin de 8A.
+        assert_eq!(k("11A").best_shift(&k("8A")), (-2, 0.85));
+        // Déjà compatible : on ne touche à rien.
+        assert_eq!(k("9A").best_shift(&k("8A")), (0, 0.85));
+        assert_eq!(k("8A").best_shift(&k("8A")), (0, 1.0));
+        // Un demi-ton suffit : Bbm (3A) → −1 → Am (8A).
+        assert_eq!(k("3A").best_shift(&k("8A")), (-1, 1.0));
     }
 
     #[test]

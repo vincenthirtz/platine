@@ -163,6 +163,11 @@ impl Structure {
         self.sections.iter().find(|s| s.bar == bar && bar > 0).map(|s| s.part)
     }
 
+    /// Cues automatiques : le début de chaque section (secondes, partie), 8 au plus.
+    pub fn cues(&self, meta: &Meta) -> Vec<(f64, Part)> {
+        self.sections.iter().take(8).map(|s| (meta.secs_at(s.bar as f64 * 4.0).max(0.0), s.part)).collect()
+    }
+
     /// « intro 16 · corps 17 (32) · break 49 (16) · drop 65 (32) · outro 97 (16) » (mesures à partir de 1).
     pub fn summary(&self) -> String {
         if self.sections.is_empty() {
@@ -213,6 +218,8 @@ mod tests {
         assert_eq!(s.starts(0), None);
         assert!(s.summary().starts_with("intro 16 mes. · corps 17 (32) · break 49 (16) · drop 65 (32)"), "{}", s.summary());
         assert!((bar_at(&m, 33.0) - 16.5).abs() < 1e-9);
+        let cues = s.cues(&m);
+        assert_eq!(cues.iter().map(|c| (c.0, c.1)).collect::<Vec<_>>(), [(0.0, Part::Intro), (32.0, Part::Main), (96.0, Part::Break), (128.0, Part::Drop), (192.0, Part::Outro)]);
     }
 
     #[test]

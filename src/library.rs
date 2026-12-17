@@ -139,7 +139,11 @@ pub fn score(e: &Entry, t: &Target) -> Option<f32> {
     let r = [(m.bpm, 0.0), (m.bpm * 2.0, 0.03), (m.bpm / 2.0, 0.03)].iter().map(|(b, p)| (b / t.bpm - 1.0).abs() + p).fold(f64::MAX, f64::min) as f32;
     let tempo = if r <= 0.06 { 1.0 - r / 0.06 * 0.4 } else { (0.6 - (r - 0.06) * 6.0).max(0.0) };
     let key = match (t.key, m.tonality()) {
-        (Some(a), Some(b)) => a.mix_score(&b),
+        // Key sync : une transposition d'un ou deux demi-tons peut accorder un morceau, un peu pénalisée.
+        (Some(a), Some(b)) => match b.best_shift(&a) {
+            (0, sc) => sc,
+            (s, sc) => (sc - 0.15 * s.unsigned_abs() as f32).max(a.mix_score(&b)),
+        },
         _ => 0.4,
     };
     Some(0.55 * tempo + 0.45 * key)
