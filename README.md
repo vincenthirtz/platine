@@ -58,21 +58,21 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 
 `platine live` ouvre une fenêtre de mixage avec de vrais boutons, à la souris :
 
-- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, DEMANDES et ⏺ REC ;
+- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, [ÉCRAN](#écran-public), DEMANDES et ⏺ REC ;
 - **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : en mode **VINYL** (par défaut) tu scratches, le son suit ta main ; mode coupé, à l'arrêt elle déplace la lecture au temps près et en lecture elle pousse ou retient le morceau (pitch bend) ;
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
 - **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader, [transitions en un geste](#transitions-en-un-geste) et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
 - **bibliothèque** (redimensionnable), en six onglets :
   - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
-  - FILE : la [file d'attente de la soirée](#file-dattente-de-la-soirée) : glisser pour réordonner, ORDONNER, CHARGER LE SUIVANT, chargement auto ;
+  - FILE : la [file d'attente de la soirée](#file-dattente-de-la-soirée) : glisser pour réordonner, ORDONNER, CHARGER LE SUIVANT, chargement auto, [PLANIFIER…](#planifier-la-soirée) ;
   - SPOTIFY : tes playlists (Importer en fait une liste Platine, Voir l'ouvre), titres likés, synchro, export de la soirée et playlist de la soirée en direct avec son QR code. Pas encore connecté : colle le Client ID de ton appli et clique Se connecter ;
   - DEMANDES : ouvre ou ferme la page du public ; les demandes, les plus votées d'abord, avec → A / → B pour charger celle qui est dans ta bibliothèque, ✓ (jouée), × (retirée) et le QR code à montrer ;
   - SAMPLER : les 8 pads (clic : joue, une boucle se lance et s'arrête) ; clic droit : enregistrer 1 à 8 mesures du master, corne de brume, sirène, le morceau sélectionné (coup unique ou boucle), vider ; un morceau glissé sur un pad devient son son ;
   - EFFETS : le rack du master (écho, reverb, phaser, flanger, filtre balayé) : bouton, dosage et durée en temps pour chacun, « Tout couper ». Ctrl+1 … 5 au clavier ; quand un effet tourne, une pastille « FX » le rappelle en haut ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
 
-Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, vérifié pendant que tu tapes (la ligne fautive en rouge), enregistré avec Ctrl+S, et il entre à la prochaine mesure. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
+Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, vérifié pendant que tu tapes (la ligne fautive en rouge), enregistré avec Ctrl+S, et il entre à la prochaine mesure. **▦ PAS** ouvre le séquenceur : chaque piste au motif simple (`bd*4`, `~ cp ~ cp`, `c2 ~ eb2 ~`…) devient une grille de 16 pas à cliquer, avec le pas qui joue en surbrillance ; le motif est réécrit dans le fichier. Les motifs avancés (crochets, alternances, euclidiens) restent à modifier dans le code. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
 
 Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
 
@@ -484,6 +484,18 @@ L'onglet **FILE** garde les morceaux à passer, dans l'ordre, même si tu fermes
 
 En console : `file`, `file add [D|N]`, `file del N`, `file move N M`, `file ordre`, `file suivant [D]`, `file auto on|off`, `file clear`.
 
+### Planifier la soirée
+
+Dans l'onglet FILE, **PLANIFIER…** prépare toute la soirée : une durée (30 min à 6 h), une courbe d'énergie et les morceaux à prendre (toute la bibliothèque ou une liste). La file d'attente est remplie avec le plan :
+
+- **montée** : du calme au plus fort, d'un bout à l'autre ;
+- **plateau** : un échauffement, un long plateau qui ondule, un final ;
+- **vagues** : on monte, on respire, on remonte plus haut.
+
+Chaque morceau est choisi pour suivre le précédent en tempo et en tonalité, au plus près de l'énergie voulue à son moment. Cette énergie est celle que tu as notée (préparation) ; sinon elle est estimée d'après le tempo. Ce qui est déjà passé ou chargé est écarté. Un morceau compte pour les trois quarts de sa durée (on entre après l'intro, on sort pendant l'outro).
+
+Le plan démarre avec le premier morceau qui joue. Son bandeau, dans l'onglet FILE, montre la courbe, les morceaux, le moment présent et l'écart : « en retard de 4 min → mixe plus tôt », ou « en avance… → laisse respirer les morceaux ». Il est gardé si tu fermes Platine (`plan-soiree.txt`). En console : `plan 120 plateau @soiree`, `plan` (où en est la soirée), `plan off`.
+
 ### Structure des morceaux
 
 Au chargement, Platine repère les grandes parties de chaque morceau, sur sa grille : intro, corps, breaks, drops et outro. Il découpe le morceau en blocs de 4 mesures et les classe d'après les basses :
@@ -678,6 +690,14 @@ Une demande est cochée « joué » sur la page dès que son morceau entre dans 
 
 **Garde-fous** : la page n'est visible que du réseau local ; à la première ouverture, le pare-feu Windows peut demander d'autoriser Platine sur le réseau **privé** (refuse pour le réseau public). Chaque téléphone peut envoyer une demande par minute et voter une fois par demande ; 100 demandes au plus, 80 caractères chacune. La page ne montre jamais tes fichiers, seulement le texte des invités. Ce texte est affiché tel quel, sans filtre : `demandes del N` retire ce qui ne doit pas rester à l'écran.
 
+### Écran public
+
+**ÉCRAN** (en haut, ou `ecran`) ouvre une seconde fenêtre pour un projecteur ou une TV : glisse-la sur l'autre écran, puis double-clic ou F11 pour le plein écran (Échap pour en sortir). Elle montre :
+
+- des visuels calés sur le tempo et sur ce qu'on entend (basses, médiums, aigus lus dans la forme d'onde des morceaux qui jouent, ou le niveau du master pour un set `.dj`). Clic ou 1, 2, 3 pour changer : **pulsations** (un cœur qui bat sur les temps, des anneaux, des rayons pour les aigus), **onde** (les dernières secondes en miroir, aux couleurs des bandes), **sobre** (quatre temps qui s'allument) ;
+- le morceau en cours, le suivant de la file et le tempo (clic droit ou T pour les cacher) ;
+- le QR code des [demandes](#demandes-du-public) quand la page est ouverte : « Demande ta chanson ».
+
 ## Le langage `.dj`
 
 Une ligne = une piste : `nom [forme d'onde] "motif" paramètres…`. Une ligne **indentée** continue la piste précédente. Commentaires : `//`.
@@ -854,7 +874,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.14.0.vsix --force
+code --install-extension platine-dj-0.15.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 

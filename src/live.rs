@@ -453,6 +453,49 @@ fn list_target(c: &Control, what: &[&str], shared: &Shared) -> Option<PathBuf> {
     }
 }
 
+/// Plan de soirée en cours.
+pub struct Plan {
+    pub curve: crate::plan::Curve,
+    /// Durée voulue (secondes).
+    pub total: f64,
+    /// Début (secondes Unix) : quand le premier morceau a joué.
+    pub started: Option<u64>,
+    pub items: Vec<crate::plan::Item>,
+}
+
+/// Où en est la soirée : temps passé, durée voulue et prévue, écart (positif : en retard), morceau du plan.
+#[derive(Clone, Copy, Debug)]
+pub struct PlanStatus {
+    pub elapsed: f64,
+    pub total: f64,
+    pub planned: f64,
+    pub delta: Option<f64>,
+    pub index: Option<usize>,
+    pub want: f32,
+}
+
+fn unix_now() -> u64 {
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+}
+
+/// « 1 h 05 » ou « 42 min ».
+pub fn fmt_minutes(secs: f64) -> String {
+    let m = (secs / 60.0).round() as u64;
+    if m >= 60 { format!("{} h {:02}", m / 60, m % 60) } else { format!("{m} min") }
+}
+
+/// L'écart au plan, en mots (positif : en retard).
+pub fn delta_text(d: f64) -> String {
+    let m = (d.abs() / 60.0).round();
+    if m < 1.0 {
+        "dans les temps".into()
+    } else if d > 0.0 {
+        format!("en retard de {m} min → mixe plus tôt")
+    } else {
+        format!("en avance de {m} min → laisse respirer les morceaux")
+    }
+}
+
 /// Nom d'un morceau d'après son fichier.
 fn title_of(p: &Path) -> String {
     p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
@@ -534,6 +577,11 @@ pub struct Control {
     pub queue: Vec<PathBuf>,
     pub queue_auto: bool,
     pub queue_file: PathBuf,
+    /// Plan de soirée (durée, courbe, morceaux) et son fichier.
+    pub plan: Option<Plan>,
+    pub plan_file: PathBuf,
+    /// Écran public ouvert (fenêtre graphique seulement).
+    pub screen: bool,
     /// Notes de préparation (étoiles, énergie), lues au premier besoin, et leur fichier.
     notes: Option<HashMap<PathBuf, crate::library::Note>>,
     pub notes_file: PathBuf,
@@ -686,6 +734,9 @@ impl Control {
             queue: Vec::new(),
             queue_auto: false,
             queue_file: media::data_dir().join("file-attente.m3u8"),
+            plan: None,
+            plan_file: media::data_dir().join("plan-soiree.txt"),
+            screen: false,
             notes: None,
             notes_file: crate::library::notes_file(),
             quantize: true,
@@ -899,6 +950,7 @@ impl Control {
         self.mix_tick(shared);
         self.automix_tick(shared);
         self.queue_tick(shared);
+        self.plan_tick(shared);
         self.now_tick(shared);
         self.night_tick(shared, dt);
         self.crowd_tick(shared);
@@ -1807,6 +1859,136 @@ impl Control {
         if free {
             self.queue_next(Some(next), shared);
         }
+    }
+
+    // ─── Plan de soirée ────────────────────────────────────────────────────
+
+    /// Relit le plan gardé (au démarrage).
+    pub fn plan_load(&mut self) {
+        if let Some((curve, total, started, items)) = std::fs::read_to_string(&self.plan_file).ok().as_deref().and_then(crate::plan::parse) {
+            self.plan = Some(Plan { curve, total, started, items });
+        }
+    }
+
+    fn plan_save(&self) {
+        let text = self.plan.as_ref().map(|p| crate::plan::to_text(p.curve, p.total, p.started, &p.items));
+        if let Some(dir) = self.plan_file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        let r = match text {
+            Some(t) => std::fs::write(&self.plan_file, t),
+            None => std::fs::remove_file(&self.plan_file).or(Ok(())),
+        };
+        if let Err(e) = r {
+            say(format!("  ✗ plan non enregistré : {e}"));
+        }
+    }
+
+    /// Prépare la soirée : `minutes` de musique qui suivent la courbe, depuis la bibliothèque ou une liste.
+    /// La file d'attente est remplacée par le plan.
+    pub fn plan_build(&mut self, minutes: f64, curve: crate::plan::Curve, list: Option<&str>, shared: &Shared) -> bool {
+        let only = match list {
+            Some(name) => match self.find_crate(name) {
+                Some(c) => Some(c.paths.clone()),
+                None => {
+                    say(format!("  liste « {name} » introuvable (`list` les montre)"));
+                    return false;
+                }
+            },
+            None => None,
+        };
+        let pool: Vec<&crate::library::Entry> = self.library.iter().filter(|e| only.as_ref().is_none_or(|o| o.contains(&e.path))).collect();
+        let skip = |p: &Path| self.tracklist.contains(p) || self.media.iter().flatten().any(|m| m.path == p);
+        let start = self.mix_target(shared).map(|(_, t)| t);
+        let total = minutes.clamp(10.0, 720.0) * 60.0;
+        let items = crate::plan::build(&pool, start, total, curve, &skip);
+        if items.is_empty() {
+            say("  plan : aucun morceau analysé à proposer (laisse la bibliothèque finir son analyse, ou choisis une autre liste)");
+            return false;
+        }
+        let planned = items.last().map_or(0.0, |i| i.at + i.len);
+        let short = planned < total - 300.0;
+        self.queue = items.iter().map(|i| i.path.clone()).collect();
+        self.queue_save();
+        let started = self.mix_target(shared).is_some().then(unix_now);
+        self.plan = Some(Plan { curve, total, started, items });
+        self.plan_save();
+        say(format!(
+            "  plan de soirée : {} morceaux, {} en {} — la file d'attente le suit{}",
+            self.queue.len(),
+            fmt_minutes(planned),
+            curve.label(),
+            if short { " (pas assez de morceaux pour toute la durée)" } else { "" }
+        ));
+        true
+    }
+
+    pub fn plan_off(&mut self) {
+        if self.plan.take().is_some() {
+            self.plan_save();
+            say("  plan de soirée terminé (la file d'attente reste)");
+        }
+    }
+
+    /// Où en est la soirée par rapport au plan.
+    pub fn plan_status(&self, shared: &Shared) -> Option<PlanStatus> {
+        let p = self.plan.as_ref()?;
+        let elapsed = p.started.map_or(0.0, |s| unix_now().saturating_sub(s) as f64);
+        let cur = self.mix_target(shared).and_then(|(d, _)| {
+            let path = &self.media[d].as_ref()?.path;
+            let i = p.items.iter().position(|it| it.path == *path)?;
+            Some((i, shared.deck(d).secs))
+        });
+        let delta = match (p.started, cur) {
+            (Some(_), Some((i, pos))) => Some(elapsed - (p.items[i].at + pos.min(p.items[i].len))),
+            _ => None,
+        };
+        let end = p.items.last().map_or(p.total, |i| i.at + i.len);
+        Some(PlanStatus { elapsed, total: p.total, planned: end, delta, index: cur.map(|c| c.0), want: p.curve.at(elapsed / p.total) })
+    }
+
+    pub fn show_plan(&self, shared: &Shared) {
+        let (Some(p), Some(st)) = (&self.plan, self.plan_status(shared)) else {
+            say("  pas de plan : `plan 120 montee` (minutes, courbe montee|plateau|vague, [@liste]) remplit la file pour la soirée");
+            return;
+        };
+        let mut s = format!("  plan {} · {} prévues · {} passées", p.curve.label(), fmt_minutes(st.planned), fmt_minutes(st.elapsed));
+        if let Some(d) = st.delta {
+            s.push_str(&format!(" · {}", delta_text(d)));
+        }
+        if p.started.is_none() {
+            s.push_str(" · commence quand le premier morceau joue");
+        }
+        for (i, it) in p.items.iter().enumerate().take(40) {
+            let mark = if st.index == Some(i) { "▶" } else { " " };
+            s.push_str(&format!("\n  {mark}{:>3} min  énergie {:.0}→{:.1}  {}", (it.at / 60.0) as u32, it.energy, it.want, title_of(&it.path)));
+        }
+        say(s);
+    }
+
+    /// Le plan démarre avec le premier morceau qui joue.
+    fn plan_tick(&mut self, shared: &Shared) {
+        if self.plan.as_ref().is_some_and(|p| p.started.is_none()) && self.mix_target(shared).is_some() {
+            if let Some(p) = &mut self.plan {
+                p.started = Some(unix_now());
+            }
+            self.plan_save();
+            say("  ⏱ plan de soirée lancé");
+        }
+    }
+
+    // ─── Séquenceur ────────────────────────────────────────────────────────
+
+    /// Réécrit sur 16 pas le motif d'une piste du set du deck `deck` (il entre à la prochaine mesure).
+    pub fn write_steps(&mut self, deck: usize, track: &str, steps: &[Option<String>]) -> Result<(), String> {
+        let path = self.decks[deck].as_ref().map(|d| d.path.clone()).ok_or("pas de set sur ce deck")?;
+        let src = std::fs::read_to_string(&path).map_err(|e| format!("{} : {e}", path.display()))?;
+        let row = crate::steps::rows(&src).into_iter().find(|r| r.name == track).ok_or_else(|| format!("piste « {track} » introuvable dans le fichier"))?;
+        if crate::steps::to_steps(&row.pattern).is_none() {
+            return Err(format!("le motif de « {track} » est avancé : modifie-le dans ✎ CODE"));
+        }
+        let new = crate::steps::replace(&src, &row, &crate::steps::from_steps(steps));
+        self.save_set_src(deck, &new)
     }
 
     /// Ajoute un morceau à une liste de Platine (créée au besoin).
@@ -3785,6 +3967,8 @@ Morceaux
   file | file add [D|N]    file d'attente de la soirée | ajoute le morceau du deck D (ou le n° N de find / suggest)
   file ordre | suivant [D] ordonne (tempo, tonalité, énergie qui monte) | charge le suivant
   file auto on|off         le deck d'en face reçoit le suivant dès qu'il est libre | file del N | move N M | clear
+  plan 120 [courbe] [@L]   plan de soirée : 120 min qui suivent la courbe (montee, plateau, vague), dans la file | plan | plan off
+  ecran                    écran public (projecteur, TV) : visuels qui suivent la musique, titre, QR des demandes
   slip D [on|off]          mode slip : après une boucle ou un roll, le morceau reprend où il en serait
   roll D 1/4 | roll D off  roll : boucle courte tenue, puis retour en place (Alt+R, ou un pad : map note N roll a 1/4)
   quantize on|off          cues et hot cues posés sur le temps le plus proche (actif)
@@ -4282,6 +4466,41 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
                 c.transition(kind, pair, nums.first().copied(), shared);
             }
         }
+        ["ecran" | "écran" | "screen", rest @ ..] => {
+            c.screen = match rest {
+                ["on"] => true,
+                ["off"] => false,
+                _ => !c.screen,
+            };
+            say(if c.screen {
+                "  écran public ouvert (dans la fenêtre graphique) : glisse-le sur le projecteur, double-clic ou F11 pour le plein écran"
+            } else {
+                "  écran public fermé"
+            });
+        }
+        ["plan"] => c.show_plan(shared),
+        ["plan", "off" | "fin" | "stop"] => c.plan_off(),
+        ["plan", n, rest @ ..] if n.parse::<f64>().is_ok() => {
+            let minutes = n.parse::<f64>().unwrap_or(120.0);
+            let mut curve = crate::plan::Curve::Montee;
+            let mut list = None;
+            let mut ok = true;
+            for w in rest {
+                if let Some(l) = w.strip_prefix('@') {
+                    list = Some(l.to_string());
+                } else if let Some(cv) = crate::plan::Curve::from_key(w) {
+                    curve = cv;
+                } else {
+                    ok = false;
+                }
+            }
+            if ok {
+                c.plan_build(minutes, curve, list.as_deref(), shared);
+            } else {
+                say("  usage : plan 120 [montee|plateau|vague] [@liste]");
+            }
+        }
+        ["plan", ..] => say("  usage : plan | plan 120 [montee|plateau|vague] [@liste] | plan off"),
         ["file" | "queue"] => c.show_queue(),
         ["file" | "queue", "add" | "ajoute", what @ ..] => match list_target(&c, what, shared) {
             Some(p) => c.queue_add(&p),
@@ -4641,10 +4860,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 95] = [
+            const CMDS: [&str; 97] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -4899,6 +5118,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         }
         c.default_music(opts.music.as_deref());
     c.queue_load();
+    c.plan_load();
         c.sr = sr;
         c.load_pads();
         c.reload_crates();
@@ -6226,6 +6446,64 @@ mod tests {
         c.scene_all_deck(1);
         assert!(c.mutes.is_empty() && c.scene.is_none());
         assert_eq!(rx.try_iter().filter(|m| matches!(m, Cmd::QueueMute { on: false, .. })).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn plan_de_soiree_et_sequenceur() {
+        let dir = std::env::temp_dir().join(format!("platine-plan-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        c.queue_file = dir.join("file.m3u8");
+        c.plan_file = dir.join("plan.txt");
+        let sh = Shared::new();
+        let root = Path::new("C:/m");
+        c.library = (0..30)
+            .map(|i| {
+                let mut e = crate::library::Entry::new(root, root.join(format!("t{i}.mp3")));
+                e.meta = Some(media::Meta { bpm: 118.0 + i as f64 * 0.4, key: Some("8A".into()), secs: Some(320.0), ..Default::default() });
+                e.note.energy = (1 + i % 5) as u8;
+                e
+            })
+            .collect();
+        assert!(!c.plan_build(60.0, crate::plan::Curve::Montee, Some("nulle"), &sh), "liste inconnue");
+        assert!(c.plan_build(60.0, crate::plan::Curve::Plateau, None, &sh));
+        let p = c.plan.as_ref().unwrap();
+        assert_eq!(p.items.len(), 15, "60 min de morceaux joués 4 min chacun");
+        assert!(p.started.is_none(), "rien ne joue : il démarrera avec le premier morceau");
+        assert_eq!(c.queue.len(), 15, "la file suit le plan");
+        let st = c.plan_status(&sh).unwrap();
+        assert_eq!((st.elapsed, st.delta), (0.0, None));
+        let mut again = Control::new(mpsc::channel().0, false, Vec::new());
+        again.plan_file = c.plan_file.clone();
+        again.plan_load();
+        assert_eq!(again.plan.as_ref().unwrap().items, c.plan.as_ref().unwrap().items);
+        // Le premier morceau joue : le plan démarre, dans les temps.
+        let first = c.plan.as_ref().unwrap().items[0].path.clone();
+        c.media[0] = Some(TrackDeck { path: first, name: "t".into(), meta: media::Meta { bpm: 120.0, ..Default::default() }, secs: 320.0, loading: false, wave: None, parts: None });
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        c.plan_tick(&sh);
+        let st = c.plan_status(&sh).unwrap();
+        assert_eq!(st.index, Some(0));
+        assert!(st.delta.is_some_and(|d| d.abs() < 5.0));
+        assert_eq!(delta_text(-400.0), "en avance de 7 min → laisse respirer les morceaux");
+        assert_eq!(fmt_minutes(3900.0), "1 h 05");
+        c.plan_off();
+        assert!(c.plan.is_none() && !c.plan_file.exists());
+
+        // Séquenceur : un pas allumé réécrit le motif dans le fichier.
+        let set = dir.join("s.dj");
+        std::fs::write(&set, "kick \"bd*4\" gain 1\nhats \"[~ hh]*4\"\n").unwrap();
+        c.load(1, &set).unwrap();
+        let mut st = crate::steps::to_steps("bd*4").unwrap();
+        st[14] = Some("bd".into());
+        c.write_steps(1, "kick", &st).unwrap();
+        assert!(std::fs::read_to_string(&set).unwrap().starts_with("kick \"bd ~ bd ~ bd ~ bd bd\" gain 1\n"));
+        assert_eq!(c.decks[1].as_ref().unwrap().history.len(), 2, "nouvelle version jouée");
+        assert!(c.write_steps(1, "hats", &st).is_err(), "motif avancé : laissé au code");
+        assert!(c.write_steps(1, "clap", &st).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 

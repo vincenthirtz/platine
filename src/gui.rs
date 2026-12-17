@@ -223,7 +223,19 @@ struct Snap {
     queue: Vec<QueueRow>,
     queue_len: usize,
     queue_auto: bool,
+    /// Plan de soirée : courbe, morceaux (début, durée, énergie visée, énergie), où on en est.
+    plan: Option<PlanSnap>,
+    /// Écran public ouvert ; morceau qu'on entend (deck, nom) et le suivant de la file.
+    screen: bool,
+    now_playing: Option<(usize, String)>,
+    next_up: Option<String>,
     set: Settings,
+}
+
+struct PlanSnap {
+    curve: crate::plan::Curve,
+    items: Vec<(f64, f64, f32, f32)>,
+    status: crate::live::PlanStatus,
 }
 
 /// Un morceau de la file d'attente.
@@ -439,6 +451,19 @@ struct Gui {
     tr_bars: f32,
     /// Éditeur de code d'un set ouvert.
     editor: Option<Editor>,
+    /// Séquenceur ouvert par deck, et le fichier lu (chemin, texte, quand).
+    steps_open: [bool; DECKS],
+    steps_src: [Option<(PathBuf, String, Instant)>; DECKS],
+    /// Planificateur : fenêtre ouverte, durée (minutes), courbe, liste source.
+    plan_open: bool,
+    plan_minutes: f64,
+    plan_curve: crate::plan::Curve,
+    plan_list: Option<String>,
+    /// Écran public : style de visuel, textes affichés, niveaux lissés (basses, médiums, aigus).
+    screen_style: u8,
+    screen_text: bool,
+    screen_lv: [f32; 3],
+    screen_hist: VecDeque<[f32; 3]>,
 }
 
 impl Gui {
@@ -494,6 +519,16 @@ impl Gui {
             sample_bars: 4.0,
             tr_bars: 4.0,
             editor: None,
+            steps_open: [false; DECKS],
+            steps_src: Default::default(),
+            plan_open: false,
+            plan_minutes: 120.0,
+            plan_curve: crate::plan::Curve::Plateau,
+            plan_list: None,
+            screen_style: 0,
+            screen_text: true,
+            screen_lv: [0.0; 3],
+            screen_hist: VecDeque::new(),
         }
     }
 
@@ -688,6 +723,26 @@ impl Gui {
             },
             queue_len: c.queue.len(),
             queue_auto: c.queue_auto,
+            plan: c.plan.as_ref().zip(c.plan_status(&shared)).map(|(p, status)| PlanSnap {
+                curve: p.curve,
+                items: p.items.iter().map(|i| (i.at, i.len, i.want, i.energy)).collect(),
+                status,
+            }),
+            screen: c.screen,
+            now_playing: c.mix_target(&shared).map(|(d, _)| {
+                let name = match (&c.media[d], &c.decks[d]) {
+                    (Some(m), _) => m.name.clone(),
+                    (None, Some(f)) => f.file_name.trim_end_matches(".dj").to_string(),
+                    _ => String::new(),
+                };
+                (d, name)
+            })
+            .or_else(|| {
+                // Un set .dj qui tourne (pas de morceau) : son nom.
+                let on = shared.running.load(std::sync::atomic::Ordering::Relaxed);
+                (0..DECKS).find(|&d| on && c.decks[d].is_some() && c.media[d].is_none()).map(|d| (d, c.decks[d].as_ref().map_or(String::new(), |f| f.file_name.trim_end_matches(".dj").to_string())))
+            }),
+            next_up: c.queue.first().map(|p| p.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
             spotify: self.spot_ok.0,
             set: Settings {
                 music: c.music_root.clone(),
@@ -813,6 +868,12 @@ impl eframe::App for Gui {
             self.settings_window(&ctx, &snap, &mut acts);
         }
         self.editor_window(&ctx, &snap, &mut acts);
+        if self.plan_open {
+            self.plan_window(&ctx, &snap, &mut acts);
+        }
+        if snap.screen {
+            self.screen_viewport(&ctx, &snap, &mut acts);
+        }
         // Sampler : fin de l'enregistrement prévue (ou le pad a reçu son son).
         if self.sampling.is_some_and(|(_, end)| Instant::now() > end) {
             self.sampling = None;
@@ -1270,6 +1331,13 @@ impl Gui {
                     } else {
                         "demandes on"
                     });
+                }
+                if ui
+                    .add(pill("ÉCRAN", s.screen, TEAL))
+                    .on_hover_text("Écran public pour un projecteur ou une TV : visuels, titre en cours, QR des demandes")
+                    .clicked()
+                {
+                    acts.cmd(if s.screen { "ecran off" } else { "ecran on" });
                 }
                 let live = s.live_url.is_some();
                 if ui
@@ -1758,12 +1826,14 @@ impl Gui {
                     Content::Track(t) => self.track_deck(ui, d, t, ds, s, acts),
                     Content::Set { name, versions, cursor, tracks, path, scenes, error } => {
                         let editing = self.editor.as_ref().is_some_and(|e| e.deck == d);
-                        if set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), editing, acts) {
-                            if editing {
-                                self.editor = None;
-                            } else {
-                                self.open_editor(d, path, name);
-                            }
+                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d]), acts) {
+                            Some(SetOpen::Code) if editing => self.editor = None,
+                            Some(SetOpen::Code) => self.open_editor(d, path, name),
+                            Some(SetOpen::Steps) => self.steps_open[d] = !self.steps_open[d],
+                            None => {}
+                        }
+                        if self.steps_open[d] {
+                            self.steps_window(ui.ctx(), d, path, name, tracks, acts);
                         }
                     }
                     Content::Input { follow } => input_deck(ui, *follow, self.meters[d], acts),
@@ -1795,6 +1865,104 @@ impl Gui {
     }
 
     /// Petite fenêtre de correction de la grille d'un deck (tempo, premier temps).
+    /// Séquenceur 16 pas du set du deck `d` : les motifs simples deviennent des grilles à cliquer.
+    fn steps_window(&mut self, ctx: &egui::Context, d: usize, path: &Path, name: &str, tracks: &[(String, bool)], acts: &mut Acts) {
+        use crate::steps::{STEPS, from_steps, main_sound, replace, rows, to_steps};
+        // Le fichier est relu souvent : l'éditeur, VS Code ou une sauvegarde le changent.
+        let fresh = self.steps_src[d].as_ref().is_some_and(|(p, _, at)| p == path && at.elapsed() < Duration::from_millis(400));
+        if !fresh {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            self.steps_src[d] = Some((path.to_path_buf(), text, Instant::now()));
+        }
+        let src = self.steps_src[d].as_ref().map(|(_, t, _)| t.clone()).unwrap_or_default();
+        let on = self.shared.running.load(std::sync::atomic::Ordering::Relaxed);
+        let head = on.then(|| ((self.shared.pos_now().rem_euclid(1.0)) * STEPS as f64) as usize);
+        let screen = ctx.content_rect();
+        let x = if self.left == d { screen.center().x + 8.0 } else { screen.left() + 16.0 };
+        let mut open = true;
+        let mut write: Option<(String, Vec<Option<String>>)> = None;
+        egui::Window::new(RichText::new(format!("Séquenceur — {name} (deck {})", deck_letter(d))).color(GOLD))
+            .open(&mut open)
+            .default_pos(egui::pos2(x, screen.top() + 120.0))
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.label(RichText::new("Clic : pose ou enlève un coup · le motif est réécrit dans le fichier et joue à la prochaine mesure").small().color(DIM));
+                ui.add_space(4.0);
+                let all = rows(&src);
+                if all.is_empty() {
+                    ui.label(RichText::new("Aucune piste dans ce set.").color(DIM));
+                }
+                const CELL: f32 = 22.0;
+                for row in &all {
+                    let full = if d == 0 { row.name.clone() } else { format!("{}.{}", deck_letter(d).to_ascii_lowercase(), row.name) };
+                    let muted = tracks.iter().any(|(n, m)| *n == full && *m);
+                    ui.horizontal(|ui| {
+                        let label = RichText::new(&row.name).monospace().color(if muted { DIM } else { DECK[d] });
+                        let r = ui.add_sized(Vec2::new(70.0, CELL), egui::Button::new(label).frame(false)).on_hover_text("Clic : coupe / rétablit la piste");
+                        if r.clicked() {
+                            acts.cmd(format!("{} {full}", if muted { "unmute" } else { "mute" }));
+                        }
+                        let Some(steps) = to_steps(&row.pattern) else {
+                            let text = if row.pattern.chars().count() > 46 { format!("{}…", row.pattern.chars().take(46).collect::<String>()) } else { row.pattern.clone() };
+                            ui.label(RichText::new(format!("\"{text}\"")).monospace().color(DIM))
+                                .on_hover_text("Motif avancé (crochets, alternances, euclidiens…) : modifie-le dans ✎ CODE");
+                            return;
+                        };
+                        let sound = main_sound(&steps, &row.name);
+                        for (i, st) in steps.iter().enumerate() {
+                            if i > 0 && i % 4 == 0 {
+                                ui.add_space(5.0);
+                            }
+                            let (rect, resp) = ui.allocate_exact_size(Vec2::splat(CELL), Sense::click());
+                            let p = ui.painter();
+                            let base = if i % 4 == 0 { Color32::from_gray(52) } else { Color32::from_gray(38) };
+                            let fill = match st {
+                                Some(t) if *t == sound => DECK[d],
+                                Some(_) => DECK[d].gamma_multiply(0.6),
+                                None => base,
+                            };
+                            let fill = if muted && st.is_some() { fill.gamma_multiply(0.4) } else { fill };
+                            p.rect_filled(rect.shrink(1.0), CornerRadius::same(3), fill);
+                            if head == Some(i) {
+                                p.rect_stroke(rect.shrink(0.5), CornerRadius::same(3), Stroke::new(2.0, Color32::WHITE), StrokeKind::Inside);
+                            } else if resp.hovered() {
+                                p.rect_stroke(rect.shrink(0.5), CornerRadius::same(3), Stroke::new(1.0, TEXT), StrokeKind::Inside);
+                            }
+                            let resp = resp.on_hover_text(match st {
+                                Some(t) => format!("pas {} : {t}", i + 1),
+                                None => format!("pas {} : silence (clic : {sound})", i + 1),
+                            });
+                            if resp.clicked() {
+                                let mut new = steps.clone();
+                                new[i] = if st.is_some() { None } else { Some(sound.clone()) };
+                                write = Some((row.name.clone(), new));
+                            }
+                        }
+                        ui.add_space(6.0);
+                        if ui.add(pill("×", false, DIM)).on_hover_text("Vider la piste (silence)").clicked() {
+                            write = Some((row.name.clone(), vec![None; STEPS]));
+                        }
+                        ui.label(RichText::new(format!("\"{}\"", row.pattern)).small().monospace().color(DIM));
+                    });
+                }
+            });
+        if let Some((track, steps)) = write {
+            // Affiché aussitôt, écrit ensuite (et relu dans 400 ms).
+            if let Some(row) = rows(&src).into_iter().find(|r| r.name == track) {
+                let text = replace(&src, &row, &from_steps(&steps));
+                self.steps_src[d] = Some((path.to_path_buf(), text, Instant::now()));
+            }
+            acts.op(move |c, _| {
+                if let Err(e) = c.write_steps(d, &track, &steps) {
+                    say(format!("  ✗ {e}"));
+                }
+            });
+        }
+        if !open {
+            self.steps_open[d] = false;
+        }
+    }
+
     fn grid_window(&mut self, ctx: &egui::Context, d: usize, t: &TrackSnap, at: egui::Rect, acts: &mut Acts) {
         let l = deck_letter(d).to_ascii_lowercase();
         let mut open = true;
@@ -2442,6 +2610,302 @@ impl Gui {
         ui.add_space(8.0);
     }
 
+    // ─── Écran public ───────────────────────────────────────────────────────
+
+    /// Seconde fenêtre, pour un projecteur ou une TV : visuels calés sur la musique, titre, QR des demandes.
+    fn screen_viewport(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
+        let builder = egui::ViewportBuilder::default()
+            .with_title("Platine — écran public")
+            .with_inner_size([960.0, 540.0])
+            .with_min_inner_size([320.0, 180.0]);
+        ctx.show_viewport_immediate(egui::ViewportId::from_hash_of("platine-ecran"), builder, |ui, _| self.screen_ui(ui, s, acts));
+    }
+
+    /// Niveaux (basses, médiums, aigus) de ce qu'on entend : d'après la forme d'onde des morceaux qui jouent,
+    /// sinon le niveau du master (sets .dj, entrée audio).
+    fn screen_levels(&mut self, s: &Snap) -> [f32; 3] {
+        let mut lv = [0.0f32; 3];
+        let mut from_wave = false;
+        for (d, ds) in s.decks.iter().enumerate() {
+            let Content::Track(t) = &ds.content else { continue };
+            let (Some(w), true) = (&t.wave, ds.view.playing) else { continue };
+            let side = match ds.strip.assign {
+                crate::engine::SIDE_A => 1.0 - s.xf,
+                crate::engine::SIDE_B => s.xf,
+                _ => 1.0,
+            };
+            let gain = ds.strip.vol * side.clamp(0.0, 1.0).sqrt() * (self.meters[d] * 1.5).clamp(0.25, 1.0);
+            if let Some((level, parts)) = w.span(ds.view.secs - 0.04, ds.view.secs + 0.04) {
+                from_wave = true;
+                for b in 0..3 {
+                    lv[b] = lv[b].max(level * parts[b] * 2.2 * gain);
+                }
+            }
+        }
+        if !from_wave {
+            let m = self.master.0.max(self.master.1).min(1.2);
+            lv = [m, m * 0.75, m * 0.55];
+        }
+        for (cur, new) in self.screen_lv.iter_mut().zip(lv) {
+            let k = if new > *cur { 0.55 } else { 0.12 };
+            *cur += (new.min(1.0) - *cur) * k;
+        }
+        self.screen_lv
+    }
+
+    fn screen_ui(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        let ctx = ui.ctx().clone();
+        if ctx.input(|i| i.viewport().close_requested()) {
+            acts.cmd("ecran off");
+        }
+        let full = ctx.input(|i| i.viewport().fullscreen.unwrap_or(false));
+        let rect = ui.max_rect();
+        let resp = ui.allocate_rect(rect, Sense::click());
+        let (f11, esc, keys) = ctx.input(|i| {
+            let k = [egui::Key::Num1, egui::Key::Num2, egui::Key::Num3].map(|k| i.key_pressed(k));
+            (i.key_pressed(egui::Key::F11), i.key_pressed(egui::Key::Escape), (k, i.key_pressed(egui::Key::T)))
+        });
+        if f11 || resp.double_clicked() {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(!full));
+        } else if esc && full {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Fullscreen(false));
+        }
+        for (i, on) in keys.0.iter().enumerate() {
+            if *on {
+                self.screen_style = i as u8;
+            }
+        }
+        if keys.1 || resp.secondary_clicked() {
+            self.screen_text = !self.screen_text;
+        }
+        if resp.clicked() {
+            self.screen_style = (self.screen_style + 1) % 3;
+        }
+        let [bass, mid, high] = self.screen_levels(s);
+        let running = self.shared.running.load(std::sync::atomic::Ordering::Relaxed);
+        let beats = self.shared.pos_now() * 4.0;
+        let frac = beats.rem_euclid(1.0) as f32;
+        let pulse = if running { (1.0 - frac).powi(3) } else { 0.0 };
+        let color = s.now_playing.as_ref().map_or(DECK[0], |(d, _)| DECK[*d]);
+        let p = ui.painter_at(rect);
+        p.rect_filled(rect, CornerRadius::ZERO, Color32::BLACK);
+        let c = rect.center();
+        let h = rect.height().min(rect.width());
+        let t = ctx.input(|i| i.time) as f32;
+        match self.screen_style {
+            // Pulsations : un cœur qui bat sur les temps, des anneaux qui s'éloignent, des rayons pour les aigus.
+            0 => {
+                for k in 0..6 {
+                    let age = (frac + k as f32) / 6.0;
+                    let r = h * (0.14 + age * 0.75);
+                    let a = ((1.0 - age) * (0.25 + bass) * 0.9).clamp(0.0, 1.0);
+                    p.circle_stroke(c, r, Stroke::new(2.0 + 6.0 * bass * (1.0 - age), color.gamma_multiply(a)));
+                }
+                let n = 64;
+                for i in 0..n {
+                    let ang = i as f32 / n as f32 * std::f32::consts::TAU + t * 0.15;
+                    let wob = 0.5 + 0.5 * (i as f32 * 7.3 + t * 3.1).sin();
+                    let r0 = h * 0.16;
+                    let len = h * (0.04 + 0.35 * high * wob);
+                    let dir = Vec2::angled(ang);
+                    p.line_segment([c + dir * r0, c + dir * (r0 + len)], Stroke::new(2.0, VIOLET.gamma_multiply(0.25 + 0.6 * high)));
+                }
+                let r = h * (0.08 + 0.05 * bass + 0.04 * pulse);
+                p.circle_filled(c, r, color.gamma_multiply(0.35 + 0.65 * pulse.max(bass)));
+                p.circle_filled(c, r * 0.45, Color32::WHITE.gamma_multiply(0.15 + 0.5 * mid));
+            }
+            // Onde : l'histoire des dernières secondes, en miroir, basses en bas de chaque barre.
+            1 => {
+                let hist = &self.screen_hist;
+                let n = hist.len().max(1);
+                let w = rect.width() / n as f32;
+                for (i, lv) in hist.iter().enumerate() {
+                    let x = rect.left() + i as f32 * w;
+                    let tot = (lv[0] + lv[1] + lv[2]).max(0.001);
+                    let height = rect.height() * 0.42 * tot.min(1.6) / 1.6;
+                    let mut y = 0.0;
+                    for (b, col) in [(0usize, RED), (1, ORANGE), (2, BLUE)] {
+                        let part = height * lv[b] / tot;
+                        let fade = 0.3 + 0.7 * (i as f32 / n as f32);
+                        for sign in [-1.0f32, 1.0] {
+                            let r = Rect::from_x_y_ranges(x..=x + w.max(1.0), if sign < 0.0 { c.y - y - part..=c.y - y } else { c.y + y..=c.y + y + part });
+                            p.rect_filled(r, CornerRadius::ZERO, col.gamma_multiply(fade));
+                        }
+                        y += part;
+                    }
+                }
+                p.line_segment([egui::pos2(rect.left(), c.y), egui::pos2(rect.right(), c.y)], Stroke::new(1.0 + 3.0 * pulse, color.gamma_multiply(0.4 + 0.6 * pulse)));
+            }
+            // Sobre : quatre temps qui s'allument.
+            _ => {
+                let beat = beats.rem_euclid(4.0) as usize;
+                let size = h * 0.09;
+                for i in 0..4 {
+                    let x = c.x + (i as f32 - 1.5) * size * 1.5;
+                    let r = Rect::from_center_size(egui::pos2(x, c.y - h * 0.12), Vec2::splat(size));
+                    let lit = running && i == beat;
+                    let col = if lit { if i == 0 { color } else { TEXT } } else { Color32::from_gray(30) };
+                    p.rect_filled(r, CornerRadius::same(6), if lit { col.gamma_multiply(0.4 + 0.6 * pulse) } else { col });
+                }
+            }
+        }
+        if self.screen_text {
+            let big = (h * 0.075).clamp(18.0, 72.0);
+            let margin = h * 0.05;
+            if let Some((_, name)) = &s.now_playing {
+                p.text(egui::pos2(rect.left() + margin, rect.bottom() - margin - big * 1.1), Align2::LEFT_BOTTOM, "EN CE MOMENT", FontId::proportional(big * 0.3), DIM);
+                p.text(egui::pos2(rect.left() + margin, rect.bottom() - margin - big * 0.15), Align2::LEFT_BOTTOM, name, FontId::proportional(big), TEXT);
+            }
+            if let Some(next) = &s.next_up {
+                p.text(egui::pos2(rect.left() + margin, rect.bottom() - margin * 0.6), Align2::LEFT_BOTTOM, format!("ensuite : {next}"), FontId::proportional(big * 0.32), DIM);
+            }
+            if running {
+                p.text(egui::pos2(rect.right() - margin, rect.top() + margin), Align2::RIGHT_TOP, format!("{:.0}", s.bpm), FontId::monospace(big * 0.9), color);
+                p.text(egui::pos2(rect.right() - margin, rect.top() + margin + big), Align2::RIGHT_TOP, "BPM", FontId::proportional(big * 0.28), DIM);
+            }
+            if let Some((url, _)) = &s.requests {
+                let size = (h * 0.24).clamp(90.0, 260.0);
+                let at = Rect::from_min_size(egui::pos2(rect.right() - margin - size, rect.bottom() - margin - size), Vec2::splat(size));
+                p.text(egui::pos2(at.center().x, at.top() - 8.0), Align2::CENTER_BOTTOM, "Demande ta chanson", FontId::proportional((size * 0.11).max(12.0)), TEXT);
+                let mut child = ui.new_child(egui::UiBuilder::new().max_rect(at));
+                qr_code(&mut child, url, size);
+            }
+        }
+        if !full && ctx.input(|i| i.pointer.time_since_last_movement() < 3.0) {
+            p.text(
+                egui::pos2(c.x, rect.top() + 14.0),
+                Align2::CENTER_TOP,
+                "double-clic ou F11 : plein écran · clic ou 1 2 3 : visuels · clic droit ou T : textes",
+                FontId::proportional(13.0),
+                DIM,
+            );
+        }
+        // Historique des niveaux (visuel « onde ») : 6 s environ.
+        self.screen_hist.push_back([bass, mid, high]);
+        while self.screen_hist.len() > 360 {
+            self.screen_hist.pop_front();
+        }
+    }
+
+    /// Fenêtre du planificateur : durée, courbe, source, puis la file d'attente est remplie.
+    fn plan_window(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
+        let mut open = self.plan_open;
+        let mut build = false;
+        egui::Window::new(RichText::new("Planifier la soirée").color(GOLD))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    ui.label("Durée :");
+                    ui.add(egui::Slider::new(&mut self.plan_minutes, 30.0..=360.0).step_by(15.0).custom_formatter(|m, _| crate::live::fmt_minutes(m * 60.0)));
+                });
+                ui.add_space(4.0);
+                ui.label("Courbe d'énergie :");
+                ui.horizontal(|ui| {
+                    for c in crate::plan::CURVES {
+                        let sel = self.plan_curve == c;
+                        let (rect, r) = ui.allocate_exact_size(Vec2::new(120.0, 62.0), Sense::click());
+                        let p = ui.painter();
+                        p.rect_filled(rect, CornerRadius::same(6), if sel { Color32::from_rgb(48, 40, 16) } else { PANEL });
+                        if sel || r.hovered() {
+                            p.rect_stroke(rect, CornerRadius::same(6), Stroke::new(1.5, if sel { GOLD } else { DIM }), StrokeKind::Inside);
+                        }
+                        let chart = Rect::from_min_max(rect.min + Vec2::new(8.0, 6.0), rect.max - Vec2::new(8.0, 20.0));
+                        curve_line(p, chart, c, if sel { GOLD } else { DIM });
+                        p.text(egui::pos2(rect.center().x, rect.bottom() - 10.0), Align2::CENTER_CENTER, c.label(), FontId::proportional(12.0), if sel { TEXT } else { DIM });
+                        if r.clicked() {
+                            self.plan_curve = c;
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                ui.horizontal(|ui| {
+                    ui.label("Morceaux :");
+                    let label = self.plan_list.clone().map_or("toute la bibliothèque".into(), |l| format!("liste « {l} »"));
+                    egui::ComboBox::from_id_salt("plan-source").selected_text(label).show_ui(ui, |ui| {
+                        if ui.selectable_label(self.plan_list.is_none(), "toute la bibliothèque").clicked() {
+                            self.plan_list = None;
+                        }
+                        for name in &s.crates {
+                            if ui.selectable_label(self.plan_list.as_ref() == Some(name), name).clicked() {
+                                self.plan_list = Some(name.clone());
+                            }
+                        }
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new("Chaque morceau suit le précédent en tempo et en tonalité, au plus près de l'énergie voulue (notée à la main, sinon estimée d'après le tempo). Ce qui est déjà passé est écarté.")
+                        .small()
+                        .color(DIM),
+                );
+                ui.add_space(6.0);
+                let warn = if s.queue_len > 0 { format!(" (remplace les {} morceaux de la file)", s.queue_len) } else { String::new() };
+                if ui.add(pill(&format!("CRÉER LE PLAN{warn}"), true, GOLD)).clicked() {
+                    build = true;
+                }
+            });
+        if build {
+            let (m, c, l) = (self.plan_minutes, self.plan_curve, self.plan_list.clone());
+            acts.op(move |ctl, sh| {
+                ctl.plan_build(m, c, l.as_deref(), sh);
+            });
+            self.tab = Tab::Queue;
+            open = false;
+        }
+        self.plan_open = open;
+    }
+
+    /// Bandeau du plan dans l'onglet FILE : la courbe, les morceaux, où on en est.
+    fn plan_strip(&mut self, ui: &mut Ui, p: &PlanSnap, acts: &mut Acts) {
+        let st = &p.status;
+        ui.horizontal(|ui| {
+            let (rect, _) = ui.allocate_exact_size(Vec2::new(300.0, 34.0), Sense::hover());
+            let painter = ui.painter_at(rect);
+            painter.rect_filled(rect, CornerRadius::same(4), PANEL);
+            let span = st.planned.max(st.total).max(1.0);
+            let x = |t: f64| rect.left() + (t / span) as f32 * rect.width();
+            let y = |e: f32| rect.bottom() - 3.0 - (e - 1.0) / 4.0 * (rect.height() - 6.0);
+            for (i, (at, len, _, energy)) in p.items.iter().enumerate() {
+                let col = if st.index == Some(i) { GOLD } else if st.index.is_some_and(|c| i < c) { DIM } else { DECK[0] };
+                painter.line_segment([egui::pos2(x(*at) + 1.0, y(*energy)), egui::pos2(x(at + len) - 1.0, y(*energy))], Stroke::new(3.0, col));
+            }
+            let chart = Rect::from_min_max(egui::pos2(rect.left(), rect.top() + 3.0), egui::pos2(x(st.total), rect.bottom() - 3.0));
+            curve_line(&painter, chart, p.curve, GOLD.gamma_multiply(0.6));
+            if st.elapsed > 0.0 {
+                let nx = x(st.elapsed.min(span));
+                painter.line_segment([egui::pos2(nx, rect.top()), egui::pos2(nx, rect.bottom())], Stroke::new(1.5, RED));
+            }
+            let mut text = format!("plan {} · {} prévues · {} passées", p.curve.label(), crate::live::fmt_minutes(st.planned), crate::live::fmt_minutes(st.elapsed));
+            if st.elapsed > 0.0 {
+                text.push_str(&format!(" · énergie visée {:.1}/5", st.want));
+            }
+            let color = match st.delta {
+                Some(dl) if dl.abs() >= 60.0 => {
+                    text.push_str(&format!(" · {}", crate::live::delta_text(dl)));
+                    if dl.abs() >= 300.0 { RED } else { ORANGE }
+                }
+                Some(_) => {
+                    text.push_str(" · dans les temps");
+                    GREEN
+                }
+                None if st.elapsed == 0.0 => {
+                    text.push_str(" · démarre avec le premier morceau");
+                    DIM
+                }
+                None => {
+                    text.push_str(" · le morceau qui joue n'est pas du plan");
+                    DIM
+                }
+            };
+            ui.label(RichText::new(text).color(color));
+            if ui.add(pill("✕", false, DIM)).on_hover_text("Terminer le plan (la file reste)").clicked() {
+                acts.op(|c, _| c.plan_off());
+            }
+        });
+    }
+
     /// File d'attente de la soirée : glisser pour réordonner, charger, ordonner automatiquement.
     fn queue_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal(|ui| {
@@ -2470,10 +2934,20 @@ impl Gui {
             {
                 acts.cmd(format!("file auto {}", on_off(auto)));
             }
+            if ui
+                .add(pill("PLANIFIER…", self.plan_open, GOLD))
+                .on_hover_text("Une durée et une courbe d'énergie : Platine remplit la file pour la soirée")
+                .clicked()
+            {
+                self.plan_open = !self.plan_open;
+            }
             if !s.queue.is_empty() && ui.add(pill("VIDER", false, RED)).clicked() {
                 acts.op(|c, _| c.queue_clear());
             }
         });
+        if let Some(p) = &s.plan {
+            self.plan_strip(ui, p, acts);
+        }
         ui.add_space(2.0);
         if s.queue.is_empty() {
             ui.add_space(16.0);
@@ -3354,6 +3828,18 @@ impl Gui {
     }
 }
 
+/// La courbe d'énergie d'une soirée, dans un rectangle (1 en bas, 5 en haut).
+fn curve_line(p: &egui::Painter, rect: Rect, curve: crate::plan::Curve, color: Color32) {
+    let pts: Vec<Pos2> = (0..=48)
+        .map(|i| {
+            let x = i as f64 / 48.0;
+            let e = curve.at(x);
+            egui::pos2(rect.left() + x as f32 * rect.width(), rect.bottom() - (e - 1.0) / 4.0 * rect.height())
+        })
+        .collect();
+    p.add(egui::Shape::line(pts, Stroke::new(1.5, color)));
+}
+
 /// QR code dessiné (carré blanc, modules noirs), pour la page des demandes ou la playlist de la soirée.
 fn qr_code(ui: &mut Ui, text: &str, size: f32) {
     let Ok(code) = qrcode::QrCode::new(text.as_bytes()) else { return };
@@ -3605,7 +4091,14 @@ fn drop_into_queue(ui: &Ui, r: &egui::Response, at: usize, acts: &mut Acts) {
     }
 }
 
-/// Deck qui joue un set .dj : versions, scènes, pistes, erreur. Rend `true` si on clique « CODE ».
+/// Ce qu'on ouvre depuis un deck .dj.
+#[derive(Clone, Copy, PartialEq)]
+enum SetOpen {
+    Code,
+    Steps,
+}
+
+/// Deck qui joue un set .dj : versions, scènes, pistes, erreur. Rend la fenêtre à ouvrir ou fermer.
 #[allow(clippy::too_many_arguments)]
 fn set_deck(
     ui: &mut Ui,
@@ -3614,10 +4107,10 @@ fn set_deck(
     tracks: &[(String, bool)],
     (scenes, current): (&[String], Option<&str>),
     error: Option<&str>,
-    editing: bool,
+    (editing, stepping): (bool, bool),
     acts: &mut Acts,
-) -> bool {
-    let mut code = false;
+) -> Option<SetOpen> {
+    let mut open = None;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("version {} / {}", cursor + 1, versions.max(1))).color(DIM));
         if ui
@@ -3641,7 +4134,14 @@ fn set_deck(
             .on_hover_text("Modifier le code du set ici, vérifié pendant qu'on tape")
             .clicked()
         {
-            code = true;
+            open = Some(SetOpen::Code);
+        }
+        if ui
+            .add(pill("▦ PAS", stepping, GOLD))
+            .on_hover_text("Séquenceur 16 pas : clique pour poser ou enlever un coup")
+            .clicked()
+        {
+            open = Some(SetOpen::Steps);
         }
     });
     if let Some(e) = error {
@@ -3676,7 +4176,7 @@ fn set_deck(
             }
         }
     });
-    code
+    open
 }
 
 fn input_deck(ui: &mut Ui, follow: bool, level: f32, acts: &mut Acts) {
