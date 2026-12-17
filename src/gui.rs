@@ -2297,7 +2297,7 @@ impl Gui {
 
     fn library(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         // Le panneau garde sa hauteur d'un onglet à l'autre (sinon il se rétrécit au contenu).
-        ui.set_min_height(ui.available_height());
+        ui.set_min_height(ui.available_height().max(0.0));
         match self.tab {
             Tab::Tracks => self.tracks_tab(ui, s, acts),
             Tab::Spotify => self.spotify_tab(ui, s, acts),
@@ -2778,10 +2778,11 @@ impl Gui {
             self.spotify_login(ui);
             return;
         }
-        let h = ui.available_height();
+        // Jamais plus que la place restante : sinon le panneau grandit à chaque image.
+        let h = ui.available_height().max(0.0);
         ui.horizontal_top(|ui| {
             let w = (ui.available_width() - 300.0).max(300.0);
-            ui.allocate_ui(Vec2::new(w, h), |ui| {
+            ui.allocate_ui_with_layout(Vec2::new(w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
                 let lists = self.spot.lock().unwrap().lists.clone();
                 match lists {
                     None => {
