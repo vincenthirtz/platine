@@ -46,13 +46,18 @@ fn realtime_test() -> std::sync::RwLockWriteGuard<'static, ()> {
 }
 
 /// Sets de départ pour `platine new --style …` (le premier est celui par défaut).
-const STYLES: [(&str, &str); 6] = [
+const STYLES: [(&str, &str); 11] = [
     ("demarrage", include_str!("../sets/demarrage.dj")),
     ("techno", include_str!("../sets/techno.dj")),
     ("house", include_str!("../sets/house.dj")),
     ("dnb", include_str!("../sets/dnb.dj")),
     ("hiphop", include_str!("../sets/hiphop.dj")),
     ("ambient", include_str!("../sets/ambient.dj")),
+    ("garage", include_str!("../sets/garage.dj")),
+    ("trance", include_str!("../sets/trance.dj")),
+    ("afro", include_str!("../sets/afro.dj")),
+    ("lofi", include_str!("../sets/lofi.dj")),
+    ("minimal", include_str!("../sets/minimal.dj")),
 ];
 
 /// Samples de démo (fabriqués avec Platine, libres de droits), déposés par `new` et `tuto`.
@@ -250,7 +255,7 @@ const USAGE: &str = "\
 Platine — DJ live coding
 
   platine tuto [dossier]                tutoriel en 8 leçons (crée les fichiers et lance la 1re)
-  platine new <set.dj> [--style S]      crée un set de départ (styles : demarrage, techno, house, dnb, hiphop, ambient)
+  platine new <set.dj> [--style S]      crée un set de départ (styles : demarrage, techno, house, dnb, hiphop, ambient, garage, trance, afro, lofi, minimal)
   platine live <set.dj> [b.dj|morceau.mp3] [options] joue le set (et un 2e fichier ou un morceau sur le deck B)
       --rec <sortie.wav>                enregistre tout ce qui sort
       --device <n>                      choisit la sortie audio (voir `devices`)
@@ -558,4 +563,22 @@ fn write_wav(path: &Path, buf: &[f32], sr: u32, gain: f32) -> Result<String, Str
         20.0 * rms.max(1e-9).log10(),
         if clipped > 0 { format!(" · {clipped} échantillons saturés") } else { String::new() }
     ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sets_d_exemple_sans_erreur_ni_remarque() {
+        let (bank, _) = SampleBank::load(Path::new("sets/samples"));
+        let bank = Arc::new(bank);
+        for (name, src) in STYLES {
+            let set = lang::parse(src, bank.clone()).unwrap_or_else(|e| panic!("{name} : {e:?}"));
+            assert!(set.warnings.is_empty(), "{name} : {:?}", set.warnings);
+            assert!(set.tracks.len() >= 3, "{name} : trop peu de pistes");
+            // Hors set de départ, chaque style se joue en scènes.
+            assert!(name == "demarrage" || set.scenes.len() >= 3, "{name} : scènes attendues");
+        }
+    }
 }

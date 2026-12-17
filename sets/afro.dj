@@ -1,0 +1,40 @@
+// Afro house, 120 bpm : percussions en couches et en polymétrie, clave, marimba pentatonique.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
+bpm 120
+swing 0.12
+quant 4
+delaytime 0.75
+delayfb 0.4
+master 0.9
+
+kick   "bd*4"                                  gain 0.95 lpf 2500
+// Clave « son 3-2 » : cinq coups qui donnent la clé rythmique de tout le reste.
+clave  "cl ~ ~ cl ~ ~ cl ~ ~ ~ cl ~ cl ~ ~ ~"   gain 0.3 pan -0.3
+shak   "sh*16"                                 gain rand 0.08 0.28 pan 0.4
+// Congas : deux couches en polymétrie (6 pas contre 4, sur 16 doubles-croches).
+congas "{lt ~ mt ht ~ mt, ht ~ ~ lt}%16"       gain rand 0.25 0.45 pan sin -0.5 0.5 4 verb 0.15
+// Tom grave euclidien : 5 coups sur 16, décalés de 3.
+low    "lt(5,16,3)"                            gain 0.4 speed 0.8 dec 1.3
+bell   "cb(7,16,2)"                            gain 0.18 speed 1.2 pan 0.5 delay 0.2
+// Bâtons : 5 pas qui tournent contre la mesure.
+sticks "{rim ~ ~ rim ~}%16"                    gain 0.22 pan -0.5 hpf 600
+clap   "~ cp ~ cp" every 4 mute                gain 0.4 verb 0.35
+
+bass   sine "a1 ~ ~ a1 ~ ~ c2 ~ . ~ ~ e2 ~ <d2 g1> ~ ~ ~"
+       legato 0.7 att 0.01 rel 0.2 dist 0.1 duck kick 0.5 gain 0.8
+
+// Marimba (FM, rapport 4) : 9 notes de la gamme pentatonique sur 16 pas, en boucle décalée.
+marimba fm "{0 2 4 ~ 7 4 2 ~ 9}%16" scale pentamin root a4
+       ratio 4 index 1.5 dec 0.3 sus 0 rel 0.3 delay 0.35 verb 0.3 gain 0.25 pan sin 0.4 -0.4 6
+kalimba pluck "<a4'min7 d4'9>*2" arp updown degrade 0.3
+       delay 0.5 verb 0.5 gain 0.18 pan 0.3
+pad    supersaw "<a2'min7 d3'9 f2'maj7 e2'7>" slow 2 att 1.5 sus 0.8 rel 2
+       lpf sin 600 2000 16 chorus 0.5 verb 0.6 gain 0.15 duck kick 0.5
+// Appel vocal (le stab de démo, accordé) une mesure sur deux.
+vox    "<[~ ~ ~ ~ stab ~ ~ ~] ~>" speed <1.189 1.335>
+       delay 0.6 verb 0.6 hpf 400 gain 0.3
+
+scene intro  shak clave congas marimba pad
+scene groove kick clave shak congas low bell sticks bass marimba
+scene drop   kick clave shak congas low bell sticks clap bass marimba kalimba vox
+scene break  pad marimba kalimba clave vox

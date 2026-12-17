@@ -1,0 +1,31 @@
+// Minimal techno, 126 bpm : peu d'éléments, mais qui ne retombent jamais au même endroit.
+// En live : « scene debut », « scene groove », « scene profond ».
+bpm 126
+swing 0.08
+quant 8
+delaytime 0.75
+delayfb 0.55
+master 0.9
+
+kick   "bd*4"                                  gain 1.0
+// Clics en polymétrie : 7 pas contre 16, le motif fait le tour en 7 mesures.
+clicks "{rim ~ ~ rim ~ rim ~}%16"              gain 0.22 hpf 1000 pan sin -0.6 0.6 8
+// Charleys : trois variantes, une tirée au hasard à chaque mesure.
+hats   "[[~ hh]*4 | hh(7,16) | hh*8?0.3]"       gain 0.35 hpf 6000 pan 0.25 cut 1
+ticks  "{cl ~ ~}%16"                           gain 0.15 speed 1.5 pan -0.4
+bell   "cb(3,16,5)"                            gain 0.12 speed 1.5 delay 0.4 verb 0.3
+
+// Sub court, juste ce qu'il faut sous le kick.
+sub    sine "c1 ~ ~ c1 ~ c1 ~ ~"                lpf 200 dec 0.2 sus 0.3 legato 0.5 duck kick 0.4 gain 0.75
+// Blips FM : 5 notes sur 16 pas, ils se décalent à chaque mesure.
+blip   fm "{c4 ~ eb4 g4 ~}%16"                 ratio 2 index 3 dec 0.08 sus 0 rel 0.1
+       delay 0.4 verb 0.2 gain 0.2 pan sin -0.7 0.7 6 degrade 0.2
+// Accord « dub » : un coup, beaucoup d'écho, une mesure sur 8 à l'envers.
+dub    square "~ c3'min7 ~ ~" slow 2 every 8 rev
+       lpf sin 500 2500 16 res 0.3 dec 0.3 sus 0 rel 0.4 delay 0.7 verb 0.5 gain 0.2 duck kick 0.6
+// Grondement de fond, très lent.
+drone  saw "<c2 [c2,g2]>/4"                    lpf sin 120 400 32 att 3 sus 1 rel 4 verb 0.7 gain 0.12
+
+scene debut   kick clicks ticks sub drone
+scene groove  kick clicks hats ticks bell sub blip
+scene profond kick clicks hats sub blip dub drone

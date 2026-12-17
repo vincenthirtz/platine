@@ -1,0 +1,32 @@
+// Lo-fi hip-hop, 82 bpm : batterie poussiéreuse, accords jazz, basse qui marche, craquements de vinyle.
+// En live : « scene intro », « scene boucle », « scene solo », « scene fin ».
+bpm 82
+swing 0.3          // gros swing : la batterie « traîne »
+quant 4
+delaytime 0.5
+delayfb 0.35
+master 0.9
+
+// Batterie salie : moins de bits (crush), filtre fermé.
+kick  "bd ~ ~ bd? ~ ~ bd ~"                    gain 0.9 lpf 1500 crush 10
+snare "~ ~ sn ~ ~ ~ sn [~ sn?0.3]"             gain 0.55 lpf 4000 crush 8 verb 0.2
+hats  "hh*8"                                   gain rand 0.1 0.25 lpf 7000 coarse 2 pan 0.2
+// Craquements de vinyle : des charleys minuscules, aigus et très abîmés.
+dust  "hh*16?0.8"                              gain rand 0.02 0.06 hpf 8000 crush 4 speed 2 pan rand -0.8 0.8
+
+// Accords jazz (septièmes, neuvièmes) en coups euclidiens, son de vieux piano électrique.
+keys  fm "<f3'maj7 e3'min7 d3'min9 c3'maj9>(3,8,2)" ratio 1 index 1.5
+      att 0.01 dec 0.6 sus 0.4 rel 0.8 legato 0.9 lpf 1800 chorus 0.6 coarse 2 verb 0.3 gain 0.3
+// Basse qui marche : quatre notes de l'accord par mesure.
+bass  sine "<[f2 a2 c3 e2] [e2 g2 b2 d2] [d2 f2 a2 c3] [c2 e2 g2 b1]>"
+      legato 0.8 lpf 600 att 0.01 rel 0.2 gain 0.6
+// Mélodie pentatonique : des trous laissés au hasard, toujours les mêmes à chaque passage.
+melo  pluck "0 2 4 ~ 7 ~ 4 2 . ~ 9 7 ~ 4 ~ 2 ~" scale pentamaj root c5 degrade 0.4 every 4 rev
+      lpf 3500 delay 0.4 verb 0.4 gain 0.22 pan sin -0.4 0.4 8
+// Bande : le break de démo étiré sur 2 mesures, sans changer sa hauteur, comme sur une vieille cassette.
+tape  "brk" stretch 2 slow 2                   lpf 2000 hpf 150 crush 8 gain 0.25
+
+scene intro  keys dust tape
+scene boucle kick snare hats dust keys bass
+scene solo   kick snare hats dust keys bass melo
+scene fin    keys dust melo

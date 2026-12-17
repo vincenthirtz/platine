@@ -1,22 +1,43 @@
-// Deep house, 122 bpm.
+// Deep house, 122 bpm : groove qui swingue, accords de 9e, congas en polymétrie.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
 bpm 122
 swing 0.18
+quant 4
 delaytime 0.75
 delayfb 0.35
+master 0.9
 
-kick  "bd*4"                                gain 1.0
-clap  "~ cp ~ cp"                           gain 0.55 verb 0.35
-hats  "[~ hh]*4"                            gain 0.4 cut 1
-open  "[~ oh]*2" every 4 degrade 0.5        gain 0.25 dec 0.6 cut 1
-shak  "sh*16"                               gain rand 0.1 0.3 pan 0.4
-rim   "~ rim(3,8) ~"                        gain 0.35 pan -0.4 delay 0.3
+kick   "bd*4"                                gain 1.0
+clap   "~ cp ~ cp"                           gain 0.55 verb 0.35
+hats   "[~ hh]*4"                            gain 0.4 cut 1
+open   "[~ oh]*2" every 4 degrade 0.5        gain 0.25 dec 0.6 cut 1
+shak   "sh*16"                               gain rand 0.1 0.3 pan 0.4
+rim    "~ rim(3,8) ~"                        gain 0.35 pan -0.4 delay 0.3
+// Congas : deux couches qui suivent le pas de la première (5 pas contre 3).
+congas "{lt ~ mt mt ~, ht ~ ~}"  fast 2      gain rand 0.2 0.4 pan sin -0.5 0.5 4 verb 0.2
+// Le break de démo, haché au hasard : une mesure sur deux, l'une ou l'autre découpe.
+cuts   "[0 ~ 2 ~ 4 ~ 6 7 | 0 1 ~ 3 ~ 5 ~ 7]" sample brk slice 8 fit 1
+       hpf 600 gain 0.3 pan -0.2 cut 2
 
-bass  sine "<a1 a1 d2 e2>(5,8)"             dec 0.2 sus 0.4 rel 0.1 legato 0.6
-      dist 0.15 duck kick 0.75 gain 0.9
+bass   sine "<a1 a1 d2 e2>(5,8)"             dec 0.2 sus 0.4 rel 0.1 legato 0.6
+       dist 0.15 duck kick 0.75 gain 0.9
 
-keys  square "<[a3,c4,e4,g4] [d3,f3,a3,c4]>*2"
-      lpf 1400 res 0.3 att 0.01 dec 0.25 sus 0.3 rel 0.4 legato 0.3
-      delay 0.4 verb 0.35 gain 0.3 duck kick 0.5
+keys   square "<a3'min9 d3'min9 g3'9 c4'maj9>*2"
+       lpf 1400 res 0.3 att 0.01 dec 0.25 sus 0.3 rel 0.4 legato 0.3
+       delay 0.4 verb 0.35 gain 0.28 duck kick 0.5
+// Nappe : les mêmes accords tenus, le filtre respire sur 16 mesures.
+pad    supersaw "<a2'min9 d3'min9 g2'9 c3'maj9>" slow 2
+       att 1 sus 0.8 rel 2 lpf sin 500 2500 16 chorus 0.5 verb 0.5 gain 0.16 duck kick 0.6
+// Arpège en dorien, une mesure sur trois à l'envers.
+arp    pluck "<a3'min7 d4'min7 g3'7 c4'maj7>*4" arp updown every 3 rev
+       delay 0.45 verb 0.3 gain 0.22 pan sin 0.5 -0.5 8
+lead   pluck "~ 4 ~ [7 9] ~ 4 ~ 2" scale dorian root a4 every 4 degrade 0.4
+       delay 0.45 verb 0.25 gain 0.3 pan sin -0.5 0.5 8
+// Stab de démo, accordé : la hauteur change à chaque mesure.
+stab   "~ ~ ~ stab ~ ~ stab ~" speed <1 1 1.335 1.122>  dec 0.6
+       delay 0.5 verb 0.4 gain 0.35 hpf 300
 
-lead  pluck "~ 4 ~ [7 9] ~ 4 ~ 2" scale dorian root a4 every 3 rev
-      delay 0.45 verb 0.25 gain 0.35 pan sin -0.5 0.5 8
+scene intro  kick shak rim congas pad
+scene groove kick clap hats shak rim congas bass keys
+scene drop   kick clap hats open shak rim congas cuts bass keys arp lead stab
+scene break  pad arp lead congas stab

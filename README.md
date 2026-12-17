@@ -25,7 +25,7 @@ platine new monset.dj --style techno      # set de départ (+ samples de démo d
 platine monset.dj                         # joue + recharge à chaque Ctrl+S
 ```
 
-Styles de `new` : `demarrage`, `techno`, `house`, `dnb`, `hiphop`, `ambient`. Chaque set d'exemple est commenté.
+Styles de `new` : `demarrage`, `techno`, `house`, `dnb`, `hiphop`, `ambient`, `garage` (UK 2-step), `trance`, `afro` (afro house), `lofi` et `minimal`. Chaque set d'exemple est commenté et, sauf `demarrage`, se joue en scènes (`scene intro`, `scene drop`…, listées en tête du fichier).
 
 ### Tutoriel
 
@@ -826,7 +826,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.12.1.vsix --force
+code --install-extension platine-dj-0.13.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 

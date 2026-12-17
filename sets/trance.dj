@@ -1,0 +1,39 @@
+// Trance, 138 bpm en la mineur : basse sur les contretemps, accords hachés, arpège, grande montée.
+// En live : « scene intro », « scene break », « scene montee », « scene drop ».
+bpm 138
+quant 4
+delaytime 0.75
+delayfb 0.5
+master 0.88
+
+kick  "bd*4"                                   gain 1.05
+clap  "~ cp ~ cp"                              gain 0.45 verb 0.4
+open  "[~ oh]*4"                               gain 0.3 cut 1
+ride  "hh*16"                                  gain rand 0.1 0.25 hpf 5000 pan 0.3 cut 1
+// Roulement de montée : de plus en plus serré sur 4 mesures, de plus en plus fort.
+roll  "<sn*4 sn*8 sn*16 sn*32>"                gain <0.2 0.25 0.32 0.42> hpf 400 verb 0.3
+
+// La basse « rolling » : une note par contretemps, l'accord change chaque mesure.
+bass  saw "<[~ a1]*4 [~ f1]*4 [~ c2]*4 [~ g1]*4>"
+      lpf 700 env 0.3 dec 0.15 sus 0.2 legato 0.5 duck kick 0.7 gain 0.7
+
+// Accords « gate » : le même accord rejoué en doubles-croches, des coups retirés au hasard.
+gate  supersaw "<a3'min f3'maj c4'maj g3'maj>*16" degrade 0.3
+      legato 0.5 att 0.005 dec 0.1 sus 0.5 rel 0.05 lpf sin 800 5000 16
+      verb 0.3 delay 0.2 gain 0.14 duck kick 0.7
+// Arpège : chaque accord égrené en triolets, une mesure sur 8 deux fois plus vite.
+arp   pluck "<a4'min f4'maj c5'maj g4'maj>*4" arp up every 8 fast 2
+      delay 0.5 verb 0.4 gain 0.2 pan sin -0.6 0.6 4
+// Mélodie sur deux mesures, en degrés de la gamme.
+lead  supersaw "[0 ~ 2 4 . 7 ~ 4 ~ . 2 ~ 0 ~ . [4 2] ~ 0 ~]/2" scale minor root a4
+      detune 0.4 att 0.01 sus 0.7 rel 0.3 legato 0.8 delay 0.5 verb 0.5 gain 0.2
+pad   supersaw "<a2'min9 f2'maj7 c3'add9 g2'sus4>" att 2 sus 0.9 rel 3
+      lpf 2500 chorus 0.5 verb 0.7 gain 0.16
+// Montée : 16 notes de la gamme sur 8 mesures, le filtre s'ouvre en grand.
+rise  saw "[0..15]/8" scale minor root a3 legato 1
+      lpf saw 300 9000 8 hpf 250 verb 0.6 delay 0.4 gain 0.12
+
+scene intro  kick ride open bass pad
+scene break  pad arp lead
+scene montee roll rise arp pad bass gate
+scene drop   kick clap open ride bass gate arp lead pad

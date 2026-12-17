@@ -1,0 +1,38 @@
+// UK garage / 2-step, 132 bpm en fa mineur : le kick saute des temps, tout swingue fort.
+// En live : « scene intro », « scene drop », « scene break ».
+bpm 132
+swing 0.25         // le swing fait le style : les doubles-croches faibles arrivent en retard
+quant 4
+delaytime 0.75
+delayfb 0.35
+master 0.9
+
+// Le 2-step : pas de kick sur le 3e temps ; deux variantes tirées au hasard à chaque mesure.
+kick  "[bd ~ ~ ~ ~ ~ ~ ~ ~ ~ bd ~ ~ ~ ~ ~ | bd ~ ~ ~ ~ ~ ~ ~ ~ ~ bd ~ ~ ~ bd? ~]" gain 1.0
+// Caisse claire et clap superposés, sur 2 et 4.
+snare "~ [sn,cp] ~ [sn,cp]"                    gain 0.55 verb 0.25
+hats  "hh*16?0.25"                             gain rand 0.15 0.35 pan 0.3 cut 1
+open  "[~ ~ oh ~]*2"                           gain 0.2 cut 1 every 2 degrade 0.5
+rim   "~ ~ rim ~ ~ rim ~ ~ ~ ~ rim ~ ~ ~ ~ rim" gain 0.3 pan -0.4 delay 0.25
+shak  "sh*16"                                  gain rand 0.05 0.2 pan sin -0.5 0.5 4
+
+// Basse « sub » qui saute : notes courtes, filtre qui claque.
+bass  square "f1 ~ ~ f1 ~ ~ ab1 ~ . ~ ~ <c2 bb1> ~ <eb1 db2> ~ ~ ~"
+      lpf 420 env 0.4 dec 0.15 sus 0.3 legato 0.5 dist 0.2 duck kick 0.6 gain 0.65
+sub   sine "f1 ~ ~ f1 ~ ~ ab1 ~ . ~ ~ <c2 bb1> ~ <eb1 db2> ~ ~ ~" oct -1 legato 0.6 duck kick 0.5 gain 0.6
+
+// Orgue : accords de 9e en coups euclidiens (3 sur 8, décalés), chorus large.
+organ square "<f3'min9 db3'maj7 eb3'six c3'min7>(3,8,1)"
+      lpf 2200 att 0.005 dec 0.2 sus 0.4 rel 0.3 legato 0.4 chorus 0.6 verb 0.3 gain 0.22 duck kick 0.5
+pad   supersaw "<f3'min9 db3'maj7 eb3'six c3'min7>" att 0.8 sus 0.8 rel 1.5
+      lpf sin 600 2200 16 verb 0.5 gain 0.14 duck kick 0.6
+
+// Voix hachée (le stab de démo, accordé note par note) : l'élément typique du garage.
+vox   "~ stab ~ [stab stab] ~ ~ stab ~" speed <1.335 1.5 1.189 1.122>
+      dec 0.5 crush 10 delay 0.4 verb 0.3 hpf 300 gain 0.3 pan sin 0.4 -0.4 8
+lead  pluck "~ 7 ~ 4 . 5 ~ [4 2] ~ . 0 ~ ~ 2 . ~ ~ 4 ~" scale minor root f4 every 4 rev
+      delay 0.45 verb 0.3 gain 0.25
+
+scene intro kick shak rim pad organ
+scene drop  kick snare hats open rim shak bass sub organ vox lead
+scene break pad vox lead rim

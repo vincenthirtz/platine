@@ -1,21 +1,35 @@
 // Ambient / downtempo, 84 bpm : on laisse respirer. Peu de notes, beaucoup d'espace.
+// En live : « scene aube » (sans rythme), « scene nuit » (avec), « scene loin » (presque rien).
 bpm 84
+quant 8
 delaytime 0.75
 delayfb 0.6
+master 0.9
 
 // Accords tenus deux mesures, qui s'ouvrent et se referment lentement.
 pad   supersaw "<d3'min9 bb2'maj7 f3'add9 c3'sus4>" slow 2
       att 1.5 sus 0.9 rel 3 lpf sin 500 2500 16 chorus 0.7 verb 0.7 gain 0.3
+// Le même accord une octave plus bas, très doux, pour l'assise.
+low   tri "<d3'min9 bb2'maj7 f3'add9 c3'sus4>" slow 2 oct -1
+      att 2 sus 1 rel 4 lpf 600 verb 0.5 gain 0.15
 
 // Arpège clairsemé : « degrade » enlève des notes au hasard, toujours les mêmes à chaque passage.
 arp   pluck "<d4'min7 bb3'maj7 f4'maj c4'sus4>*2" arp updown degrade 0.35
       delay 0.6 verb 0.5 phaser 0.3 pan sin -0.7 0.7 6 gain 0.35
-
+// Verre : 5 notes en polymétrie sur 12 pas, elles ne retombent au même endroit que toutes les 5 mesures.
+glass fm "{0 4 7 9 11}%12" scale minor root d5 degrade 0.5
+      ratio 7 index 1 dec 0.8 sus 0 rel 1 delay 0.6 verb 0.8 gain 0.12 pan sin 0.6 -0.6 10
 bell  fm "~ ~ <a5 f5> ~ ~ ~ <d6 c6>? ~" ratio 3.5 index 2 dec 1.5
       delay 0.5 verb 0.6 gain 0.2
 
 kick  "bd ~ ~ ~ ~ ~ bd? ~"                      gain 0.6 lpf 900
 rim   "~ ~ rim ~ ~ ~ rim ~"                     gain 0.2 verb 0.4 pan -0.3
 shak  "sh*8?0.3"                                gain rand 0.05 0.15 pan 0.5
+// Texture : le break de démo étiré sur 4 mesures, sans changer sa hauteur, noyé dans la reverb.
+haze  "brk" stretch 4 slow 4                    lpf 1200 hpf 200 verb 0.9 gain 0.2 pan sin -0.4 0.4 16
 
 bass  sine "<d2 bb1 f1 c2>" legato 0.9 att 0.05 rel 0.8 gain 0.55
+
+scene aube pad low arp glass haze
+scene nuit pad low arp bell kick rim shak bass glass
+scene loin low glass haze

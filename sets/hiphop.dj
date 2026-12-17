@@ -1,20 +1,34 @@
 // Hip-hop / trap, 140 bpm en demi-tempo : 808 longue et accordée, charleys en rafales.
+// En live : « scene intro », « scene couplet », « scene refrain », « scene pont ».
 bpm 140
 swing 0.08
+quant 4
 delaytime 0.5
 delayfb 0.3
+master 0.9
 
 // La 808 joue des notes : « speed » l'accorde (1 = sol grave, 1.335 = do, 0.89 = fa).
 808   "808 ~ ~ ~ ~ ~ ~ 808 ~ ~ 808 ~ ~ ~ ~ ~"   speed <1 1 1.335 0.89> dec 1.2 gain 0.9 cut 2
+kick  "bd ~ ~ ~ ~ ~ ~ ~ ~ ~ bd ~ ~ ~ ~ ~"       gain 0.7 lpf 3000
 snare "~ ~ ~ ~ ~ ~ ~ ~ cp ~ ~ ~ ~ ~ ~ ~"        gain 0.7 verb 0.25
-// Charleys : doubles-croches, avec des triolets et des rafales de temps en temps.
-hats  "hh*8 . hh*8 . [hh hh hh]*2 hh*4 . hh*16" gain rand 0.2 0.4 pan 0.25 cut 1
+// Charleys : doubles-croches, triolets, et des rafales tirées au hasard à chaque mesure.
+hats  "hh*8 . hh*8 . [hh hh hh]*2 hh*4 . [hh*16 | hh*8 | [hh hh hh]*4]" gain rand 0.2 0.4 pan 0.25 cut 1
 open  "~ ~ ~ oh ~ ~ ~ ~" every 2 rev             gain 0.25 cut 1
+// Claves : 3 coups répartis sur 8, décalés de 2 (euclidien).
+perc  "cl(3,8,2)"                                gain 0.2 pan -0.5 delay 0.3
 
 keys  square "<a3'min7 f3'maj7 c4'maj g3'7>"   slow 2 lpf 1600 att 0.02 sus 0.5 rel 0.6
       chorus 0.5 crush 10 verb 0.3 gain 0.25 duck 808 0.5
+// Piano lo-fi : les mêmes accords en arpège, un peu sale (sous-échantillonné).
+piano pluck "<a3'min7 f3'maj7 c4'maj g3'7>*2" arp up degrade 0.25 coarse 2
+      lpf 2500 delay 0.3 verb 0.3 gain 0.2 pan 0.3
 lead  pluck "~ 4 ~ 2 . ~ 0 [2 4] ~" scale minor root a4 every 4 degrade 0.5
       delay 0.4 verb 0.2 gain 0.35
+// Voix de démo (le stab), pitchée : un appel / réponse sur deux mesures.
+vox   "<[~ ~ stab ~ ~ ~ ~ ~] [~ ~ ~ ~ stab ~ stab ~]>" speed <0.75 0.84>
+      crush 8 delay 0.5 verb 0.4 gain 0.3 hpf 400
 
-scene intro keys lead hats
-scene drop  808 snare hats open keys lead
+scene intro   keys piano
+scene couplet 808 kick snare hats perc keys
+scene refrain 808 kick snare hats open perc keys piano lead vox
+scene pont    keys piano vox open
