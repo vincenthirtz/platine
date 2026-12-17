@@ -27,9 +27,23 @@ use crate::samples::SampleBank;
 
 static LOG: OnceLock<Sender<String>> = OnceLock::new();
 
+thread_local! {
+    /// Messages gardés au lieu d'être dits (une transition rejouée à blanc, voir `dry_run`).
+    static HEARD: std::cell::RefCell<Option<Vec<String>>> = const { std::cell::RefCell::new(None) };
+}
+
 /// Affiche un message : dans le journal de l'interface si elle tourne, sinon sur la console.
 pub fn say(msg: impl Into<String>) {
     let msg = msg.into();
+    let Some(msg) = HEARD.with(|h| match h.borrow_mut().as_mut() {
+        Some(v) => {
+            v.push(msg);
+            None
+        }
+        None => Some(msg),
+    }) else {
+        return;
+    };
     match LOG.get() {
         Some(tx) => {
             let _ = tx.send(msg);
@@ -319,6 +333,20 @@ pub enum Then {
     Mashup { voc: Option<usize>, a: usize, b: usize },
     Transcribe { deck: usize, start: f64, bars: u32 },
     Capture(Capture),
+    /// Pont codé de `a` vers `b` sur `bars` mesures.
+    Bridge { a: usize, b: usize, bars: u32 },
+}
+
+/// Un pont codé en cours : ses decks (le code est sur `c`), les volumes à rendre si on l'annule,
+/// et la tranche du deck du code d'avant le pont (volume, côté du crossfader).
+#[derive(Clone, Copy, Debug)]
+pub struct BridgeRun {
+    pub a: usize,
+    pub b: usize,
+    pub c: usize,
+    pub va: f32,
+    pub vb: f32,
+    pub keep: (f32, u8),
 }
 
 /// Une action qui attend les stems de certains morceaux.
@@ -327,6 +355,9 @@ pub struct AfterStems {
     pub then: Then,
 }
 
+
+/// Une touche enfoncée : l'instant (en pas) et les notes qu'elle joue, avec leur pas dans la prise.
+type Held = (f64, Vec<(u8, Option<usize>)>);
 
 /// Le clavier MIDI : la piste où il joue, ce que joue une touche, l'enregistrement en cours.
 pub struct Keys {
@@ -337,8 +368,12 @@ pub struct Keys {
     /// Piste de batterie ou de samples : chaque touche joue ce son (et l'écrit sous ce nom).
     drum: Option<(lang::Value, String)>,
     pub rec: Option<KeyRec>,
-    /// Touches enfoncées : position (mesures du maître) et pas enregistré.
-    down: std::collections::HashMap<u8, (f64, Option<usize>)>,
+    /// Touches enfoncées : position (mesures du maître), et les notes qu'elles jouent (avec leur pas enregistré).
+    down: std::collections::HashMap<u8, Held>,
+    /// Harmonie : la touche seule, ramenée dans la gamme, ou l'accord du degré ; et la tonalité
+    /// imposée (sinon celle du morceau qui s'entend).
+    pub harm: crate::clavier::Harm,
+    pub harm_key: Option<crate::key::Key>,
 }
 
 /// Un enregistrement au clavier : la prise, la mesure du maître où la boucle commence, le motif
@@ -413,6 +448,21 @@ impl Recording {
 }
 
 /// Dossier par défaut des enregistrements : « Musique\Platine », sinon le dossier de Platine.
+/// Un WAV (entier ou flottant) en audio stéréo entrelacé.
+fn read_wav(path: &Path) -> Result<media::Audio, String> {
+    let mut r = hound::WavReader::open(path).map_err(|e| format!("{} : {e}", path.display()))?;
+    let spec = r.spec();
+    let mono: Vec<f32> = match spec.sample_format {
+        hound::SampleFormat::Float => r.samples::<f32>().filter_map(Result::ok).collect(),
+        hound::SampleFormat::Int => {
+            let k = 1.0 / (1u64 << (spec.bits_per_sample - 1)) as f32;
+            r.samples::<i32>().filter_map(Result::ok).map(|x| x as f32 * k).collect()
+        }
+    };
+    let data = if spec.channels == 1 { mono.iter().flat_map(|x| [*x, *x]).collect() } else { mono.chunks(spec.channels as usize).flat_map(|c| [c[0], c[1]]).collect() };
+    Ok(media::Audio { data, sr: spec.sample_rate as f32 })
+}
+
 fn rec_dir() -> PathBuf {
     std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -851,6 +901,10 @@ pub struct Control {
     pub fx: [(u8, f32, f32); DECKS],
     /// Transition en cours (de, vers, premier et dernier temps du maître).
     pub mixing: Option<(usize, usize, f64, f64)>,
+    /// Pont codé en cours (avec `mixing`).
+    pub bridge: Option<BridgeRun>,
+    /// Une répétition est en train d'être rendue.
+    pub rehearse_busy: Arc<AtomicBool>,
     /// Ce que la transition va changer sur la console, et quand (pour l'affichage).
     planned: Vec<(f64, Planned)>,
     /// Ce qu'une transition à effets (filtre, reverb) remet en place si on l'annule : deck, filtre, reverb du master.
@@ -1036,6 +1090,8 @@ impl Control {
             sr: 48000.0,
             fx: [(0, 0.125, 0.8); DECKS],
             mixing: None,
+            bridge: None,
+            rehearse_busy: Arc::new(AtomicBool::new(false)),
             mix_fx: None,
             jump_tempo: None,
             pilot: None,
@@ -3729,6 +3785,112 @@ impl Control {
     }
 
 
+    // ─── Répétition d'une transition ────────────────────────────────────────
+
+    /// Rejoue `f` à blanc : ce qu'elle envoie au moteur est gardé (rien ne joue), ce qu'elle dit
+    /// aussi, et la console revient exactement comme avant. Rend son résultat, les commandes, les messages.
+    fn dry_run<R>(&mut self, f: impl FnOnce(&mut Self) -> R) -> (R, Vec<Cmd>, Vec<String>) {
+        let (tx, rx) = mpsc::channel();
+        let real = std::mem::replace(&mut self.tx, Tx::new(tx));
+        let saved = (self.strips, self.xf, self.eq, self.filter, self.mfx, self.echo, self.echo_beats, self.mixing, self.mix_fx, self.jump_tempo, self.keylock, self.semis, self.bridge);
+        let (planned, waiting) = (self.planned.clone(), self.after_stems.len());
+        HEARD.with(|h| *h.borrow_mut() = Some(Vec::new()));
+        let r = f(self);
+        let heard = HEARD.with(|h| h.borrow_mut().take()).unwrap_or_default();
+        self.tx = real;
+        (self.strips, self.xf, self.eq, self.filter, self.mfx, self.echo, self.echo_beats, self.mixing, self.mix_fx, self.jump_tempo, self.keylock, self.semis, self.bridge) = saved;
+        self.planned = planned;
+        self.after_stems.truncate(waiting);
+        (r, rx.try_iter().collect(), heard)
+    }
+
+    /// Le script `.mix` d'une répétition : l'état d'ici (decks, console), puis la transition telle
+    /// qu'elle partirait maintenant, jusqu'à deux mesures après sa fin. Rend le script et sa durée.
+    pub fn rehearse_script(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, shared: &Shared) -> Option<(String, f64)> {
+        if self.mixing.is_some() {
+            say("  essai : une transition est déjà en cours — l'essai se fait avant");
+            return None;
+        }
+        let snap = self.script_snapshot(shared);
+        let ((ok, mixing), cmds, heard) = self.dry_run(|c| {
+            let ok = c.transition(kind, decks, bars, shared);
+            (ok, c.mixing)
+        });
+        for h in heard {
+            say(format!("  🎧 essai · {}", h.trim_start()));
+        }
+        if !ok {
+            return None;
+        }
+        let now = shared.pos_now() * 4.0;
+        let end = mixing.map_or(now + 16.0, |m| m.3);
+        let secs = ((end + 8.0 - now) * 60.0 / f64::from(shared.bpm().max(20.0))).clamp(4.0, 120.0);
+        let mut j = crate::mixcode::Journal::new(PathBuf::new());
+        for l in snap {
+            j.push_at_start(l);
+        }
+        for c in &cmds {
+            if let Some(l) = crate::mixcode::cmd_text(c) {
+                j.push_at_start(l);
+            }
+        }
+        let head = "// Répétition d'une transition par Platine : l'état de la console au moment de l'essai,\n\
+                    // puis la transition. `script rendu` le rejoue ; corrige une ligne pour essayer autre chose.\n\n";
+        let mut text = j.text(head, false);
+        text.push_str(&format!("{:<10}fin\n", crate::mixcode::time_text(secs)));
+        Some((text, secs))
+    }
+
+    /// `essai fondu b 16` : la transition, rendue hors-ligne depuis l'état d'ici, jouée dans le
+    /// casque (la salle n'entend rien) ; sans casque, écrite en WAV. Rien ne change sur la console.
+    pub fn rehearse(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, shared: &Shared) {
+        if self.rehearse_busy.load(Ordering::SeqCst) {
+            say("  essai : un rendu est déjà en cours");
+            return;
+        }
+        let Some((src, secs)) = self.rehearse_script(kind, decks, bars, shared) else { return };
+        let dir = media::data_dir().join("repetitions");
+        let (mix, wav) = (dir.join("essai.mix"), dir.join("essai.wav"));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&mix, &src)) {
+            say(format!("  ✗ essai : {} : {e}", mix.display()));
+            return;
+        }
+        self.last_script = Some(mix);
+        let sr = self.sr.round() as u32;
+        let tx = self.tx.inner.clone();
+        let headphones = self.cue_name.is_some();
+        let busy = self.rehearse_busy.clone();
+        busy.store(true, Ordering::SeqCst);
+        say(format!("  🎧 essai : rendu de {} de transition…", clock(secs)));
+        thread::spawn(move || {
+            let r = crate::mixcode::render(&src, &wav, sr, |_| {});
+            busy.store(false, Ordering::SeqCst);
+            let r = match r {
+                Ok(r) => r,
+                Err(e) => return say(format!("  ✗ essai : {e}")),
+            };
+            for m in r.missing {
+                say(format!("    ⚠ essai : {m}"));
+            }
+            if !headphones {
+                return say(format!("  🎧 essai rendu (pas de casque branché : `casque <sortie>`) → {}", wav.display()));
+            }
+            match read_wav(&wav) {
+                Ok(a) => {
+                    let _ = tx.send(Cmd::Rehearse(Some(Arc::new(a))));
+                    say(format!("  🎧 essai dans le casque ({}, la salle n'entend rien) — `essai stop` l'arrête, `script rendu` le refait après correction", clock(r.secs)));
+                }
+                Err(e) => say(format!("  ✗ essai : {e}")),
+            }
+        });
+    }
+
+    /// Arrête la répétition dans le casque.
+    pub fn rehearse_stop(&mut self) {
+        let _ = self.tx.send(Cmd::Rehearse(None));
+        say("  🎧 essai arrêté : le casque retrouve la pré-écoute");
+    }
+
     pub fn mix_cancel(&mut self) {
         let _ = self.tx.send(Cmd::AtClear);
         self.planned.clear();
@@ -3741,6 +3903,11 @@ impl Control {
                 self.deck_cmd(d, op);
             }
             self.deck_cmd(d, DeckOp::Echo { send: self.echo[d], fb: 0.45, beats: self.echo_beats[d] });
+        }
+        if let Some(r) = self.bridge.take() {
+            self.set_vol(r.a, r.va);
+            self.set_vol(r.b, r.vb);
+            say(format!("  pont codé annulé : le code continue sur {} (`eject {}` pour l'arrêter)", deck_letter(r.c), deck_letter(r.c).to_ascii_lowercase()));
         }
         if let Some((from, to, ..)) = self.mixing.take() {
             // On laisse les deux decks entendus, basses rétablies.
@@ -3782,6 +3949,14 @@ impl Control {
         {
             self.mix_fx = None;
             self.mixing = None;
+            if let Some(r) = self.bridge.take() {
+                // Le pont a fini son travail : son deck se libère et retrouve sa tranche.
+                if self.decks[r.c].is_some() {
+                    self.eject(r.c);
+                }
+                self.set_vol(r.c, r.keep.0);
+                self.set_assign(r.c, r.keep.1);
+            }
             say(format!("  ✓ transition finie : {} joue", deck_letter(to)));
         }
     }
@@ -3966,7 +4141,7 @@ impl Control {
     /// L'état de la console et des decks, en gestes : ce qu'il faut pour repartir d'ici.
     fn script_snapshot(&self, shared: &Shared) -> Vec<String> {
         use crate::mixcode::op_text;
-        let mut out = vec![format!("tempo {} 0", shared.bpm()), format!("position {}", shared.pos_now())];
+        let mut out = vec![format!("tempo {} 0", shared.bpm())];
         let on = |b: bool| if b { "on" } else { "off" };
         for d in 0..DECKS {
             let l = deck_letter(d).to_ascii_lowercase();
@@ -4024,6 +4199,8 @@ impl Control {
             }
         }
         out.push(format!("play {}", on(shared.running.load(Ordering::Relaxed))));
+        // Après `play` : le départ remet l'horloge du maître à zéro, les gestes datés (`à …`) en dépendent.
+        out.push(format!("position {}", shared.pos_now()));
         out
     }
 
@@ -4051,6 +4228,14 @@ impl Control {
                 say(format!("  ✗ mix en code : {e}"));
                 None
             }
+        }
+    }
+
+    /// Le script du mix : celui qui s'écrit (vrai), sinon le dernier fermé (ou la dernière répétition).
+    pub fn script_file(&self) -> Option<(PathBuf, bool)> {
+        match self.tx.journal.lock().ok()?.as_ref() {
+            Some(j) => Some((j.file.clone(), true)),
+            None => self.last_script.clone().map(|f| (f, false)),
         }
     }
 
@@ -4719,6 +4904,7 @@ impl Control {
                     Then::Mashup { voc, a, b } => self.mashup_go(voc, a, b, shared),
                     Then::Transcribe { deck, start, bars } => self.transcribe_go(deck, start, bars, shared),
                     Then::Capture(c) => self.capture_go(c, shared),
+                    Then::Bridge { a, b, bars } => self.bridge_go(a, b, bars, shared),
                 }
             } else {
                 self.after_stems.push(w);
@@ -5024,10 +5210,7 @@ impl Control {
         let name = m.name.clone();
         let first_bar = (start / 4.0).round() as i64 + 1;
         let src = crate::remix::to_dj(&t, &crate::remix::DjInfo { name: &name, deck: dl, first_bar, bpm: shared.bpm() as f64, rot });
-        let dir = (0..DECKS)
-            .find_map(|k| self.decks[k].as_ref().and_then(|f| f.path.parent().map(Path::to_path_buf)))
-            .or_else(|| std::env::current_dir().ok().map(|c| c.join("mes-sets")).filter(|p| p.is_dir()))
-            .unwrap_or_else(|| media::data_dir().join("sets"));
+        let dir = self.sets_dir();
         let file = dir.join(format!("{} (transcrit).dj", crate::remix::file_safe(&name)));
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, &src)) {
             say(format!("  ✗ transcription : {} : {e}", file.display()));
@@ -5060,6 +5243,174 @@ impl Control {
             },
             None => say(format!("  aucun deck libre : `load c \"{}\"`", file.display())),
         }
+    }
+
+    /// Le dossier où écrire les sets fabriqués (transcriptions, ponts) : celui d'un set chargé,
+    /// sinon `mes-sets` du dossier courant, sinon les données de Platine.
+    fn sets_dir(&self) -> PathBuf {
+        (0..DECKS)
+            .find_map(|k| self.decks[k].as_ref().and_then(|f| f.path.parent().map(Path::to_path_buf)))
+            .or_else(|| std::env::current_dir().ok().map(|c| c.join("mes-sets")).filter(|p| p.is_dir()))
+            .unwrap_or_else(|| media::data_dir().join("sets"))
+    }
+
+    /// Un deck libre pour le code d'un pont (ni A, ni B, ni l'entrée audio).
+    fn bridge_deck(&self, a: usize, b: usize) -> Option<usize> {
+        (0..DECKS).find(|&k| k != a && k != b && self.media[k].is_none() && self.decks[k].is_none() && self.input_deck != Some(k))
+    }
+
+    /// Vérifie qu'un pont de A vers B peut partir ; rend le deck du code.
+    fn bridge_ready(&self, a: usize, b: usize, shared: &Shared) -> Option<usize> {
+        let (al, bl) = (deck_letter(a), deck_letter(b));
+        if a == b {
+            say("  pont codé : deux decks différents (`pontcode a b 16`)");
+            return None;
+        }
+        self.track(a)?;
+        self.track(b)?;
+        if !shared.running.load(Ordering::Relaxed) || !shared.deck(a).playing {
+            say(format!("  pont codé : {al} doit jouer (c'est lui qu'on quitte)"));
+            return None;
+        }
+        if shared.deck(b).playing || shared.deck(b).waiting {
+            say(format!("  pont codé : {bl} joue déjà — le pont l'amène, mets-le en pause sur son point de départ"));
+            return None;
+        }
+        if self.mixing.is_some() {
+            say("  pont codé : une transition est déjà en cours (`mix cancel` pour l'arrêter)");
+            return None;
+        }
+        let c = self.bridge_deck(a, b);
+        if c.is_none() {
+            say("  pont codé : il faut un deck libre pour le code (`eject c`)");
+        }
+        c
+    }
+
+    /// `pontcode a b 16` : un set .dj écrit pour l'occasion fait le pont entre A et B. Il rejoue
+    /// la batterie, la basse et les accords de A pendant que A s'efface, puis ceux de B, qui entre
+    /// dessous ; un accord pivot (dominante de B) quand les tonalités ne vont pas ensemble.
+    /// Sans decks : du morceau entendu vers l'autre deck prêt. Les stems manquants sont lancés.
+    pub fn bridge(&mut self, a: Option<usize>, b: Option<usize>, bars: u32, shared: &Shared) {
+        let loaded = |d: usize| self.media[d].as_ref().is_some_and(|m| !m.loading);
+        let a = a.or_else(|| self.mix_target(shared).map(|(d, _)| d)).or_else(|| (0..DECKS).find(|&d| loaded(d) && shared.deck(d).playing));
+        let Some(a) = a else {
+            say("  pont codé : lance un morceau, charge le suivant sur un autre deck, puis `pontcode a b 16`");
+            return;
+        };
+        let Some(b) = b.or_else(|| self.other_deck(a, shared)) else {
+            say("  pont codé : il faut le morceau suivant sur un autre deck");
+            return;
+        };
+        let bars = (bars.clamp(4, 32) / 2) * 2;
+        if self.bridge_ready(a, b, shared).is_none() {
+            return;
+        }
+        if self.with_stems(&[a, b], Then::Bridge { a, b, bars }, shared) {
+            self.bridge_go(a, b, bars, shared);
+        }
+    }
+
+    fn bridge_go(&mut self, a: usize, b: usize, bars: u32, shared: &Shared) {
+        let Some(c) = self.bridge_ready(a, b, shared) else { return };
+        let (al, bl, cl) = (deck_letter(a), deck_letter(b), deck_letter(c));
+        let (Some(sa), Some(sb), Some(ma), Some(mb)) = (self.sound(a), self.sound(b), self.media[a].as_ref(), self.media[b].as_ref()) else { return };
+        let (Some(sta), Some(stb)) = (sa.stems.clone(), sb.stems.clone()) else { return };
+        // Départ : au moins une mesure devant, sur un « 1 », si possible au début d'une phrase de A.
+        let now = shared.pos_now() * 4.0;
+        let mut base = (now / 4.0).ceil() * 4.0;
+        if base - now < 4.0 {
+            base += 4.0;
+        }
+        let ca = ma.meta.beat_at(shared.deck(a).secs) - now;
+        let p = (0..4).map(|k| base + 4.0 * k as f64).find(|x| ((x + ca).round() as i64).rem_euclid(16) == 0).unwrap_or(base);
+        let q = p + bars as f64 * 2.0;
+        let end = p + bars as f64 * 4.0;
+        // Ce qu'on lit : A à partir du départ, B à partir de là où il partira (calé sur le « 1 »).
+        let mat = 4.min(bars / 2);
+        let mut ta = crate::remix::transcribe(&ma.meta, &sa.audio, &sta, p + ca, mat, ma.meta.tonality());
+        ta.transpose(self.semis[a]);
+        let vb = mb.meta.beat_at(shared.deck(b).secs);
+        let late = if (vb - vb.round()).abs() < 0.03 { (vb.round() - q).rem_euclid(4.0) } else { 0.0 };
+        let mut tb = crate::remix::transcribe(&mb.meta, &sb.audio, &stb, (vb - late).max(0.0), mat, mb.meta.tonality());
+        tb.transpose(self.semis[b]);
+        let (ka, kb) = (self.deck_key(a), self.deck_key(b));
+        let pivot = match (ka, kb) {
+            (Some(x), Some(y)) if !x.compatible(&y) => Some(y),
+            _ => None,
+        };
+        let t = crate::remix::bridge(&ta, &tb, bars, pivot);
+        let n = bars as i64 * 16;
+        let rot = (-((p * 4.0).round() as i64)).rem_euclid(n) as usize;
+        let pivot_name = pivot.map(|k| crate::remix::Chord { root: (k.tonic as i32 + 7).rem_euclid(12), kind: "7" }.name());
+        let (na, nb) = (ma.name.clone(), mb.name.clone());
+        let src = crate::remix::bridge_dj(&t, &crate::remix::BridgeInfo { from: (&na, al), to: (&nb, bl), bpm: shared.bpm() as f64, rot, pivot: pivot_name.clone() });
+        let short = |s: &str| crate::remix::file_safe(s).chars().take(30).collect::<String>().trim().to_string();
+        let dir = self.sets_dir();
+        let file = dir.join(format!("{} → {} (pont codé).dj", short(&na), short(&nb)));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, &src)) {
+            say(format!("  ✗ pont codé : {} : {e}", file.display()));
+            return;
+        }
+        // Le deck du code : muet, hors crossfader, puis chargé (il part calé sur le maître).
+        let keep = (self.strips[c].vol, self.strips[c].assign);
+        self.set_vol(c, 0.0);
+        self.set_assign(c, THRU);
+        if let Err(e) = self.load(c, &file) {
+            self.set_vol(c, keep.0);
+            self.set_assign(c, keep.1);
+            say(format!("  ✗ pont codé : {e}"));
+            return;
+        }
+        let (va, vbt, vc) = (self.strips[a].vol, self.strips[b].vol.max(0.5), 0.8f32);
+        let ramp = |me: &Self, d: usize, from: f64, to: f64, v0: f32, v1: f32| {
+            for k in 0..=8 {
+                let t = k as f32 / 8.0;
+                me.timed(from + (to - from) * k as f64 / 8.0, Timed::Deck(d, DeckOp::Vol(v0 + (v1 - v0) * t)));
+            }
+        };
+        // Le code monte sur deux mesures, A s'efface jusqu'à la moitié et s'arrête.
+        ramp(self, c, p, p + 8.0, 0.0, vc);
+        self.planned.push((p + 8.0, Planned::Vol(c, vc)));
+        ramp(self, a, p + ((q - p) / 2.0).min(8.0), q, va, 0.0);
+        self.planned.push((q, Planned::Vol(a, 0.0)));
+        self.plan_release(a, b, q, va);
+        let (sa_side, sb_side) = (self.strips[a].assign, self.strips[b].assign);
+        let opposite = matches!((sa_side, sb_side), (SIDE_A, SIDE_B) | (SIDE_B, SIDE_A));
+        if opposite {
+            // plan_release ne rend pas le volume quand le crossfader fait le travail : on le rend ici.
+            self.timed(q + 3.0, Timed::Deck(a, DeckOp::Vol(va)));
+            self.planned.push((q + 3.0, Planned::Vol(a, va)));
+            let to = if sb_side == SIDE_B { 1.0 } else { 0.0 };
+            self.timed(q - 0.01, Timed::Xfade { to, bars: 0.0 });
+            self.planned.push((q, Planned::Xf(to)));
+        }
+        // B entre à la moitié, sous le code, et monte sur deux mesures ; le code s'efface ensuite.
+        if !shared.deck(b).sync {
+            self.deck_cmd(b, DeckOp::Sync(true));
+        }
+        self.set_vol(b, 0.0);
+        self.plan_start(b, q, shared);
+        ramp(self, b, q, q + 8.0, 0.0, vbt);
+        self.planned.push((q + 8.0, Planned::Vol(b, vbt)));
+        ramp(self, c, q + ((end - q) / 2.0).min(8.0), end, vc, 0.0);
+        self.planned.push((end, Planned::Vol(c, 0.0)));
+        self.mixing = Some((a, b, p, end));
+        self.bridge = Some(BridgeRun { a, b, c, va, vb: vbt, keep });
+        say(format!(
+            "  🌉 pont codé {al} → {bl} sur {bars} mesures : le code part mesure {} sur {cl}, {bl} entre mesure {}{} — {}",
+            (p / 4.0) as i64 + 1,
+            (q / 4.0) as i64 + 1,
+            pivot.map(|k| {
+                let n = crate::remix::note_name(48 + (k.tonic as i32 + 7).rem_euclid(12));
+                let n = n.trim_end_matches(|c: char| c.is_ascii_digit());
+                let mut ch = n.chars();
+                let up = ch.next().map(|f| f.to_ascii_uppercase().to_string() + ch.as_str()).unwrap_or_default();
+                format!(", accord pivot {up}7 (dominante de {}) : les tonalités ne vont pas ensemble", k.name())
+            })
+            .unwrap_or_default(),
+            file.display()
+        ));
     }
 
     /// `edit a long` : un edit du morceau de A (intro et outro doublées, break coupé…) rendu en fond,
@@ -5141,6 +5492,11 @@ impl Control {
     /// `clavier a lead [saw]` : le clavier joue la piste `lead` du set de A (créée si elle
     /// n'existe pas, avec ce synthé) ; ouvre l'entrée MIDI s'il n'y en a qu'une.
     pub fn keys_arm(&mut self, d: usize, track: &str, synth: Option<&str>) {
+        self.keys_arm_with(d, track, synth, "att 0.005 dec 0.2 sus 0.6 rel 0.25 gain 0.45");
+    }
+
+    /// Arme le clavier sur une piste, créée au besoin avec ce synthé et ces réglages.
+    pub fn keys_arm_with(&mut self, d: usize, track: &str, synth: Option<&str>, params: &str) {
         let dl = deck_letter(d);
         let Some(path) = self.decks[d].as_ref().map(|f| f.path.clone()) else {
             say(format!("  clavier : pas de set .dj sur {dl} (`load {} monset.dj`, ou `platine new monset.dj`)", dl.to_ascii_lowercase()));
@@ -5155,14 +5511,15 @@ impl Control {
                 return;
             }
             let sep = if src.is_empty() || src.ends_with('\n') { "" } else { "\n" };
-            let new = format!("{src}{sep}\n// joué au clavier\n{track:<6} {w} \"~\"  att 0.005 dec 0.2 sus 0.6 rel 0.25 gain 0.45\n");
+            let new = format!("{src}{sep}\n// joué au clavier\n{track:<6} {w} \"~\"  {params}\n");
             if let Err(e) = self.save_set_src(d, &new) {
                 say(format!("  ✗ clavier : {e}"));
                 return;
             }
             say(format!("  + piste `{track}` ({w}) ajoutée au set de {dl}"));
         }
-        self.keys = Some(Keys { deck: d, track: track.clone(), slot: 0, drum: None, rec: None, down: Default::default() });
+        let (harm, harm_key) = self.keys.as_ref().map_or((Default::default(), None), |k| (k.harm, k.harm_key));
+        self.keys = Some(Keys { deck: d, track: track.clone(), slot: 0, drum: None, rec: None, down: Default::default(), harm, harm_key });
         if !self.keys_resolve() {
             self.keys = None;
             return;
@@ -5261,25 +5618,131 @@ impl Control {
     /// Une touche du clavier : la note s'entend tout de suite ; en enregistrement, elle s'écrit
     /// au pas le plus proche de la boucle, et sa longueur quand elle est relâchée.
     pub fn key_note(&mut self, key: u8, vel: f32, on: bool, shared: &Shared) {
-        let Some(k) = self.keys.as_mut() else { return };
-        let value = match &k.drum {
-            Some((v, _)) => *v,
-            None => lang::Value::Note(key as f32),
+        let Some(k) = self.keys.as_ref() else { return };
+        let outs = if !on || k.drum.is_some() || k.harm == crate::clavier::Harm::Libre {
+            vec![key]
+        } else {
+            crate::clavier::harmonize(key, k.harm, k.harm_key.or_else(|| self.harmony_key(shared)))
         };
-        let _ = self.tx.send(Cmd::Live { slot: k.slot, key, value: on.then_some(value), vel: vel.max(0.05) });
+        self.key_play(key, outs, vel, on, shared);
+    }
+
+    /// La tonalité sur laquelle le clavier joue juste : celle du morceau qui s'entend (transposé
+    /// comme il sonne), sinon d'un morceau chargé.
+    pub fn harmony_key(&self, shared: &Shared) -> Option<crate::key::Key> {
+        let heard = self.mix_target(shared).map(|(d, _)| d);
+        heard.into_iter().chain(0..DECKS).find_map(|d| self.deck_key(d))
+    }
+
+
+    /// `clavier gamme [Am]`, `clavier accords`, `clavier libre` : ce que joue une touche, et sur
+    /// quelle tonalité (sinon celle du morceau qui s'entend, suivie en direct).
+    pub fn keys_harm(&mut self, mode: crate::clavier::Harm, key: Option<&str>, shared: &Shared) {
+        let fixed = match key {
+            Some(s) => match crate::key::Key::parse(s) {
+                Some(k) => Some(k),
+                None => {
+                    say(format!("  clavier : tonalité « {s} » ? — Am, F#m, Bb, ou en Camelot (8A)"));
+                    return;
+                }
+            },
+            None => None,
+        };
+        let Some(k) = self.keys.as_mut() else {
+            say("  clavier : choisis d'abord la piste (`clavier a lead`)");
+            return;
+        };
+        k.harm = mode;
+        k.harm_key = fixed;
+        let on = match fixed.or_else(|| self.harmony_key(shared)) {
+            Some(t) if fixed.is_some() => format!("en {} ({})", t.name(), t.camelot()),
+            Some(t) => format!("sur le morceau qui s'entend, en ce moment {} ({})", t.name(), t.camelot()),
+            None => "dès qu'un morceau à la tonalité connue s'entendra".into(),
+        };
+        say(match mode {
+            crate::clavier::Harm::Libre => "  🎹 clavier libre : chaque touche joue sa note".to_string(),
+            crate::clavier::Harm::Gamme => format!("  🎹 clavier dans la gamme, {on} : une touche hors gamme joue la note voisine"),
+            crate::clavier::Harm::Accords => format!("  🎹 clavier en accords, {on} : chaque touche joue l'accord de son degré (trois sons, toujours justes)"),
+        });
+    }
+
+    /// Les accords des pads pour le deck `d` : sa tonalité entendue (sinon celle du clavier).
+    pub fn pad_chords(&self, d: usize, shared: &Shared) -> Option<(crate::key::Key, Vec<crate::clavier::PadChord>)> {
+        let k = self.deck_key(d).or_else(|| self.keys.as_ref().and_then(|k| k.harm_key)).or_else(|| self.harmony_key(shared))?;
+        Some((k, crate::clavier::pad_chords(&k)))
+    }
+
+    /// `accords a` : les accords qui sonnent juste sur le morceau de A.
+    pub fn chords_show(&self, d: usize, shared: &Shared) {
+        match self.pad_chords(d, shared) {
+            Some((k, list)) => {
+                let l: Vec<String> = list.iter().map(|(r, n, _)| format!("{r} {n}")).collect();
+                say(format!("  {} en {} ({}) : {}", deck_letter(d), k.name(), k.camelot(), l.join(" · ")));
+                say("  pads ACCORDS sous le deck pour les jouer · `clavier accords` : chaque touche du clavier joue celui de son degré");
+            }
+            None => say(format!("  {} : tonalité inconnue", deck_letter(d))),
+        }
+    }
+
+    /// Pad d'accord `i` (0 … 7) du deck `d`, enfoncé ou relâché : l'accord sur la piste du clavier
+    /// (créée au besoin, `accords` en supersaw, dans le premier set .dj chargé).
+    pub fn keys_chord(&mut self, d: usize, i: usize, on: bool, shared: &Shared) {
+        if on && self.keys.is_none() {
+            let Some(set) = (0..DECKS).find(|&k| self.decks[k].is_some()) else {
+                say("  accords : il faut un set .dj chargé (les accords jouent sur une de ses pistes) — `platine new monset.dj`, puis `load c monset.dj`");
+                return;
+            };
+            self.keys_arm_with(set, "accords", Some("supersaw"), "att 0.02 dec 0.3 sus 0.7 rel 0.5 lpf 3000 chorus 0.3 gain 0.16");
+            if self.keys.is_none() {
+                return;
+            }
+        }
+        let id = 120 + i.min(7) as u8;
+        let outs = match (on, self.pad_chords(d, shared)) {
+            (true, Some((_, list))) => list.get(i).map(|c| c.2.iter().filter_map(|m| u8::try_from(*m).ok()).collect()).unwrap_or_default(),
+            (true, None) => {
+                say(format!("  accords : la tonalité de {} n'est pas connue", deck_letter(d)));
+                return;
+            }
+            _ => Vec::new(),
+        };
+        self.key_play(id, outs, 0.8, on, shared);
+    }
+    /// Joue (ou relâche) les notes `outs` d'une touche `key` sur la piste armée, et les enregistre.
+    /// Au relâchement, ce sont les notes que la touche a lancées qui s'arrêtent.
+    fn key_play(&mut self, key: u8, outs: Vec<u8>, vel: f32, on: bool, shared: &Shared) {
+        let Some(k) = self.keys.as_mut() else { return };
         let pos = shared.pos_now();
         if on {
-            let step = k.rec.as_mut().filter(|r| pos >= r.start - 1.0 / 32.0).map(|r| {
-                let s = r.take.push(crate::clavier::step_at(pos, r.start, r.take.bars), key as i32);
-                r.dirty = true;
-                s
-            });
-            k.down.insert(key, (pos, step));
-        } else if let Some((p0, step)) = k.down.remove(&key)
-            && let (Some(s), Some(r)) = (step, k.rec.as_mut())
-        {
-            r.take.set_len(s, key as i32, crate::clavier::len_between(p0, pos));
-            r.dirty = true;
+            // Une touche rejouée sans avoir été relâchée : ses anciennes notes s'arrêtent d'abord.
+            if let Some((_, old)) = k.down.remove(&key) {
+                for (o, _) in old {
+                    let _ = self.tx.send(Cmd::Live { slot: k.slot, key: o, value: None, vel: 0.0 });
+                }
+            }
+            let mut played = Vec::new();
+            for o in outs {
+                let value = match &k.drum {
+                    Some((v, _)) => *v,
+                    None => lang::Value::Note(o as f32),
+                };
+                let _ = self.tx.send(Cmd::Live { slot: k.slot, key: o, value: Some(value), vel: vel.max(0.05) });
+                let step = k.rec.as_mut().filter(|r| pos >= r.start - 1.0 / 32.0).map(|r| {
+                    let s = r.take.push(crate::clavier::step_at(pos, r.start, r.take.bars), o as i32);
+                    r.dirty = true;
+                    s
+                });
+                played.push((o, step));
+            }
+            k.down.insert(key, (pos, played));
+        } else if let Some((p0, played)) = k.down.remove(&key) {
+            for (o, step) in played {
+                let _ = self.tx.send(Cmd::Live { slot: k.slot, key: o, value: None, vel: 0.0 });
+                if let (Some(s), Some(r)) = (step, k.rec.as_mut()) {
+                    r.take.set_len(s, o as i32, crate::clavier::len_between(p0, pos));
+                    r.dirty = true;
+                }
+            }
         }
     }
 
@@ -5407,7 +5870,12 @@ impl Control {
         match &self.keys {
             Some(k) => {
                 let rec = k.rec.as_ref().map(|r| format!(" · ● boucle de {} mesure(s), {} note(s)", r.take.bars, r.take.notes())).unwrap_or_default();
-                say(format!("  🎹 clavier → `{}` du deck {}{rec}", k.track, deck_letter(k.deck)));
+                let harm = match (k.harm, k.harm_key) {
+                    (crate::clavier::Harm::Libre, _) => String::new(),
+                    (h, Some(t)) => format!(" · {} en {}", h.label(), t.name()),
+                    (h, None) => format!(" · {} sur le morceau", h.label()),
+                };
+                say(format!("  🎹 clavier → `{}` du deck {}{harm}{rec}", k.track, deck_letter(k.deck)));
             }
             None => say("  clavier : off — `clavier a lead [saw]` le fait jouer la piste `lead` du set de A (créée au besoin)"),
         }
@@ -6510,9 +6978,12 @@ Morceaux
   capture a [4] [voix] [pad 5|set]  la phrase en cours de A (ou un seul stem), prise dans le fichier : boucle calée sur un pad, ou sample + piste du set .dj
   mashup [a b] | mashup ? | off la voix de A sur l'instru de B (tempo, tonalité, phrase calés) | idées dans la bibliothèque | retour
   transcris a [4]          batterie, basse, accords, mélodie et chant de la phrase en cours, en set .dj calé sur le morceau, chargé sur un deck libre
+  essai [fondu] [a b] [16]  répète la transition dans le casque (rendue depuis l'état d'ici, la salle n'entend rien) | essai stop
+  pontcode a b [16]        pont codé : un set .dj rejoue la batterie, la basse et les accords de A puis de B pendant que A part et que B entre (accord pivot si les tonalités se heurtent)
   edit a [long|court|intro x2|break 0|3 16]  edit DJ du morceau (sections : `edit a`), en FLAC dans « Edits Platine », même grille, chargé sur A s'il ne joue pas
   clavier a lead [saw]     ton clavier MIDI joue la piste `lead` du set de A (créée au besoin) ; les touches libres du contrôleur aussi
   clavier rec [4] | rec off | efface  boucle de 4 mesures : ce que tu joues est quantifié et écrit dans le set à chaque tour | fin | prise effacée
+  clavier gamme [Am] | accords | libre  le clavier joue juste : notes ramenées dans la gamme du morceau, ou un accord par touche | accords a : ceux du morceau de A
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
   script on [f.mix] | off  le mix devient du code : chaque geste noté à la ms (démarre aussi avec `rec on`) | script : état
   script rendu [f.mix]     rejoue le script corrigé hors-ligne en WAV 24 bits (`platine script f.mix` en ligne de commande)
@@ -7019,6 +7490,24 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
                 c.transition(kind, pair, nums.first().copied(), shared);
             }
         }
+        ["essai" | "repete" | "répète" | "rehearse", "stop" | "off" | "fin"] => c.rehearse_stop(),
+        ["essai" | "repete" | "répète" | "rehearse", rest @ ..] => {
+            let kind = rest.first().filter(|w| deck_of(w).is_none() && w.parse::<f32>().is_err()).copied();
+            let rest = if kind.is_some() { &rest[1..] } else { rest };
+            let decks: Vec<usize> = rest.iter().filter_map(|w| deck_of(w)).collect();
+            let nums: Vec<f32> = rest.iter().filter_map(|w| w.parse::<f32>().ok()).collect();
+            if decks.len() > 2 || nums.len() > 1 || decks.len() + nums.len() != rest.len() {
+                say(format!("  usage : essai [{}] [D] [D] [mesures] | essai stop — la transition rendue dans le casque, la salle n'entend rien", TRANSITIONS.join("|")));
+            } else {
+                let pair = match decks[..] {
+                    [] => (None, None),
+                    [to] => (None, Some(to)),
+                    [from, to] => (Some(from), Some(to)),
+                    _ => unreachable!(),
+                };
+                c.rehearse(kind.unwrap_or("auto"), pair, nums.first().copied(), shared);
+            }
+        }
         ["ecran" | "écran" | "screen", rest @ ..] => {
             c.screen = match rest {
                 ["on"] => true,
@@ -7328,10 +7817,24 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
         ["clavier" | "keys" | "keyboard", "rec", "off" | "stop" | "fin"] => c.keys_rec_off(),
         ["clavier" | "keys" | "keyboard", "rec", n] if n.parse::<u32>().is_ok_and(|n| (1..=16).contains(&n)) => c.keys_rec(n.parse().unwrap_or(4), shared),
         ["clavier" | "keys" | "keyboard", "efface" | "clear" | "annule"] => c.keys_clear(),
+        ["clavier" | "keys" | "keyboard", "libre" | "free"] => c.keys_harm(crate::clavier::Harm::Libre, None, shared),
+        ["clavier" | "keys" | "keyboard", "gamme" | "scale", k @ ..] if k.len() <= 1 => c.keys_harm(crate::clavier::Harm::Gamme, k.first().copied(), shared),
+        ["clavier" | "keys" | "keyboard", "accords" | "chords", k @ ..] if k.len() <= 1 => c.keys_harm(crate::clavier::Harm::Accords, k.first().copied(), shared),
         ["clavier" | "keys" | "keyboard", w, track, rest @ ..] if deck_of(w).is_some() && rest.len() <= 1 => c.keys_arm(deck_of(w).unwrap_or(0), track, rest.first().copied()),
-        ["clavier" | "keys" | "keyboard", ..] => say("  usage : clavier a lead [saw] | clavier rec [4] | clavier rec off | clavier efface | clavier port N | clavier off"),
+        ["clavier" | "keys" | "keyboard", ..] => say("  usage : clavier a lead [saw] | clavier rec [4] | clavier rec off | clavier efface | clavier port N | clavier off | clavier gamme [Am] | clavier accords | clavier libre"),
+        ["accords" | "chords", w] if deck_of(w).is_some() => c.chords_show(deck_of(w).unwrap_or(0), shared),
+        ["accords" | "chords", ..] => say("  usage : accords a (les accords justes sur le morceau de A)"),
         ["edit", w, rest @ ..] if deck_of(w).is_some() => c.edit_track(deck_of(w).unwrap_or(0), rest, shared),
         ["edit", ..] => say("  usage : edit a (ses sections) | edit a long | edit a court | edit a intro x2 | edit a break 0 | edit a 3 16 | edit a 1-16 1-16 17-96"),
+        ["pontcode" | "pont-code" | "passerelle" | "bridge", rest @ ..] if rest.len() <= 3 => {
+            let decks: Vec<usize> = rest.iter().filter_map(|w| deck_of(w)).collect();
+            let nums: Vec<u32> = rest.iter().filter_map(|w| w.parse::<u32>().ok()).collect();
+            if decks.len() + nums.len() != rest.len() || decks.len() > 2 || nums.len() > 1 {
+                say("  usage : pontcode [a b] [16] — un set .dj écrit pour passer de A à B (batterie, basse, accords des deux)");
+            } else {
+                c.bridge(decks.first().copied(), decks.get(1).copied(), nums.first().copied().unwrap_or(16), shared);
+            }
+        }
         ["transcris" | "transcrire" | "transcribe", w, rest @ ..] if rest.len() <= 1 => match (deck_of(w), rest.first().map_or(Some(4), |n| n.parse::<u32>().ok())) {
             (Some(d), Some(b)) => c.transcribe(d, b, shared),
             _ => say("  usage : transcris a [4] — batterie, basse, accords, mélodie et chant de la phrase en cours écrits en set .dj"),
@@ -7581,10 +8084,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 110] = [
+            const CMDS: [&str; 113] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -9012,6 +9515,45 @@ mod tests {
         assert_eq!((c.strips[0].eq[0], c.strips[1].eq[0]), (1.0, 1.0));
     }
 
+    /// Répéter une transition : elle est rejouée à blanc (rien n'est envoyé au moteur, la console
+    /// ne bouge pas), puis écrite en script `.mix` depuis l'état d'ici, prêt à rendre.
+    #[test]
+    fn repeter_la_transition() {
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let track = |n: &str| Some(TrackDeck { path: format!("{n}.mp3").into(), name: n.into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
+        let mut c = ctl.lock().unwrap();
+        c.media[0] = track("a");
+        c.media[1] = track("b");
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        sh.test_pos(2.9);
+        c.set_vol(0, 0.7);
+        c.set_vol(1, 0.6);
+        let _ = rx.try_iter().count();
+        let strips = c.strips;
+        let (src, secs) = c.rehearse_script("filtre", (Some(0), Some(1)), Some(4.0), &sh).expect("la transition est possible");
+        assert_eq!(rx.try_iter().count(), 0, "rien n'est parti au moteur");
+        assert!(c.mixing.is_none() && c.planned.is_empty(), "aucune transition en cours");
+        assert!(c.strips.iter().zip(&strips).all(|(a, b)| a.vol == b.vol && a.eq == b.eq && a.filter == b.filter && a.assign == b.assign), "la console n'a pas bougé");
+        assert!(src.contains("charge a \"a.mp3\"") && src.contains("charge b \"b.mp3\""), "{src}");
+        assert!(src.find("play on").unwrap() < src.find("position 2.9").unwrap(), "repart d'ici, après le départ (qui remet l'horloge à zéro) : {src}");
+        assert!(src.contains("à 16 "), "la transition part à la mesure 5 (temps 16) : {src}");
+        assert!(src.trim_end().ends_with("fin"), "{src}");
+        // Mesure 3 presque finie → départ temps 16, 4 mesures (fin temps 32), +2 mesures : 32 + 8 - 11,6 temps à 120 bpm.
+        assert!((secs - (40.0 - 11.6) * 0.5).abs() < 0.2, "{secs}");
+        assert!(crate::mixcode::parse(&src).is_ok(), "le script se relit");
+        // Une transition impossible (pas de deck B prêt) : rien.
+        c.media[1] = None;
+        assert!(c.rehearse_script("fondu", (Some(0), Some(1)), None, &sh).is_none());
+        assert!(c.mixing.is_none());
+        // La vraie transition marche toujours ensuite.
+        c.media[1] = track("b");
+        assert!(c.transition("filtre", (Some(0), Some(1)), Some(4.0), &sh));
+        assert!(c.mixing.is_some());
+    }
+
     #[test]
     fn transitions_en_un_geste() {
         let (tx, rx) = mpsc::channel();
@@ -9220,6 +9762,38 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// Harmonie au clavier : une touche hors gamme joue la voisine, une touche en mode accords
+    /// joue son accord (et le relâchement arrête ces trois notes), un pad d'accord crée sa piste.
+    #[test]
+    fn clavier_joue_juste() {
+        let dir = std::env::temp_dir().join(format!("platine-harm-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let set = dir.join("jam.dj");
+        std::fs::write(&set, "bpm 120\nkick \"bd*4\"\n").unwrap();
+        c.load(0, &set).unwrap();
+        // Pad d'accord sans tonalité connue : la piste est créée, rien ne joue.
+        c.keys_chord(0, 0, true, &sh);
+        assert!(std::fs::read_to_string(&set).unwrap().contains("accords supersaw \"~\""));
+        let _ = rx.try_iter().count();
+        let live = |rx: &mpsc::Receiver<Cmd>| rx.try_iter().filter_map(|m| if let Cmd::Live { key, value, .. } = m { Some((key, value.is_some())) } else { None }).collect::<Vec<_>>();
+        c.keys_harm(crate::clavier::Harm::Gamme, Some("Am"), &sh);
+        c.key_note(61, 0.9, true, &sh);
+        c.key_note(61, 0.0, false, &sh);
+        assert_eq!(live(&rx), [(62, true), (62, false)], "do# → ré en la mineur");
+        c.keys_harm(crate::clavier::Harm::Accords, Some("Am"), &sh);
+        c.key_note(60, 0.9, true, &sh);
+        c.key_note(60, 0.0, false, &sh);
+        assert_eq!(live(&rx), [(60, true), (64, true), (67, true), (60, false), (64, false), (67, false)], "do majeur");
+        c.keys_chord(0, 0, true, &sh);
+        c.keys_chord(0, 0, false, &sh);
+        assert_eq!(live(&rx), [(45, true), (48, true), (52, true), (45, false), (48, false), (52, false)], "la mineur, pad i");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Clavier : armer une piste (créée), enregistrer une boucle de 2 mesures, jouer des notes à
     /// des positions connues ; à la fin du tour la prise est écrite dans le set. Sans clavier MIDI
     /// (les notes arrivent par `key_note`), dans un dossier temporaire.
@@ -9275,6 +9849,84 @@ mod tests {
         assert!(matches!(rx.try_iter().next(), Some(Cmd::Live { slot: 0, value: Some(lang::Value::Drum(crate::voice::Drum::Bd)), .. })));
         c.keys_off();
         assert!(c.keys.is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Pont codé : de A (qui joue) vers B (en pause), écrit à côté du set chargé, joué sur le deck
+    /// libre, muet au départ et hors crossfader ; accord pivot quand les tonalités se heurtent ;
+    /// annulation. Tout dans un dossier temporaire (rien de l'utilisateur).
+    #[test]
+    fn pont_code_entre_deux_morceaux() {
+        let dir = std::env::temp_dir().join(format!("platine-pont-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let mut c = ctl.lock().unwrap();
+        // 32 mesures à 120 bpm, 8 kHz, un kick à chaque temps ; A en 8A (la mineur), B en 3A (si bémol mineur).
+        let (sr, frames) = (8000.0f32, 64 * 8000usize);
+        let kick: Vec<i16> = (0..frames).flat_map(|f| {
+            let k = f % 4000;
+            let x = if k < 1600 { 0.8 * (-(k as f32) / 400.0).exp() * (std::f32::consts::TAU * 55.0 * k as f32 / sr).sin() } else { 0.0 };
+            [(x * 32767.0) as i16; 2]
+        }).collect();
+        for (d, name, key) in [(0usize, "a", "8A"), (1, "b", "3A")] {
+            let path = dir.join(format!("{name}.wav"));
+            let meta = media::Meta { bpm: 120.0, key: Some(key.into()), ..Default::default() };
+            c.media[d] = Some(TrackDeck { path: path.clone(), name: name.into(), meta, secs: 64.0, loading: false, wave: None, parts: None });
+            let stems = media::Stems { data: [vec![0; frames * 2], kick.clone(), vec![0; frames * 2]] };
+            c.sound[d] = Some(Sound { path, audio: Arc::new(media::Audio { data: vec![0.0; frames * 2], sr }), stems: Some(Arc::new(stems)) });
+        }
+        let set = dir.join("set.dj");
+        std::fs::write(&set, "bpm 120\nkick \"bd*4\"\n").unwrap();
+        c.load(2, &set).unwrap();
+        // Rien à faire sans deck libre pour le code, ni quand B joue déjà.
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_deck(0, 120.0, true, true);
+        sh.test_stems(0, [1.0; 4]);
+        sh.test_stems(1, [1.0; 4]);
+        sh.test_secs(0, 9.0);
+        sh.test_pos(4.5);
+        c.set_vol(0, 0.9);
+        let _ = rx.try_iter().count();
+        c.bridge(Some(0), Some(1), 8, &sh);
+        assert!(c.mixing.is_some(), "le pont part");
+        let file = dir.join("a → b (pont codé).dj");
+        let src = std::fs::read_to_string(&file).unwrap();
+        assert!(src.starts_with("// Pont codé par Platine : « a » (deck A) → « b » (deck B), 8 mesures."), "{src}");
+        assert!(src.contains("accord pivot f3'7"), "8A et 3A se heurtent : dominante de si bémol (fa 7) — {src}");
+        assert!(src.contains("bpm 120.00"));
+        assert!(src.contains("kick ") && src.contains("bd"), "{src}");
+        assert!(src.contains("bass   saw \"") && src.contains("f2"), "la basse sur la fondamentale du pivot : {src}");
+        assert!(src.contains("f3'7"), "l'accord pivot dans la piste d'accords : {src}");
+        let f = c.decks[3].as_ref().expect("le pont sur le deck libre (D)");
+        assert_eq!(f.path, std::fs::canonicalize(&file).unwrap());
+        assert!(f.error.is_none(), "{:?}", f.error);
+        assert_eq!(c.strips[3].assign, THRU, "le code ne dépend pas du crossfader");
+        // Départ : A est au temps 18, le premier « 1 » de phrase à au moins une mesure est le temps 32.
+        let (a, b, p, end) = c.mixing.unwrap();
+        assert_eq!((a, b, p, end), (0, 1, 32.0, 64.0));
+        let all: Vec<Cmd> = rx.try_iter().collect();
+        let vols = |d: usize| all.iter().filter_map(|m| if let Cmd::At { beat, what: Timed::Deck(k, DeckOp::Vol(v)) } = m { (*k == d).then_some((*beat, *v)) } else { None }).collect::<Vec<_>>();
+        assert!(vols(3).contains(&(32.0, 0.0)) && vols(3).contains(&(40.0, 0.8)), "le code monte sur deux mesures : {:?}", vols(3));
+        assert!(vols(3).contains(&(64.0, 0.0)), "puis s'efface à la fin : {:?}", vols(3));
+        assert!(vols(0).contains(&(48.0, 0.0)), "A s'efface jusqu'à la moitié : {:?}", vols(0));
+        assert!(vols(1).contains(&(48.0, 0.0)) && vols(1).iter().any(|(t, v)| *t == 56.0 && *v > 0.4), "B entre à la moitié : {:?}", vols(1));
+        assert!(all.iter().any(|m| matches!(m, Cmd::At { beat, what: Timed::Deck(1, DeckOp::Toggle) } if *beat == 47.5)), "B lancé pile à la moitié");
+        assert!(all.iter().any(|m| matches!(m, Cmd::At { beat, what: Timed::Deck(0, DeckOp::Pause) } if *beat == 48.0)), "A s'arrête à la moitié");
+        assert!(all.iter().filter(|m| matches!(m, Cmd::At { .. })).count() <= crate::engine::AT_MAX);
+        // Un deuxième pont pendant le premier : refusé.
+        c.bridge(Some(0), Some(1), 8, &sh);
+        assert_eq!(c.mixing.map(|m| m.2), Some(32.0));
+        // Annulé : A et B retrouvent leur volume, le code continue (on le dit).
+        let _ = rx.try_iter().count();
+        c.mix_cancel();
+        assert!(c.bridge.is_none() && c.mixing.is_none());
+        let back: Vec<Cmd> = rx.try_iter().collect();
+        assert!(back.iter().any(|m| matches!(m, Cmd::Deck { deck: 0, op: DeckOp::Vol(v) } if (*v - 0.9).abs() < 1e-6)));
+        assert!(back.iter().any(|m| matches!(m, Cmd::Deck { deck: 1, op: DeckOp::Vol(v) } if *v >= 0.5)));
+        drop(c);
         let _ = std::fs::remove_dir_all(&dir);
     }
 

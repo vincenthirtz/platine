@@ -193,7 +193,7 @@ struct DeckSnap {
 }
 
 /// Clavier armé : deck, piste, et l'enregistrement en cours (mesures, notes).
-type KeysPill = (usize, String, Option<(u32, usize)>);
+type KeysPill = (usize, String, Option<(u32, usize)>, crate::clavier::Harm);
 
 struct Snap {
     decks: Vec<DeckSnap>,
@@ -222,6 +222,10 @@ struct Snap {
     code: Vec<crate::vj::CodeDeck>,
     /// Mashup en cours (voix, instru).
     mashup: Option<(usize, usize)>,
+    /// Répétition : rendu en cours, ou avancée dans le casque (‰).
+    rehearse: (bool, Option<u32>),
+    /// Le script du mix (en train de s'écrire ?).
+    script: Option<(PathBuf, bool)>,
     /// Clavier armé : deck, piste, et l'enregistrement (mesures, notes).
     keys: Option<KeysPill>,
     /// Pads du sampler : nom du son (None : vide), en boucle ?
@@ -379,6 +383,17 @@ enum Tab {
     Requests,
     Sampler,
     Fx,
+    Timeline,
+}
+
+/// La timeline ouverte : le script, son fichier, et le point qu'on déplace.
+struct TlView {
+    file: PathBuf,
+    tl: crate::timeline::Timeline,
+    changed: bool,
+    drag: Option<crate::timeline::Point>,
+    /// Pixels par seconde.
+    zoom: f32,
 }
 
 /// Panneau Spotify : playlists lues en arrière-plan (le réseau ne bloque jamais la fenêtre).
@@ -399,6 +414,8 @@ enum PadMode {
     Fx,
     /// Les sections du morceau : un edit DJ (intro ×2, break coupé…).
     Edit,
+    /// Les accords justes sur le morceau (sa tonalité), tenus tant que le pad est enfoncé.
+    Accords,
 }
 
 impl PadMode {
@@ -409,6 +426,7 @@ impl PadMode {
             PadMode::Roll => "roll",
             PadMode::Fx => "fx",
             PadMode::Edit => "edit",
+            PadMode::Accords => "accords",
         }
     }
     fn from_key(s: &str) -> PadMode {
@@ -417,6 +435,7 @@ impl PadMode {
             "roll" => PadMode::Roll,
             "fx" => PadMode::Fx,
             "edit" => PadMode::Edit,
+            "accords" => PadMode::Accords,
             _ => PadMode::Hot,
         }
     }
@@ -433,6 +452,7 @@ impl Tab {
             Tab::Requests => "demandes",
             Tab::Sampler => "sampler",
             Tab::Fx => "effets",
+            Tab::Timeline => "timeline",
         }
     }
     fn from_key(s: &str) -> Tab {
@@ -444,6 +464,7 @@ impl Tab {
             "demandes" => Tab::Requests,
             "sampler" => Tab::Sampler,
             "effets" => Tab::Fx,
+            "timeline" => Tab::Timeline,
             _ => Tab::Tracks,
         }
     }
@@ -487,6 +508,10 @@ struct Gui {
     overview: [Overview; DECKS],
     /// Roll tenu (deck), relâché quand le bouton l'est.
     rolling: Option<usize>,
+    /// Pad d'accord tenu (deck, pad) : relâché quand le bouton se lève.
+    chording: Option<(usize, usize)>,
+    /// Mode d'harmonie du clavier armé (None : pas armé).
+    keys_harm: Option<crate::clavier::Harm>,
     /// Platine attrapée : dernier angle du pointeur.
     jog: [Option<f32>; DECKS],
     /// Mode vinyle : le disque et la forme d'onde scratchent (sinon ils poussent / retiennent).
@@ -527,6 +552,10 @@ struct Gui {
     sample_bars: f32,
     /// Longueur des transitions en un geste (fondu, filtre, reverb), en mesures.
     tr_bars: f32,
+    /// Mode essai : les boutons de transition la répètent dans le casque au lieu de la lancer.
+    rehearse_mode: bool,
+    /// Timeline du mix ouverte.
+    timeline: Option<TlView>,
     /// Éditeur de code d'un set ouvert.
     editor: Option<Editor>,
     /// Séquenceur ouvert par deck, et le fichier lu (chemin, texte, quand).
@@ -593,6 +622,8 @@ impl Gui {
             selected: None,
             overview: Default::default(),
             rolling: None,
+            chording: None,
+            keys_harm: None,
             jog: [None; DECKS],
             vinyl: true,
             scratch_at: [None; DECKS],
@@ -619,6 +650,8 @@ impl Gui {
             new_list: String::new(),
             sample_bars: 4.0,
             tr_bars: 4.0,
+            rehearse_mode: false,
+            timeline: None,
             editor: None,
             steps_open: [false; DECKS],
             code_live: [true; DECKS],
@@ -795,7 +828,9 @@ impl Gui {
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
             mashup: c.mashup,
-            keys: c.keys.as_ref().map(|k| (k.deck, k.track.clone(), k.rec.as_ref().map(|r| (r.take.bars, r.take.notes())))),
+            rehearse: (c.rehearse_busy.load(std::sync::atomic::Ordering::Relaxed), Some(shared.rehearse.load(std::sync::atomic::Ordering::Relaxed)).filter(|x| *x != u32::MAX)),
+            script: c.script_file(),
+            keys: c.keys.as_ref().map(|k| (k.deck, k.track.clone(), k.rec.as_ref().map(|r| (r.take.bars, r.take.notes())), k.harm)),
             loop_size: c.loop_size,
             code: if c.screen || self.code_live.iter().any(|x| *x) {
                 (0..DECKS)
@@ -967,6 +1002,7 @@ impl eframe::App for Gui {
         self.pump();
         let snap = self.snapshot();
         let mut acts = Acts::default();
+        self.keys_harm = snap.keys.as_ref().map(|k| k.3);
         self.keys(&ctx, &snap, &mut acts);
         self.flush_code(&mut acts, false);
         // Pilote : les decks qu'il fait jouer ou prépare (C, D) s'affichent à la place d'un deck inactif.
@@ -1042,6 +1078,13 @@ impl eframe::App for Gui {
         // Sampler : fin de l'enregistrement prévue (ou le pad a reçu son son).
         if self.sampling.is_some_and(|(_, end)| Instant::now() > end) {
             self.sampling = None;
+        }
+        // Pad d'accord relâché.
+        if let Some((d, i)) = self.chording
+            && !ctx.input(|inp| inp.pointer.any_down())
+        {
+            self.chording = None;
+            acts.op(move |c, sh| c.keys_chord(d, i, false, sh));
         }
         // Roll relâché (bouton lâché n'importe où).
         if let Some(d) = self.rolling
@@ -2783,6 +2826,7 @@ impl Gui {
                 (PadMode::Roll, "ROLL"),
                 (PadMode::Fx, "FX"),
                 (PadMode::Edit, "EDIT"),
+                (PadMode::Accords, "ACCORDS"),
             ] {
                 if ui.add(pill(label, self.pads[d] == m, DECK[d])).clicked() {
                     self.pads[d] = m;
@@ -2836,6 +2880,24 @@ impl Gui {
                         let bars: u32 = secs.iter().zip(&amounts).map(|(s, k)| s.bars * *k as u32).sum();
                         let txt = if changed { format!("{total} → {bars} mes.") } else { format!("{total} mes.") };
                         ui.label(RichText::new(txt).small().color(if changed { GREEN } else { DIM }));
+                    }
+                    PadMode::Accords => {
+                        use crate::clavier::Harm;
+                        let cur = self.keys_harm;
+                        for (h, label, tip) in [
+                            (Harm::Accords, "ACCORDS", "Chaque touche du clavier MIDI joue l'accord de son degré dans la tonalité du morceau"),
+                            (Harm::Gamme, "GAMME", "Une touche hors de la gamme du morceau joue la note voisine : plus de fausse note"),
+                            (Harm::Libre, "LIBRE", "Chaque touche joue sa note"),
+                        ] {
+                            if ui.add(pill(label, cur == Some(h), VIOLET)).on_hover_text(tip).clicked() {
+                                acts.op(move |c, sh| c.keys_harm(h, None, sh));
+                            }
+                        }
+                        let txt = match ds.key {
+                            Some(k) => format!("{} ({}) · clavier :", k.name(), k.camelot()),
+                            None => "clavier :".into(),
+                        };
+                        ui.label(RichText::new(txt).small().color(DIM));
                     }
                     PadMode::Fx => {
                         let mut amt = ds.fx.2;
@@ -2957,6 +3019,26 @@ impl Gui {
                                 pad_button(ui, pad, &more, PAD_OFF, false);
                             }
                         },
+                        PadMode::Accords => match ds.key.map(|k| crate::clavier::pad_chords(&k)) {
+                            Some(list) => {
+                                let (roman, name, _) = &list[i];
+                                let held = self.chording == Some((d, i));
+                                let color = match i {
+                                    0 | 7 => GREEN,
+                                    3 | 4 => BLUE,
+                                    _ => VIOLET,
+                                };
+                                let r = pad_button(ui, pad, &format!("{roman}\n{}", chord_human(name)), if held { GOLD } else { color }, held);
+                                if r.is_pointer_button_down_on() && self.chording.is_none() {
+                                    self.chording = Some((d, i));
+                                    acts.op(move |c, sh| c.keys_chord(d, i, true, sh));
+                                }
+                                r.on_hover_text("Maintiens le pad : l'accord joue sur la piste du clavier (une piste `accords` est créée dans le set .dj au besoin) ; avec `clavier rec 4`, il s'écrit dans le code");
+                            }
+                            None => {
+                                pad_button(ui, pad, if i == 0 { "tonalité\ninconnue" } else { "" }, PAD_OFF, false);
+                            }
+                        },
                         PadMode::Fx => {
                             let fx = ds.fx.0;
                             let (label, on, color) = match i {
@@ -3036,6 +3118,27 @@ impl Gui {
                 ui.spacing_mut().item_spacing = Vec2::new(2.0, 2.0);
                 ui.spacing_mut().button_padding = Vec2::new(3.0, 1.0);
                 let bars = self.tr_bars;
+                let essai = self.rehearse_mode;
+                let (rendering, heard) = s.rehearse;
+                let label = match (rendering, heard) {
+                    (true, _) => "🎧 ESSAI …".to_string(),
+                    (_, Some(p)) => format!("🎧 ESSAI {} %", p / 10),
+                    _ => "🎧 ESSAI".to_string(),
+                };
+                let r = ui.add(pill_sized(&label, essai || heard.is_some(), TEAL, 10.5)).on_hover_text(if heard.is_some() {
+                    "Répétition dans le casque — clic : l'arrêter"
+                } else if essai {
+                    "Mode essai : un bouton de transition la rend depuis l'état d'ici et la joue dans le casque, la salle n'entend rien — clic : retour au mode normal"
+                } else {
+                    "Mode essai : répéter une transition dans le casque avant de la lancer pour de vrai (rendue en quelques secondes ; sans casque, écrite en WAV)"
+                });
+                if r.clicked() {
+                    if heard.is_some() {
+                        acts.op(|c, _| c.rehearse_stop());
+                    } else {
+                        self.rehearse_mode = !essai;
+                    }
+                }
                 let tips = [
                     ("AUTO", "auto", "Platine choisit la transition qui va le mieux aux deux morceaux (tempo, tonalité, énergie, structure)"),
                     ("FONDU", "fondu", "Fondu au crossfader, basses échangées à mi-chemin"),
@@ -3057,9 +3160,14 @@ impl Gui {
                 for (label, kind, tip) in tips {
                     let long = matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont" | "stems");
                     let tip = if long { format!("{tip} — sur {bars} mesures") } else { tip.to_string() };
-                    if ui.add(pill_sized(label, false, if kind == "auto" { GREEN } else if long { ORANGE } else { VIOLET }, 10.5)).on_hover_text(tip).clicked() {
+                    let tip = if essai { format!("Essai dans le casque — {tip}") } else { tip };
+                    if ui.add(pill_sized(label, false, if essai { TEAL } else if kind == "auto" { GREEN } else if long { ORANGE } else { VIOLET }, 10.5)).on_hover_text(tip).clicked() {
                         acts.op(move |c, sh| {
-                            c.transition(kind, (None, None), long.then_some(bars), sh);
+                            if essai {
+                                c.rehearse(kind, (None, None), long.then_some(bars), sh);
+                            } else {
+                                c.transition(kind, (None, None), long.then_some(bars), sh);
+                            }
                         });
                     }
                 }
@@ -3083,6 +3191,16 @@ impl Gui {
                     acts.op(move |c, sh| if on { c.mashup_off() } else { c.mashup(None, None, sh) });
                 } else if r.secondary_clicked() {
                     acts.op(|c, sh| c.mashup_ideas(None, sh));
+                }
+                let pb = (bars as u32).clamp(4, 32);
+                if ui
+                    .add(pill_sized("⌬ PONT CODÉ", false, TEAL, 10.5))
+                    .on_hover_text(format!(
+                        "Un set .dj écrit pour l'occasion fait le pont sur {pb} mesures : il rejoue la batterie, la basse et les accords du morceau qui part, puis ceux du suivant qui entre dessous (accord pivot si les tonalités se heurtent ; stems calculés au besoin)"
+                    ))
+                    .clicked()
+                {
+                    acts.op(move |c, sh| c.bridge(None, None, pb, sh));
                 }
                 if s.mixing && ui.add(pill("✕ ANNULER", true, RED)).on_hover_text("Arrête la transition en cours").clicked() {
                     acts.op(|c, _| c.mix_cancel());
@@ -3190,6 +3308,7 @@ impl Gui {
             Tab::Requests => self.requests_tab(ui, s, acts),
             Tab::Sampler => self.sampler_tab(ui, s, acts),
             Tab::Fx => self.fx_tab(ui, s, acts),
+            Tab::Timeline => self.timeline_tab(ui, s, acts),
         }
     }
 
@@ -3202,7 +3321,7 @@ impl Gui {
         let fx = if on > 0 { format!("EFFETS ({on})") } else { "EFFETS".into() };
         let queue = if s.queue_len > 0 { format!("FILE ({})", s.queue_len) } else { "FILE".into() };
         let achats = if s.achats.is_empty() { "ACHATS".to_string() } else { format!("ACHATS ({})", s.achats.len()) };
-        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Achats, achats, GOLD), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Achats, achats, GOLD), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL), (Tab::Timeline, "TIMELINE".into(), VIOLET)] {
             let r = ui.add(pill(&label, self.tab == tab, color));
             if r.clicked() {
                 self.tab = tab;
@@ -3220,6 +3339,209 @@ impl Gui {
             }
         }
         ui.add_space(8.0);
+    }
+
+    // ─── Timeline du mix ────────────────────────────────────────────────────
+
+    fn timeline_open(&mut self, file: &Path) {
+        match std::fs::read_to_string(file) {
+            Ok(src) => {
+                self.timeline = Some(TlView { file: file.to_path_buf(), tl: crate::timeline::Timeline::parse(&src), changed: false, drag: None, zoom: 6.0 });
+            }
+            Err(e) => say(format!("  ✗ timeline : {} : {e}", file.display())),
+        }
+    }
+
+    /// Enregistre la timeline ; un script encore en train de s'écrire n'est pas écrasé (copie « édité »).
+    fn timeline_save(&mut self, live: bool) -> Option<PathBuf> {
+        let v = self.timeline.as_mut()?;
+        let file = if live {
+            let stem = v.file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+            v.file.with_file_name(format!("{stem} (édité).mix"))
+        } else {
+            v.file.clone()
+        };
+        match std::fs::write(&file, v.tl.text()) {
+            Ok(()) => {
+                v.file = file.clone();
+                v.changed = false;
+                say(format!("  ✓ timeline enregistrée : {}", file.display()));
+                Some(file)
+            }
+            Err(e) => {
+                say(format!("  ✗ timeline : {} : {e}", file.display()));
+                None
+            }
+        }
+    }
+
+    fn timeline_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        let live = |f: &Path| s.script.as_ref().is_some_and(|(g, l)| *l && g == f);
+        ui.horizontal(|ui| {
+            self.tabs(ui, s, acts);
+            let tip = match &s.script {
+                Some((f, true)) => format!("Le mix en train de s'écrire : {} (son état d'ici ; enregistré à part, en « (édité) »)", f.display()),
+                Some((f, false)) => format!("Le dernier script : {}", f.display()),
+                None => "Aucun script : `script on` (ou `rec on`) écrit le mix en code ; `essai` écrit une répétition de transition".into(),
+            };
+            if ui.add(pill("OUVRIR", false, TEAL)).on_hover_text(tip).clicked() {
+                match s.script.clone() {
+                    Some((f, _)) => self.timeline_open(&f),
+                    None => say("  timeline : aucun script — `script on` écrit le mix en code, `essai fondu` une répétition"),
+                }
+            }
+            let Some(v) = self.timeline.as_mut() else { return };
+            let name = v.file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+            ui.label(RichText::new(if v.changed { format!("{name} ●") } else { name }).color(if v.changed { GOLD } else { DIM }));
+            ui.add(egui::Slider::new(&mut v.zoom, 0.5..=40.0).logarithmic(true).show_value(false)).on_hover_text("Zoom (pixels par seconde)");
+            let changed = v.changed;
+            let file = v.file.clone();
+            if ui.add_enabled(changed, pill("ENREGISTRER", changed, GOLD)).clicked() {
+                self.timeline_save(live(&file));
+            }
+            if ui.add(pill("RENDU", false, GREEN)).on_hover_text("Rejoue le script hors-ligne en WAV 24 bits, à côté (enregistré d'abord s'il a changé)").clicked() {
+                let f = if changed { self.timeline_save(live(&file)) } else { Some(file) };
+                if let Some(f) = f {
+                    acts.op(move |c, _| c.script_render(Some(f)));
+                }
+            }
+        });
+        let Some(v) = self.timeline.as_mut() else {
+            ui.add_space(12.0);
+            ui.label(RichText::new("Le mix en courbes : volume, EQ et filtre de chaque deck, crossfader — un point par geste du script `.mix`.").color(DIM));
+            ui.label(RichText::new("OUVRIR prend le script en cours (`script on`, `rec on`) ou le dernier (une répétition `essai` aussi). Glisse un point pour changer son instant ou sa valeur, clic droit le supprime, double-clic en ajoute un ; RENDU refait le mix.").color(DIM));
+            return;
+        };
+        use crate::timeline::Lane;
+        let pts = v.tl.points();
+        let marks = v.tl.marks();
+        let lanes: Vec<Lane> = Lane::all().into_iter().filter(|l| *l == Lane::Xf || pts.iter().any(|p| p.lane == *l)).collect();
+        let (label_w, lane_h, gap, top) = (96.0f32, 30.0f32, 4.0f32, 18.0f32);
+        let zoom = v.zoom;
+        let len = v.tl.length().max(10.0) + 8.0;
+        let color = |l: Lane| match l {
+            Lane::Vol(d) | Lane::Eq(d, _) | Lane::Filter(d) => DECK[d],
+            Lane::Xf => GOLD,
+        };
+        let default = |l: Lane| match l {
+            Lane::Filter(_) => 0.0,
+            Lane::Xf => 0.5,
+            _ => 1.0,
+        };
+        egui::ScrollArea::both().auto_shrink([false, false]).show(ui, |ui| {
+            let size = Vec2::new((label_w + len as f32 * zoom).max(ui.available_width()), top + lanes.len() as f32 * (lane_h + gap));
+            let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
+            let painter = ui.painter_at(rect);
+            let x_of = |t: f64| rect.left() + label_w + t as f32 * zoom;
+            let t_of = |x: f32| f64::from((x - rect.left() - label_w) / zoom).max(0.0);
+            let lane_rect = |i: usize| Rect::from_min_size(Pos2::new(rect.left() + label_w, rect.top() + top + i as f32 * (lane_h + gap)), Vec2::new(rect.width() - label_w, lane_h));
+            let y_of = |i: usize, l: Lane, x: f32| {
+                let (lo, hi) = l.range();
+                let r = lane_rect(i);
+                r.bottom() - (x - lo) / (hi - lo) * r.height()
+            };
+            let v_of = |i: usize, l: Lane, y: f32| {
+                let (lo, hi) = l.range();
+                let r = lane_rect(i);
+                lo + (r.bottom() - y) / r.height() * (hi - lo)
+            };
+            // Graduation : un trait toutes les N secondes (au moins ~70 px entre deux).
+            let step = [1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0].into_iter().find(|s| *s as f32 * zoom >= 70.0).unwrap_or(600.0);
+            let mut t = 0.0;
+            while t <= len {
+                let x = x_of(t);
+                painter.line_segment([Pos2::new(x, rect.top() + top - 4.0), Pos2::new(x, rect.bottom())], Stroke::new(1.0, PANEL2));
+                painter.text(Pos2::new(x + 2.0, rect.top() + top - 4.0), Align2::LEFT_BOTTOM, clock(t), FontId::proportional(10.0), DIM);
+                t += step;
+            }
+            for m in &marks {
+                let x = x_of(m.t);
+                painter.line_segment([Pos2::new(x, rect.top()), Pos2::new(x, rect.bottom())], Stroke::new(1.0, if m.text == "fin" { RED } else { VIOLET }));
+                painter.text(Pos2::new(x + 3.0, rect.top()), Align2::LEFT_TOP, &m.text, FontId::proportional(10.5), if m.text == "fin" { RED } else { VIOLET });
+            }
+            for (i, &l) in lanes.iter().enumerate() {
+                let r = lane_rect(i);
+                painter.rect_filled(r, CornerRadius::same(3), PANEL);
+                painter.text(Pos2::new(rect.left() + 4.0, r.center().y), Align2::LEFT_CENTER, l.label(), FontId::proportional(11.0), color(l));
+                let first = pts.iter().find(|p| p.lane == l).map(|p| p.t);
+                if let Some(t0) = first {
+                    let mut line = Vec::new();
+                    let mut x = x_of(t0);
+                    while x <= rect.right() {
+                        let val = v.tl.value_at(&pts, l, t_of(x), default(l));
+                        line.push(Pos2::new(x, y_of(i, l, val)));
+                        x += 2.0;
+                    }
+                    painter.add(egui::Shape::line(line, Stroke::new(1.5, color(l).gamma_multiply(0.8))));
+                }
+                for p in pts.iter().filter(|p| p.lane == l) {
+                    let c = Pos2::new(x_of(p.t), y_of(i, l, p.v));
+                    if p.beat.is_some() {
+                        painter.circle_stroke(c, 4.0, Stroke::new(1.5, color(l)));
+                    } else {
+                        painter.circle_filled(c, 4.0, color(l));
+                    }
+                }
+            }
+            // Le point le plus proche du pointeur (à moins de 8 px), et sa courbe.
+            let near = |pos: Pos2| -> Option<(usize, crate::timeline::Point)> {
+                pts.iter()
+                    .filter_map(|p| {
+                        let i = lanes.iter().position(|l| *l == p.lane)?;
+                        let d = Pos2::new(x_of(p.t), y_of(i, p.lane, p.v)).distance(pos);
+                        (d < 8.0).then_some((d, i, *p))
+                    })
+                    .min_by(|a, b| a.0.total_cmp(&b.0))
+                    .map(|(_, i, p)| (i, p))
+            };
+            let lane_at = |pos: Pos2| (0..lanes.len()).find(|&i| lane_rect(i).expand2(Vec2::new(0.0, gap / 2.0)).contains(pos));
+            if let Some(pos) = resp.hover_pos()
+                && let Some((i, p)) = near(pos)
+            {
+                let c = Pos2::new(x_of(p.t), y_of(i, p.lane, p.v));
+                painter.circle_stroke(c, 7.0, Stroke::new(1.0, TEXT));
+                let what = format!("{}  {:.2}{}", clock(p.t), p.v, p.beat.map(|b| format!("  (temps {b:.1} du maître)")).unwrap_or_default());
+                painter.text(c + Vec2::new(9.0, -9.0), Align2::LEFT_BOTTOM, what, FontId::proportional(10.5), TEXT);
+            }
+            if resp.drag_started()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                v.drag = near(pos).map(|(_, p)| p);
+            }
+            if resp.dragged()
+                && let (Some(p), Some(pos)) = (v.drag, resp.interact_pointer_pos())
+                && let Some(i) = lanes.iter().position(|l| *l == p.lane)
+            {
+                // Un geste presque horizontal ne change que l'instant, presque vertical que la valeur.
+                let origin = Pos2::new(x_of(p.t), y_of(i, p.lane, p.v));
+                let d = pos - origin;
+                if d.x.abs() > 3.0 {
+                    v.tl.set_time(&p, t_of(pos.x));
+                }
+                if d.y.abs() > 3.0 {
+                    v.tl.set_value(&p, v_of(i, p.lane, pos.y));
+                }
+                v.changed = true;
+            }
+            if resp.drag_stopped() {
+                v.drag = None;
+            }
+            if resp.secondary_clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+                && let Some((_, p)) = near(pos)
+            {
+                v.tl.delete(&p);
+                v.changed = true;
+            } else if resp.double_clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+                && near(pos).is_none()
+                && let Some(i) = lane_at(pos)
+            {
+                let l = lanes[i];
+                v.tl.add(l, t_of(pos.x), v_of(i, l, pos.y));
+                v.changed = true;
+            }
+        });
     }
 
     // ─── Écran public ───────────────────────────────────────────────────────
@@ -5166,6 +5488,22 @@ fn big(text: &str, on: bool, color: Color32) -> egui::Button<'static> {
         .corner_radius(CornerRadius::same(8))
 }
 
+/// Un accord `.dj` (`a2'min`) écrit comme un musicien le lit : « Am ».
+fn chord_human(name: &str) -> String {
+    let (note, kind) = name.split_once('\'').unwrap_or((name, ""));
+    let letters: String = note.chars().take_while(|c| !c.is_ascii_digit()).collect();
+    let mut cs = letters.chars();
+    let head = cs.next().map(|c| c.to_ascii_uppercase().to_string()).unwrap_or_default();
+    let acc = cs.as_str();
+    let kind = match kind {
+        "maj" => "",
+        "min" => "m",
+        "dim" => "°",
+        k => k,
+    };
+    format!("{head}{acc}{kind}")
+}
+
 fn pad_button(ui: &mut Ui, size: Vec2, label: &str, color: Color32, lit: bool) -> egui::Response {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click_and_drag());
     let fill = if lit {
@@ -5432,9 +5770,10 @@ mod tests {
         for t in [Tab::Tracks, Tab::Spotify, Tab::Achats, Tab::Requests, Tab::Sampler] {
             assert!(Tab::from_key(t.key()) == t);
         }
-        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx, PadMode::Edit] {
+        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx, PadMode::Edit, PadMode::Accords] {
             assert!(PadMode::from_key(m.key()) == m);
         }
+        assert_eq!([chord_human("a2'min"), chord_human("bb3'maj"), chord_human("b2'dim"), chord_human("f#3'sus4")], ["Am", "Bb", "B°", "F#sus4"]);
         assert!(Tab::from_key("n'importe quoi") == Tab::Tracks);
     }
 

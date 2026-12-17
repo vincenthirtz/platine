@@ -32,6 +32,7 @@ mod remix;
 mod stems;
 mod structure;
 mod samples;
+mod timeline;
 mod tui;
 mod vj;
 mod voice;

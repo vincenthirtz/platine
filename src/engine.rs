@@ -78,6 +78,9 @@ pub enum Cmd {
     PadLoad { n: usize, audio: Option<Arc<crate::media::Audio>>, bars: f32 },
     /// Déclenche un pad (le relance s'il joue déjà ; une boucle : la lance ou l'arrête).
     Pad(usize),
+    /// Répétition d'une transition (rendue hors-ligne) : jouée dans le casque à la place de la
+    /// pré-écoute, une fois (None : l'arrête). La salle n'entend rien.
+    Rehearse(Option<Arc<crate::media::Audio>>),
     /// Clavier : la note `value` jouée tout de suite sur la piste `slot` (deck × MAX_TRACKS + piste),
     /// tenue jusqu'au même message avec `value: None` (touche relâchée).
     Live { slot: usize, key: u8, value: Option<Value>, vel: f32 },
@@ -114,7 +117,7 @@ pub enum Timed {
 }
 
 /// Actions datées en attente (tableau fixe : pas d'allocation dans le thread audio).
-const AT_MAX: usize = 256;
+pub const AT_MAX: usize = 256;
 
 /// Ce qu'on fait sur un deck.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -277,6 +280,8 @@ pub struct Shared {
     pub pads_on: AtomicU32,
     /// Enregistrement en cours : le callback audio pousse la sortie vers l'enregistreur.
     pub recording: AtomicBool,
+    /// Répétition dans le casque : avancée en millièmes (u32::MAX : aucune).
+    pub rehearse: AtomicU32,
     deck_secs: [AtomicU64; DECKS],
     deck_bpm: [AtomicU32; DECKS],
     deck_flags: [AtomicU32; DECKS],
@@ -321,6 +326,7 @@ impl Shared {
             voices: AtomicU32::new(0),
             pads_on: AtomicU32::new(0),
             recording: AtomicBool::new(false),
+            rehearse: AtomicU32::new(u32::MAX),
             deck_secs: std::array::from_fn(|_| AtomicU64::new(0)),
             deck_bpm: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_flags: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -527,6 +533,8 @@ pub struct Engine {
     cue_slot: [bool; SLOTS],
     cue_out: Option<rtrb::Producer<f32>>,
     cue_lr: (f32, f32),
+    /// Répétition jouée dans le casque, et l'image où on en est.
+    rehearse: Option<(Arc<crate::media::Audio>, usize)>,
     cue_mix: f32,
     cue_mix_cur: f32,
     cue_vol: f32,
@@ -676,6 +684,7 @@ impl Engine {
             cue_slot: [false; SLOTS],
             cue_out: None,
             cue_lr: (0.0, 0.0),
+            rehearse: None,
             cue_mix: 0.0,
             cue_mix_cur: 0.0,
             cue_vol: 1.0,
@@ -802,6 +811,26 @@ impl Engine {
     fn headphones(&mut self, l: f32, r: f32) -> (f32, f32) {
         self.cue_mix_cur += (self.cue_mix - self.cue_mix_cur) * 0.002;
         self.cue_vol_cur += (self.cue_vol - self.cue_vol_cur) * 0.002;
+        if let Some((a, pos)) = self.rehearse.as_mut() {
+            let v = self.cue_vol_cur;
+            let frames = a.data.len() / 2;
+            if *pos < frames {
+                let (x, y) = (a.data[2 * *pos], a.data[2 * *pos + 1]);
+                *pos += 1;
+                if (*pos).is_multiple_of(1024) {
+                    self.shared.rehearse.store((*pos * 1000 / frames.max(1)) as u32, SeqCst);
+                }
+                if self.cue_split {
+                    // Split : la répétition à gauche, la salle à droite.
+                    return (soft_clip((x + y) * 0.5 * v), soft_clip((l + r) * 0.5 * v));
+                }
+                return (soft_clip(x * v), soft_clip(y * v));
+            }
+            if let Some((a, _)) = self.rehearse.take() {
+                self.dispose(Garbage::Audio(a));
+            }
+            self.shared.rehearse.store(u32::MAX, SeqCst);
+        }
         let (a, b) = (self.cue_lr.0 * 0.7, self.cue_lr.1 * 0.7);
         let v = self.cue_vol_cur;
         if self.cue_split {
@@ -1084,6 +1113,13 @@ impl Engine {
                 }
             }
             Cmd::PadLoad { .. } => {}
+            Cmd::Rehearse(audio) => {
+                if let Some((old, _)) = self.rehearse.take() {
+                    self.dispose(Garbage::Audio(old));
+                }
+                self.shared.rehearse.store(if audio.is_some() { 0 } else { u32::MAX }, SeqCst);
+                self.rehearse = audio.map(|a| (a, 0));
+            }
             Cmd::Pad(n) if n < crate::pads::PADS && self.pads[n].is_some() => {
                 if self.pad_bars[n] > 0.0 {
                     // Boucle : bascule (fondu de ~10 ms à l'entrée et à la sortie).
@@ -2191,6 +2227,31 @@ mod tests {
             cue += (x as f64).powi(2);
         }
         (main, cue)
+    }
+
+    #[test]
+    fn repetition_dans_le_casque() {
+        let _cpu = crate::heavy_test();
+        let (mut e, sh) = engine("bpm 120\nkick \"~\"");
+        assert_eq!(sh.rehearse.load(SeqCst), u32::MAX);
+        // Une seconde de son : il passe dans le casque seulement, puis le casque retrouve la pré-écoute.
+        let a = crate::media::Audio { data: vec![0.3; 2 * 48000], sr: 48000.0 };
+        e.handle(Cmd::Rehearse(Some(Arc::new(a))));
+        assert_eq!(sh.rehearse.load(SeqCst), 0);
+        let (main, cue) = with_cue(&mut e, 0.5);
+        assert!(main < 1e-3, "la salle n'entend rien ({main})");
+        assert!(cue > 10.0, "la répétition dans le casque ({cue})");
+        assert!((400..=600).contains(&sh.rehearse.load(SeqCst)), "à mi-chemin : {}", sh.rehearse.load(SeqCst));
+        let _ = with_cue(&mut e, 0.6);
+        assert_eq!(sh.rehearse.load(SeqCst), u32::MAX, "finie");
+        let (_, cue) = with_cue(&mut e, 0.5);
+        assert!(cue < 1e-3, "plus rien après ({cue})");
+        // Arrêtée avant la fin.
+        e.handle(Cmd::Rehearse(Some(Arc::new(crate::media::Audio { data: vec![0.3; 2 * 48000], sr: 48000.0 }))));
+        e.handle(Cmd::Rehearse(None));
+        assert_eq!(sh.rehearse.load(SeqCst), u32::MAX);
+        let (_, cue) = with_cue(&mut e, 0.3);
+        assert!(cue < 1e-3, "arrêtée ({cue})");
     }
 
     #[test]

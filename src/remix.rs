@@ -472,7 +472,18 @@ impl Chord {
 
 /// Types d'accords cherchés (intervalles depuis la fondamentale) et handicap des accords à 4 sons,
 /// pour qu'un simple accord parfait ne devienne pas une septième à cause d'une harmonique.
-const CHORDS: [(&str, &[i32], f64); 5] = [("maj", &[0, 4, 7], 0.0), ("min", &[0, 3, 7], 0.0), ("7", &[0, 4, 7, 10], 0.05), ("maj7", &[0, 4, 7, 11], 0.05), ("min7", &[0, 3, 7, 10], 0.05)];
+/// Les accords suspendus (sans tierce) et add9 ont un petit handicap : il faut que la tierce manque
+/// vraiment (ou que la seconde s'entende nettement) pour qu'ils passent devant l'accord simple.
+const CHORDS: [(&str, &[i32], f64); 8] = [
+    ("maj", &[0, 4, 7], 0.0),
+    ("min", &[0, 3, 7], 0.0),
+    ("7", &[0, 4, 7, 10], 0.05),
+    ("maj7", &[0, 4, 7, 11], 0.05),
+    ("min7", &[0, 3, 7, 10], 0.05),
+    ("sus2", &[0, 2, 7], 0.03),
+    ("sus4", &[0, 5, 7], 0.03),
+    ("add9", &[0, 2, 4, 7], 0.06),
+];
 
 /// L'accord qui ressemble le plus au chromagramme (cosinus avec son modèle), un peu aidé par la
 /// note de basse (souvent la fondamentale) et par la tonalité ; None si rien ne ressemble assez.
@@ -572,9 +583,28 @@ pub struct DjInfo<'a> {
 
 /// Le set `.dj` qui rejoue la transcription, calé sur le morceau.
 pub fn to_dj(t: &Transcript, info: &DjInfo) -> String {
+    let l = info.deck.to_ascii_lowercase();
+    let head = format!(
+        "// « {} » (deck {}) transcrit par Platine : batterie, basse, accords, mélodie et chant\n\
+         // des mesures {} à {}, lus dans les stems. Il joue calé sur le morceau.\n\
+         // Coupe un stem (`stem {l} batterie off`, `basse`, `melodie`, `voix`) : sa piste prend le relais.\n\
+         // Tout se change en direct.\n\
+         bpm {:.2}\n\n",
+        info.name,
+        info.deck,
+        info.first_bar,
+        info.first_bar + t.bars as i64 - 1,
+        info.bpm
+    );
+    head + &dj_body(t, info.rot)
+}
+
+/// Les pistes du set (kick, clap, hats, basse, accords, lead, chant), `shift` : décalage en
+/// doubles-croches entre les mesures du set et le début de la transcription.
+pub fn dj_body(t: &Transcript, shift: usize) -> String {
     let n = t.bars as usize * 16;
     let bars = t.bars as usize;
-    let rot = |i: usize| (i + info.rot) % n.max(1);
+    let rot = |i: usize| (i + shift) % n.max(1);
     let drum = |v: &[bool], s: &str| -> Option<String> { v.iter().any(|x| *x).then(|| lane(&(0..n).map(|i| v[rot(i)].then(|| s.to_string())).collect::<Vec<_>>(), bars)) };
     // Une ligne de notes : une note qui recommence (même hauteur) garde son nom, sinon `_`.
     let line = |v: &[Option<(i32, bool)>]| -> Option<String> {
@@ -588,19 +618,7 @@ pub fn to_dj(t: &Transcript, info: &DjInfo) -> String {
         })
     };
     let chords = t.chords.iter().any(Option::is_some).then(|| held(&(0..n).map(|i| t.chords.get(rot(i) / 8).copied().flatten().map(|c| c.name())).collect::<Vec<_>>(), bars));
-    let l = info.deck.to_ascii_lowercase();
-    let mut s = format!(
-        "// « {} » (deck {}) transcrit par Platine : batterie, basse, accords, mélodie et chant\n\
-         // des mesures {} à {}, lus dans les stems. Il joue calé sur le morceau.\n\
-         // Coupe un stem (`stem {l} batterie off`, `basse`, `melodie`, `voix`) : sa piste prend le relais.\n\
-         // Tout se change en direct.\n\
-         bpm {:.2}\n\n",
-        info.name,
-        info.deck,
-        info.first_bar,
-        info.first_bar + t.bars as i64 - 1,
-        info.bpm
-    );
+    let mut s = String::new();
     let mut put = |name: &str, synth: &str, pat: Option<String>, rest: &str| match pat {
         Some(p) => s.push_str(&format!("{name:<6} {synth}\"{p}\"  {rest}\n")),
         None => s.push_str(&format!("// {name} : rien entendu\n")),
@@ -613,6 +631,99 @@ pub fn to_dj(t: &Transcript, info: &DjInfo) -> String {
     put("lead", "square ", line(&t.lead), "lpf 3200 att 0.005 dec 0.2 sus 0.5 rel 0.12 delay 0.2 gain 0.2");
     put("chant", "tri ", line(&t.voice), "att 0.01 sus 0.8 rel 0.1 gain 0.3");
     s
+}
+
+/// Le pont codé : `bars` mesures, la première moitié jouée avec ce qu'on a lu de A (qui part), la
+/// seconde avec ce qu'on a lu de B (qui arrive). Les charlestons de B entrent deux mesures avant la
+/// moitié, le kick respire sur le dernier temps avant elle. `pivot` (tonalité de B, si les deux ne
+/// vont pas ensemble) : la dernière demi-mesure de A devient l'accord de dominante de B (V7), basse
+/// sur sa fondamentale, pour que B arrive comme une résolution.
+pub fn bridge(a: &Transcript, b: &Transcript, bars: u32, pivot: Option<Key>) -> Transcript {
+    let bars = bars.max(2) & !1;
+    let n = bars as usize * 16;
+    let half = n / 2;
+    let (an, bn) = ((a.bars as usize * 16).max(1), (b.bars as usize * 16).max(1));
+    let pick = |i: usize| if i < half { (true, i % an) } else { (false, (i - half) % bn) };
+    let notes = |fa: &[Option<(i32, bool)>], fb: &[Option<(i32, bool)>]| -> Vec<Option<(i32, bool)>> {
+        (0..n)
+            .map(|i| match pick(i) {
+                (true, j) => fa.get(j).copied().flatten(),
+                (false, j) => fb.get(j).copied().flatten(),
+            })
+            .collect()
+    };
+    let hits = |fa: &[bool], fb: &[bool]| -> Vec<bool> {
+        (0..n)
+            .map(|i| match pick(i) {
+                (true, j) => fa.get(j).copied().unwrap_or(false),
+                (false, j) => fb.get(j).copied().unwrap_or(false),
+            })
+            .collect()
+    };
+    let mut kick = hits(&a.kick, &b.kick);
+    let snare = hits(&a.snare, &b.snare);
+    let mut hats = hits(&a.hats, &b.hats);
+    // Les charlestons de B, deux mesures (au plus la moitié de la moitié) avant leur entrée.
+    let early = 32.min(half / 2);
+    for (i, h) in hats.iter_mut().enumerate().take(half).skip(half - early) {
+        *h = b.hats.get((i as isize - half as isize).rem_euclid(bn as isize) as usize).copied().unwrap_or(false);
+    }
+    // Une respiration : pas de kick sur le dernier temps avant la moitié.
+    for k in kick.iter_mut().take(half).skip(half - 4) {
+        *k = false;
+    }
+    let mut bass = notes(&a.bass, &b.bass);
+    let mut lead = notes(&a.lead, &b.lead);
+    let mut voice = notes(&a.voice, &b.voice);
+    let (ah, bh) = ((a.bars as usize * 2).max(1), (b.bars as usize * 2).max(1));
+    let mut chords: Vec<Option<Chord>> =
+        (0..bars as usize * 2).map(|h| if h < bars as usize { a.chords.get(h % ah).copied().flatten() } else { b.chords.get((h - bars as usize) % bh).copied().flatten() }).collect();
+    if let Some(k) = pivot {
+        let root = (k.tonic as i32 + 7).rem_euclid(12);
+        chords[bars as usize - 1] = Some(Chord { root, kind: "7" });
+        for i in half - 8..half {
+            bass[i] = Some((36 + root, i == half - 8));
+            lead[i] = None;
+            voice[i] = None;
+        }
+    }
+    Transcript { bars, kick, snare, hats, bass, lead, voice, chords }
+}
+
+/// Ce qu'il faut savoir pour écrire le pont.
+pub struct BridgeInfo<'a> {
+    pub from: (&'a str, char),
+    pub to: (&'a str, char),
+    pub bpm: f64,
+    /// Décalage en doubles-croches : le pas 0 du pont tombe sur le départ choisi.
+    pub rot: usize,
+    /// L'accord pivot, s'il y en a un (`g3'7`).
+    pub pivot: Option<String>,
+}
+
+/// Le set `.dj` du pont codé.
+pub fn bridge_dj(t: &Transcript, info: &BridgeInfo) -> String {
+    let half = t.bars / 2;
+    let pivot = info.pivot.as_ref().map(|p| format!("// Les tonalités ne vont pas ensemble : mesure {half}, accord pivot {p} (dominante de B), B arrive en résolution.\n")).unwrap_or_default();
+    let head = format!(
+        "// Pont codé par Platine : « {} » (deck {}) → « {} » (deck {}), {} mesures.\n\
+         // Mesures 1 à {half} : la batterie, la basse et les accords de {}, joués en code pendant que le morceau s'efface.\n\
+         // Mesures {} à {} : ceux de {}, qui entre dessous ; ses charlestons arrivent avant lui.\n\
+         {pivot}\
+         // Change ce que tu veux en direct : le pont se rejoue tel quel.\n\
+         bpm {:.2}\n\n",
+        info.from.0,
+        info.from.1,
+        info.to.0,
+        info.to.1,
+        t.bars,
+        info.from.1,
+        half + 1,
+        t.bars,
+        info.to.1,
+        info.bpm
+    );
+    head + &dj_body(t, info.rot)
 }
 
 /// Nom de fichier sans caractères gênants.
@@ -749,6 +860,28 @@ mod tests {
             let e = (1.0 - (-x / 0.005).exp()) * if decay > 0.0 { (-x / decay).exp() } else { 1.0 };
             *o += amp * e * (1..=4).map(|h| (std::f32::consts::TAU * f * h as f32 * x).sin() / h as f32).sum::<f32>();
         }
+    }
+
+    /// Accords suspendus et add9 : reconnus quand la tierce manque (ou la seconde s'ajoute), et la
+    /// basse départage Gsus4 de Csus2 (mêmes notes).
+    #[test]
+    fn accords_suspendus() {
+        let ch = |pcs: &[usize]| {
+            let mut c = [0.0f64; 12];
+            for p in pcs {
+                c[*p] = 1.0;
+            }
+            c
+        };
+        let name = |pcs: &[usize], bass: Option<i32>| chord_of(&ch(pcs), bass, None).map(|c| c.name());
+        assert_eq!(name(&[0, 4, 7], Some(0)).as_deref(), Some("c3'maj"));
+        assert_eq!(name(&[7, 0, 2], Some(7)).as_deref(), Some("g3'sus4"));
+        assert_eq!(name(&[7, 0, 2], Some(0)).as_deref(), Some("c3'sus2"));
+        assert_eq!(name(&[0, 2, 4, 7], Some(0)).as_deref(), Some("c3'add9"));
+        // Une harmonique faible (la quinte de la quinte) ne change pas un accord parfait en add9.
+        let mut c = ch(&[0, 4, 7]);
+        c[2] = 0.3;
+        assert_eq!(chord_of(&c, Some(0), None).map(|c| c.name()).as_deref(), Some("c3'maj"));
     }
 
     /// Des accords tenus (Cm, Ab, Fm, G, une demi-mesure chacun) sont reconnus ; une mélodie

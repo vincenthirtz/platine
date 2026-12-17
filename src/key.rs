@@ -84,6 +84,43 @@ impl Key {
         Key { tonic: (self.tonic as i32 + semis).rem_euclid(12) as u8, ..*self }
     }
 
+    /// La gamme (intervalles depuis la tonique) : majeure, ou mineure naturelle.
+    pub fn scale(&self) -> [i32; 7] {
+        if self.minor { [0, 2, 3, 5, 7, 8, 10] } else { [0, 2, 4, 5, 7, 9, 11] }
+    }
+
+    /// Une tonalité écrite par un DJ : « Am », « F#m », « Bb », « c#min », ou en Camelot (« 8A »).
+    pub fn parse(s: &str) -> Option<Key> {
+        let s = s.trim();
+        if let Some(k) = Key::from_camelot(s) {
+            return Some(k);
+        }
+        let low = s.to_ascii_lowercase();
+        let mut chars = low.chars();
+        let base = match chars.next()? {
+            'c' => 0i32,
+            'd' => 2,
+            'e' => 4,
+            'f' => 5,
+            'g' => 7,
+            'a' => 9,
+            'b' => 11,
+            _ => return None,
+        };
+        let rest = chars.as_str();
+        let (shift, rest) = match rest.chars().next() {
+            Some('#') => (1, &rest[1..]),
+            Some('b') => (-1, &rest[1..]),
+            _ => (0, rest),
+        };
+        let minor = match rest {
+            "" | "maj" | "major" | "dur" => false,
+            "m" | "min" | "minor" | "moll" => true,
+            _ => return None,
+        };
+        Some(Key { tonic: (base + shift).rem_euclid(12) as u8, minor, confidence: 1.0 })
+    }
+
     /// Key sync : la transposition de `self` (−2 … +2 demi-tons) qui se mixe le mieux après `playing`.
     /// À note égale, la plus petite (0 si rien ne s'améliore).
     pub fn best_shift(&self, playing: &Key) -> (i32, f32) {

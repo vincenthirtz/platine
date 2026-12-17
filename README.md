@@ -532,14 +532,14 @@ Le fichier contient jusqu'à sept pistes :
 |---|---|
 | `kick`, `clap`, `hats` | la batterie, lue dans le stem batterie |
 | `bass` | une basse `saw` avec ses notes, ramenées dans la gamme du morceau |
-| `chords` | deux accords par mesure (majeur, mineur, 7, maj7, min7), nommés comme dans le langage : `<[a3'min f3'maj] [c3'maj g3'maj]>`, sur un `supersaw` doux |
+| `chords` | deux accords par mesure (majeur, mineur, 7, maj7, min7, sus2, sus4, add9), nommés comme dans le langage : `<[a3'min f3'maj] [c3'maj g3'sus4]>`, sur un `supersaw` doux |
 | `lead` | la ligne la plus aiguë de la mélodie (stem mélodie), en `square` |
 | `chant` | la ligne du chant (stem voix), en `tri`, notes tenues avec `_` |
 
 Un motif qui se répète est écrit une seule fois, sinon les mesures sont alternées avec `<[…] […]>`. Le set démarre aligné sur le morceau : la phrase transcrite tombe en même temps que celle qui joue. Une piste où rien n'est entendu reste en commentaire (`// lead : rien entendu`). Avec la touche KEY SYNC, la transcription suit la transposition du deck.
 
 - **C'est une esquisse, pas une partition** : la grosse caisse et la basse sont en général justes. Les lignes `clap` et `hats` ramassent aussi les autres percussions (congas, shaker, clave). Une note de basse peut tomber un pas trop tôt ou manquer.
-- **Accords** : la couleur générale est souvent juste (la fondamentale suit la basse), mais un accord suspendu ou enrichi devient l'accord simple le plus proche, et un pad peut être pris pour une septième.
+- **Accords** : la couleur générale est souvent juste (la fondamentale suit la basse). Un accord suspendu (sus2, sus4) ou add9 n'est reconnu que si la tierce manque vraiment ou si la seconde s'entend nettement ; un accord plus riche (neuvième, onzième) devient l'accord le plus proche, et un pad peut être pris pour une septième.
 - **Mélodie et chant** : ils ne sont trouvés que sur une ligne claire (un lead qui se détache, une voix seule). Sur un mix dense, ou si la mélodie est faite d'accords, la piste reste vide plutôt que d'inventer des notes.
 - Le code est fait pour être retouché : clic sur un pas dans ◉ DIRECT. La qualité dépend des stems (voir plus haut), et la transcription d'une phrase prend moins d'une seconde une fois les stems prêts.
 
@@ -672,6 +672,41 @@ Sous le crossfader, seize boutons enchaînent du morceau qui joue vers l'autre d
 Le bouton « 4 m » règle la longueur des transitions longues, en orange (1 à 32 mesures ; clic droit : plus court). En console, sans nombre, chacune prend sa longueur habituelle (`tr basses` : 8, `tr pont` : 16…). Le suivant est synchronisé et lancé pile sur son temps. ✕ ANNULER (ou `mix cancel`) arrête en route et remet le filtre, la boucle, le roll, le gate et l'effet du master comme avant.
 
 Le pilote automatique varie aussi ses mélanges : là où il aurait fait un fondu (même tempo, tonalités qui vont ensemble), il tourne entre fondu, basses, boucle, filtre et hachage en style équilibré, fondu, basses, roll, hachage, jet et boucle en style énergique, fondu, basses et filtre en style doux, et plonge dans le drop du suivant quand l'énergie monte. Quand les deux morceaux ont leurs stems, AUTO choisit le passage par stems plutôt que l'échange des basses, et le pilote l'utilise une transition sur deux là où il aurait fait un fondu ou des basses.
+
+### Répéter une transition au casque
+
+Avant de lancer une transition pour de vrai, tu peux l'écouter au casque : Platine la rend en quelques secondes, à partir de l'état exact de la console (morceaux, positions, volumes, EQ, crossfader), pendant que la salle continue d'entendre le morceau qui passe.
+
+| | |
+|---|---|
+| **🎧 ESSAI** (à gauche des transitions) | active le mode essai : les boutons de transition (en bleu-vert) la répètent au lieu de la lancer. Pendant l'écoute, « 🎧 ESSAI 42 % » : clic pour l'arrêter |
+| `essai fondu` · `essai filtre a b 8` · `essai` | la transition (`essai` seul : AUTO), dans le casque |
+| `essai stop` | arrête l'écoute : le casque revient à la pré-écoute |
+
+La répétition commence là où tu en es et s'arrête deux mesures après la fin de la transition (deux minutes au plus). Rien ne bouge sur la console et aucune transition ne part. Pendant l'écoute, le casque ne joue que la répétition ; en mode split, elle est à gauche et la salle à droite. Sans casque configuré (`casque <sortie>`), elle est seulement écrite en WAV.
+
+L'essai est aussi écrit en script `.mix` (`%LOCALAPPDATA%\platine\repetitions\essai.mix`, et le WAV à côté) : ouvre-le dans la [timeline](#timeline-du-mix), déplace une ligne (l'échange des basses plus tôt, par exemple), et `script rendu` le refait.
+
+- Une transition qui dépend de ce qui se passera d'ici là (une boucle posée entre-temps, un tempo qui bouge) sonnera différemment pour de vrai. La répétition est fidèle à l'état du moment où tu la demandes.
+- Sur un morceau long à décoder, le rendu prend quelques secondes de plus : « 🎧 ESSAI … » s'affiche pendant ce temps.
+
+### Pont codé entre deux morceaux
+
+**⌬ PONT CODÉ** (ou `pontcode a b 16`) écrit un set `.dj` sur mesure pour passer d'un morceau à l'autre, puis le joue pendant la transition. Ce set rejoue en code la batterie, la basse et les accords des deux morceaux, lus dans leurs stems.
+
+| Mesures | Ce qu'on entend |
+|---|---|
+| 1 – 2 | le code monte sous A et joue sa batterie, sa basse et ses accords |
+| 3 – 8 | A s'efface, le code tient seul la phrase ; les charlestons de B arrivent deux mesures avant lui, et le kick respire sur le dernier temps |
+| 9 | B entre sous le code, qui joue maintenant ses parties à lui |
+| 9 – 16 | B monte, puis le code s'efface : à la fin, son deck est libéré |
+
+Le pont part au début d'une phrase de 16 temps de A si elle arrive dans les 4 mesures (sinon sur la mesure suivante, au moins une mesure devant), et dure 4 à 32 mesures (le bouton « 4 m » ; `pontcode` seul : 16). Le code joue sur un deck libre, hors du crossfader, et le fichier est écrit à côté de tes sets (« *A* → *B* (pont codé).dj »). Tu peux le modifier en direct comme n'importe quel set.
+
+Si les tonalités ne vont pas ensemble, la dernière demi-mesure de A devient l'**accord pivot** : la dominante de B (par exemple F7 avant un si bémol mineur), basse sur sa fondamentale. B arrive alors comme une résolution. Il faut deux decks pour les morceaux et un troisième de libre ; les stems manquants sont préparés d'abord (« ⏳ »), puis le pont part. ✕ ANNULER rend leurs volumes à A et B et laisse le code jouer (`eject` pour l'arrêter).
+
+- C'est la transcription de [« Du morceau au code »](#remix--capturer-mashup-du-morceau-au-code) : une esquisse fidèle à la grosse caisse et à la basse, plus approximative sur le reste. Le pont reprend les 4 premières mesures de chaque morceau en boucle.
+- B doit être en pause sur son point de départ ; s'il joue déjà, utilise une transition normale.
 
 ### File d'attente de la soirée
 
@@ -817,6 +852,23 @@ Les notes tenues s'écrivent avec `_`, les accords avec `[c4,e4,g4]` ; une note 
 
 - Le clavier n'est pas un piano de concert : la latence est celle de la carte son (souvent 10 à 20 ms), et une note jouée juste avant le temps est rangée sur ce temps.
 
+### Harmonie en direct : jouer juste sur le morceau
+
+Le clavier peut suivre la tonalité du morceau qui passe : plus de fausse note, même sans connaître la gamme.
+
+| | |
+|---|---|
+| `clavier gamme` · `clavier gamme Am` | chaque touche joue la note de la gamme la plus proche (entre deux, celle du dessus) : les touches noires d'un la mineur tombent juste |
+| `clavier accords` · `clavier accords 8A` | chaque touche joue l'accord de son degré dans la gamme (une touche, trois notes) |
+| `clavier libre` | retour au clavier normal |
+| `accords a` | les accords justes sur le morceau de A, degré par degré (`i a2'min · ii° b2'dim · III c3'maj …`) |
+| onglet **ACCORDS** des pads d'un deck | 8 pads : les 7 degrés de la gamme du deck et la tonique à l'octave (« i Am », « iv Dm », « VI F »…), couleur par degré ; maintiens un pad pour tenir l'accord. Les pastilles ACCORDS, GAMME et LIBRE règlent le clavier MIDI |
+
+La tonalité vient de ce que tu donnes (`Am`, `F#m`, `Bb`, `8A`), sinon du morceau qu'on entend, transposition KEY SYNC comprise. Les pads d'accords jouent sur une piste `accords` (un `supersaw` doux) créée dans le premier set `.dj` chargé : il en faut un (`platine new monset.dj`, puis `load c monset.dj`). En mode accords, ce que tu enregistres avec `clavier rec` s'écrit en accords `[a3,c4,e4]`.
+
+- La tonalité est celle que l'analyse a trouvée : sur un morceau modal ou qui module, les accords « justes » peuvent sonner à côté. Donne-la alors toi-même (`clavier accords Dm`).
+- Les accords sont des triades de la gamme (majeur, mineur, diminué) : pas de septième ni d'accord emprunté.
+
 ### Avec Rekordbox, Traktor, Serato, Ableton… (Ableton Link)
 
 ```powershell
@@ -935,6 +987,23 @@ Le script commence par l'état de la console au moment où il démarre (morceaux
 - **Ce qui ne se rejoue pas** : l'entrée audio (platine vinyle, micro), Ableton Link et une horloge MIDI externe ne sont pas dans le script. Les pads rejouent leur son d'après sa source (fichier, boucle) : un pad capturé puis remplacé rejoue le dernier son.
 - Le rendu suit le moteur au bloc près (5 ms) : à l'oreille c'est le même mix, mais pas un fichier identique à l'enregistrement.
 - Il faut que les morceaux soient toujours au même endroit sur le disque ; un fichier manquant est signalé (« ⚠ ») et le reste du mix est rendu.
+
+### Timeline du mix
+
+L'onglet **TIMELINE** montre le script `.mix` en courbes : volume, graves, médiums, aigus et filtre de chaque deck, et crossfader. Chaque geste est un point, et les morceaux chargés et la fin du mix sont repérés en haut.
+
+| | |
+|---|---|
+| OUVRIR | le script en cours d'écriture (`script on`, `rec on`), sinon le dernier fermé ou la dernière répétition (`essai`) |
+| glisser un point | change son instant (geste horizontal) ou sa valeur (geste vertical) |
+| clic droit sur un point | supprime le geste |
+| double-clic sur une courbe | ajoute un geste à cet endroit |
+| ENREGISTRER · RENDU | écrit le script (un script encore en train de s'écrire est enregistré à part, en « (édité) ») · le rejoue en WAV 24 bits |
+
+Les points creux sont les gestes datés au temps du maître, posés par les transitions (`à 64 b vol 0.5`) : les déplacer change ce temps, qui reste calé sur la mesure du mix. Les lignes que tu ne touches pas restent telles quelles (commentaires, sources des sets).
+
+- Les points des gestes datés au maître sont placés d'après le tempo et la position notés dans le script : une montée de tempo progressive (`rampe`) les décale un peu à l'affichage, pas au rendu.
+- Pas de courbe pour les effets, les stems ou les pads : leurs lignes restent dans le script et se corrigent dans un éditeur de texte.
 
 ### Demandes du public
 
@@ -1176,13 +1245,14 @@ src/
   publier.rs  mix prêt à publier : silences coupés, sonie, limiteur à anticipation, dither, FLAC (flacenc)
   stems.rs    stems : HT-Demucs par ONNX Runtime (moteur téléchargé et vérifié au premier usage, chargé dynamiquement), file de préparation, cache FLAC
   vj.rs       visuels de l'écran public : palettes d'ambiance, tunnel, étoiles, flash de drop, code du set en action (pistes, pas joués, lignes modifiées)
-  remix.rs    remix : capture de boucles et mashup (rendu depuis le fichier et ses stems), transcription batterie, basse, accords (chroma), mélodie et chant (YIN) écrite en set .dj
+  remix.rs    remix : capture de boucles et mashup (rendu depuis le fichier et ses stems), transcription batterie, basse, accords (chroma), mélodie et chant (YIN) écrite en set .dj, pont codé entre deux morceaux (accord pivot)
   edit.rs     edits DJ : sections, plan (long, court, ×2, coupé, mesures), recollage sur la grille avec fondu avant la coupe, FLAC avec sa grille
-  clavier.rs  clavier MIDI : prises quantifiées, notes tenues et accords, motifs .dj
+  clavier.rs  clavier MIDI : prises quantifiées, notes tenues et accords, motifs .dj ; harmonie (gamme, accords de la tonalité, pads d'accords)
   mixcode.rs  le mix devient du code : gestes ↔ texte, journal de la soirée (.mix), rendu hors-ligne dans le moteur
+  timeline.rs timeline du mix : le script .mix en courbes (volume, EQ, filtre, crossfader), édition ligne à ligne qui garde le reste du texte
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
-  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
+  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split, répétition d'une transition), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
   player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, scratch, Hermite
   media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)

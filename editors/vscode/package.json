@@ -2,7 +2,7 @@
   "name": "platine-dj",
   "displayName": "Platine — sets .dj",
   "description": "Coloration, erreurs en direct, complétion, aide au survol et snippets pour les sets de DJ live coding Platine (.dj)",
-  "version": "0.22.0",
+  "version": "0.23.0",
   "publisher": "platine-local",
   "engines": {
     "vscode": "^1.80.0"
