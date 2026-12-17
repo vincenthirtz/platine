@@ -112,7 +112,7 @@ fn cmd_spotify(args: &[String]) -> Result<(), String> {
                 "usage : platine spotify login <client-id>\n  1. crée une appli sur https://developer.spotify.com/dashboard (API : Web API)\n  2. ajoute l'adresse de retour http://127.0.0.1:8888/callback\n  3. copie son « Client ID »",
             )?;
             let who = spotify::login(id)?;
-            println!("✓ connecté à Spotify : {who}\n  `platine spotify` liste tes playlists ; en live : `spotify import N`, `spotify export`");
+            println!("✓ connecté à Spotify : {who}\n  `platine spotify` liste tes playlists ; en live : `spotify import N`, `spotify import likes`, `spotify live`");
             Ok(())
         }
         Some("logout") => {
@@ -146,6 +146,18 @@ fn cmd_spotify(args: &[String]) -> Result<(), String> {
             print_import(&r);
             Ok(())
         }
+        Some("sync") => {
+            let root = match opt(args, &["--music"]) {
+                Some(m) => PathBuf::from(m),
+                None => library::default_root().ok_or("dossier de musique inconnu : --music <dossier>")?,
+            };
+            let lib = library::scan(&root);
+            let mut s = spotify::Session::open()?;
+            for l in spotify::sync(&mut s, &lib, &library::Crate::dir())? {
+                println!("{l}");
+            }
+            Ok(())
+        }
         Some("export") => {
             let file = match args.get(1) {
                 Some(f) => PathBuf::from(f),
@@ -171,7 +183,7 @@ fn cmd_spotify(args: &[String]) -> Result<(), String> {
             }
             Ok(())
         }
-        Some(o) => Err(format!("spotify : commande inconnue '{o}' (login, playlists, import, export, logout)")),
+        Some(o) => Err(format!("spotify : commande inconnue '{o}' (login, playlists, import, sync, export, logout)")),
     }
 }
 
@@ -262,6 +274,8 @@ Platine — DJ live coding
   platine spotify login <client-id>     connecte Platine à ton compte Spotify (titres seulement, jamais le son)
   platine spotify [playlists]           tes playlists, numérotées
   platine spotify import <n|nom>        playlist → liste Platine (associée à tes fichiers, + les manquants)
+  platine spotify import likes          tes titres likés → liste « Titres likés »
+  platine spotify sync                  réimporte les playlists modifiées (et celles qui avaient des manquants)
   platine spotify export [historique]   tracklist de la dernière soirée → playlist privée
   platine spotify logout                oublie la connexion
 

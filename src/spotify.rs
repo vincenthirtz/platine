@@ -16,7 +16,7 @@ const API: &str = "https://api.spotify.com/v1";
 const ACCOUNTS: &str = "https://accounts.spotify.com";
 /// Port de retour à déclarer dans l'appli Spotify : http://127.0.0.1:8888/callback.
 pub const PORT: u16 = 8888;
-const SCOPES: &str = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public";
+const SCOPES: &str = "playlist-read-private playlist-read-collaborative playlist-modify-private playlist-modify-public user-library-read";
 /// En dessous, deux titres ne sont pas le même morceau.
 const MIN_SCORE: f32 = 0.7;
 
@@ -27,6 +27,8 @@ pub struct Track {
     pub artists: Vec<String>,
     pub ms: u64,
     pub uri: String,
+    /// Petite pochette (adresse https), vide si inconnue.
+    pub image: String,
 }
 
 impl Track {
@@ -46,7 +48,10 @@ impl Track {
             .unwrap_or_default();
         let ms = v.get("duration_ms").and_then(Value::as_u64).unwrap_or(0);
         let uri = v.get("uri").and_then(Value::as_str).unwrap_or("").to_string();
-        Some(Track { title, artists, ms, uri })
+        // Pochettes de la plus grande à la plus petite : la plus petite qui fait au moins 60 px.
+        let images: Vec<&Value> = v["album"]["images"].as_array().map(|a| a.iter().collect()).unwrap_or_default();
+        let image = images.iter().rev().find(|i| i["width"].as_u64().is_none_or(|w| w >= 60)).or(images.first()).and_then(|i| i["url"].as_str()).filter(|u| u.starts_with("https://")).unwrap_or("").to_string();
+        Some(Track { title, artists, ms, uri, image })
     }
 }
 
@@ -55,6 +60,8 @@ pub struct Playlist {
     pub id: String,
     pub name: String,
     pub count: u64,
+    /// Empreinte de la version (change à chaque modification de la playlist).
+    pub snapshot: String,
 }
 
 // ─── Correspondance avec tes fichiers ─────────────────────────────────────
@@ -226,7 +233,7 @@ fn enc(s: &str) -> String {
     out
 }
 
-fn dec(s: &str) -> String {
+pub(crate) fn dec(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::new();
     let mut i = 0;
@@ -445,7 +452,13 @@ impl Session {
                 _ => {
                     let v: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
                     let msg = v["error"]["message"].as_str().unwrap_or(text.trim());
-                    let hint = if status == 403 { " (ton compte est-il Premium, et ajouté dans User Management de l'appli ?)" } else { "" };
+                    let hint = if msg.to_lowercase().contains("scope") {
+                        " — autorisation manquante : relance `platine spotify login <client-id>` une fois (nouvelle autorisation : titres likés)"
+                    } else if status == 403 {
+                        " (ton compte est-il Premium, et ajouté dans User Management de l'appli ?)"
+                    } else {
+                        ""
+                    };
                     return Err(format!("Spotify {status} : {msg}{hint}"));
                 }
             }
@@ -462,7 +475,7 @@ impl Session {
             for p in v["items"].as_array().into_iter().flatten() {
                 let count = p["items"]["total"].as_u64().or(p["tracks"]["total"].as_u64()).unwrap_or(0);
                 if let (Some(id), Some(name)) = (p["id"].as_str(), p["name"].as_str()) {
-                    out.push(Playlist { id: id.into(), name: name.into(), count });
+                    out.push(Playlist { id: id.into(), name: name.into(), count, snapshot: p["snapshot_id"].as_str().unwrap_or("").to_string() });
                 }
             }
             match v["next"].as_str() {
@@ -493,14 +506,53 @@ impl Session {
         Ok(v["tracks"]["items"].as_array().into_iter().flatten().filter_map(Track::from_json).collect())
     }
 
+    /// Tes titres likés, les plus récents d'abord (5000 au plus).
+    pub fn liked(&mut self) -> Result<Vec<Track>, String> {
+        let mut out = Vec::new();
+        let mut url = format!("{API}/me/tracks?limit=50");
+        loop {
+            let v = self.call("GET", &url, None)?;
+            for it in v["items"].as_array().into_iter().flatten() {
+                let t = if it["track"].is_object() { &it["track"] } else { &it["item"] };
+                out.extend(Track::from_json(t));
+            }
+            match v["next"].as_str() {
+                Some(n) if out.len() < 5000 => url = n.to_string(),
+                _ => return Ok(out),
+            }
+        }
+    }
+
+    /// Crée une playlist vide ; rend (id, lien).
+    pub fn new_playlist(&mut self, name: &str, description: &str, public: bool) -> Result<(String, String), String> {
+        let v = self.call("POST", &format!("{API}/me/playlists"), Some(&json!({ "name": name, "public": public, "description": description })))?;
+        let id = v["id"].as_str().ok_or("Spotify n'a pas créé la playlist")?.to_string();
+        Ok((id, v["external_urls"]["spotify"].as_str().unwrap_or("").to_string()))
+    }
+
+    /// Ajoute des morceaux à la fin d'une playlist (par paquets de 100).
+    pub fn add(&mut self, id: &str, uris: &[String]) -> Result<(), String> {
+        for chunk in uris.chunks(100) {
+            self.call("POST", &format!("{API}/playlists/{}/items", enc(id)), Some(&json!({ "uris": chunk })))?;
+        }
+        Ok(())
+    }
+
     /// Crée une playlist privée et y met les morceaux ; rend son lien.
     pub fn create(&mut self, name: &str, description: &str, uris: &[String]) -> Result<String, String> {
-        let v = self.call("POST", &format!("{API}/me/playlists"), Some(&json!({ "name": name, "public": false, "description": description })))?;
-        let id = v["id"].as_str().ok_or("Spotify n'a pas créé la playlist")?.to_string();
-        for chunk in uris.chunks(100) {
-            self.call("POST", &format!("{API}/playlists/{}/items", enc(&id)), Some(&json!({ "uris": chunk })))?;
+        let (id, url) = self.new_playlist(name, description, false)?;
+        self.add(&id, uris)?;
+        Ok(url)
+    }
+
+    /// Le morceau Spotify d'un fichier (nom, dossier), s'il est sûr.
+    pub fn find_file(&mut self, name: &str, folder: &str) -> Result<Option<Track>, String> {
+        let q = query_of(name);
+        if q.is_empty() {
+            return Ok(None);
         }
-        Ok(v["external_urls"]["spotify"].as_str().unwrap_or("").to_string())
+        let hits = self.search(&q)?;
+        Ok(hits.into_iter().map(|t| { let s = score(&t, name, folder); (t, s) }).filter(|(_, s)| *s >= MIN_SCORE).max_by(|a, b| a.1.total_cmp(&b.1)).map(|(t, _)| t))
     }
 }
 
@@ -515,13 +567,127 @@ pub struct Imported {
     pub missing_file: Option<PathBuf>,
 }
 
-/// Importe la playlist `which` (n° ou nom) en liste Platine, associée aux fichiers de `lib`.
+/// Nom de liste et identifiant de synchro des titres likés.
+pub const LIKES: &str = "Titres likés";
+const LIKES_ID: &str = "likes";
+
+/// `spotify import likes` (ou « likés », « liked ») : les titres likés plutôt qu'une playlist.
+pub fn is_likes(which: &str) -> bool {
+    matches!(fold(which.trim()).as_str(), "likes" | "like" | "liked" | "likes titres" | "titres likes" | "favoris" | "coups de coeur")
+}
+
+/// Importe la playlist `which` (n° ou nom, ou `likes`) en liste Platine, associée aux fichiers de `lib`.
 /// Les morceaux absents sont écrits dans « NOM — manquants.txt » à côté (à acheter).
+/// L'import est retenu pour `spotify sync`.
 pub fn import(s: &mut Session, which: &str, lib: &[Entry], dir: &Path) -> Result<Imported, String> {
+    let (id, title, snapshot, tracks) = if is_likes(which) {
+        (LIKES_ID.to_string(), LIKES.to_string(), String::new(), s.liked()?)
+    } else {
+        let pls = s.playlists()?;
+        let p = pick(&pls, which)?.clone();
+        let tracks = s.tracks(&p.id)?;
+        (p.id, p.name, p.snapshot, tracks)
+    };
+    let r = import_tracks(&title, &tracks, lib, dir)?;
+    let mut known = Synced::load(dir);
+    known.set(Synced { id, snapshot, missing: r.missing.len(), name: title });
+    known.save(dir)?;
+    Ok(r)
+}
+
+/// Une playlist déjà importée (fichier « spotify-sync.txt » à côté des listes).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Synced {
+    pub id: String,
+    pub snapshot: String,
+    pub missing: usize,
+    pub name: String,
+}
+
+#[derive(Debug, Default, PartialEq)]
+pub struct SyncList(pub Vec<Synced>);
+
+impl Synced {
+    fn load(dir: &Path) -> SyncList {
+        let text = std::fs::read_to_string(dir.join("spotify-sync.txt")).unwrap_or_default();
+        SyncList(
+            text.lines()
+                .filter(|l| !l.starts_with('#'))
+                .filter_map(|l| {
+                    let mut f = l.splitn(4, '\t');
+                    Some(Synced { id: f.next()?.into(), snapshot: f.next()?.into(), missing: f.next()?.parse().ok()?, name: f.next()?.into() })
+                })
+                .collect(),
+        )
+    }
+}
+
+impl SyncList {
+    fn set(&mut self, s: Synced) {
+        match self.0.iter_mut().find(|x| x.id == s.id) {
+            Some(x) => *x = s,
+            None => self.0.push(s),
+        }
+    }
+
+    fn save(&self, dir: &Path) -> Result<(), String> {
+        std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        let mut out = String::from("# Platine — playlists Spotify importées (pour `spotify sync`) : id, version, manquants, nom\n");
+        for s in &self.0 {
+            out.push_str(&format!("{}\t{}\t{}\t{}\n", s.id, s.snapshot, s.missing, s.name));
+        }
+        std::fs::write(dir.join("spotify-sync.txt"), out).map_err(|e| e.to_string())
+    }
+}
+
+/// Que faire d'une playlist déjà importée : `None` = à jour.
+fn needs_sync(known: &Synced, now: Option<&Playlist>) -> Option<&'static str> {
+    match now {
+        _ if known.id == LIKES_ID => Some("titres likés relus"),
+        None => None,
+        Some(p) if p.snapshot != known.snapshot => Some("modifiée sur Spotify"),
+        Some(_) if known.missing > 0 => Some("manquants recherchés dans ta bibliothèque"),
+        Some(_) => None,
+    }
+}
+
+/// `spotify sync` : réimporte les playlists modifiées depuis leur import, et celles qui avaient
+/// des manquants (tes nouveaux fichiers peuvent les combler). Rend les lignes du compte rendu.
+pub fn sync(s: &mut Session, lib: &[Entry], dir: &Path) -> Result<Vec<String>, String> {
+    let mut known = Synced::load(dir);
+    if known.0.is_empty() {
+        return Ok(vec!["rien à synchroniser : importe d'abord une playlist (`spotify import N`, ou `spotify import likes`)".into()]);
+    }
     let pls = s.playlists()?;
-    let p = pick(&pls, which)?.clone();
-    let tracks = s.tracks(&p.id)?;
-    let (found, missing) = match_playlist(&tracks, lib);
+    let mut out = Vec::new();
+    for k in known.0.clone() {
+        let now = pls.iter().find(|p| p.id == k.id);
+        if k.id != LIKES_ID && now.is_none() {
+            out.push(format!("· « {} » : n'est plus dans ton compte Spotify (liste gardée telle quelle)", k.name));
+            continue;
+        }
+        let Some(why) = needs_sync(&k, now) else {
+            out.push(format!("· « {} » : à jour", k.name));
+            continue;
+        };
+        let (tracks, snapshot, name) = match now {
+            Some(p) => (s.tracks(&p.id)?, p.snapshot.clone(), p.name.clone()),
+            None => (s.liked()?, String::new(), LIKES.to_string()),
+        };
+        let r = import_tracks(&name, &tracks, lib, dir)?;
+        let gained = k.missing.saturating_sub(r.missing.len());
+        let more = if gained > 0 { format!(", {gained} manquant(s) retrouvé(s)") } else { String::new() };
+        out.push(format!("✓ « {name} » ({why}) : {} / {} dans ta bibliothèque{more}", r.found.len(), r.total));
+        known.set(Synced { id: k.id.clone(), snapshot, missing: r.missing.len(), name });
+    }
+    known.save(dir)?;
+    Ok(out)
+}
+
+/// Écrit la liste `title` (m3u8) avec les fichiers trouvés, et les manquants à côté.
+pub fn import_tracks(title: &str, tracks: &[Track], lib: &[Entry], dir: &Path) -> Result<Imported, String> {
+    let (found, missing) = match_playlist(tracks, lib);
+    let p = Playlist { id: String::new(), name: title.to_string(), count: 0, snapshot: String::new() };
     let name = safe_name(&p.name);
     let mut c = Crate { file: dir.join(format!("{name}.m3u8")), ..Crate::new(&name) };
     for (_, i, _) in &found {
@@ -584,11 +750,8 @@ pub struct Exported {
 pub fn export(s: &mut Session, played: &[(String, String)], title: &str) -> Result<Exported, String> {
     let (mut uris, mut missing) = (Vec::<String>::new(), Vec::new());
     for (name, folder) in played {
-        let q = query_of(name);
-        let hits = if q.is_empty() { Vec::new() } else { s.search(&q)? };
-        let best = hits.iter().map(|t| (t, score(t, name, folder))).filter(|(_, sc)| *sc >= MIN_SCORE).max_by(|a, b| a.1.total_cmp(&b.1));
-        match best {
-            Some((t, _)) if !uris.contains(&t.uri) => uris.push(t.uri.clone()),
+        match s.find_file(name, folder)? {
+            Some(t) if !uris.contains(&t.uri) => uris.push(t.uri),
             Some(_) => {}
             None => missing.push(name.clone()),
         }
@@ -598,6 +761,113 @@ pub fn export(s: &mut Session, played: &[(String, String)], title: &str) -> Resu
     }
     let url = s.create(title, "Tracklist jouée avec Platine", &uris)?;
     Ok(Exported { url, added: uris.len(), missing })
+}
+
+// ─── Pendant la soirée ────────────────────────────────────────────────────
+
+/// Connecté (un jeton est gardé) : les fonctions Spotify de la soirée peuvent s'activer.
+pub fn connected() -> bool {
+    auth_file().exists()
+}
+
+/// État de la playlist de la soirée, lu par la console et les pages.
+#[derive(Clone, Debug, Default)]
+pub struct LiveState {
+    pub id: String,
+    pub url: String,
+    pub public: bool,
+    pub added: usize,
+    pub missing: Vec<String>,
+    pub error: Option<String>,
+}
+
+/// `spotify live` : la playlist de la soirée, tenue à jour en arrière-plan à chaque morceau noté.
+pub struct LiveList {
+    tx: std::sync::mpsc::Sender<(String, String)>,
+    pub state: std::sync::Arc<std::sync::Mutex<LiveState>>,
+}
+
+impl LiveList {
+    /// Crée la playlist (ou reprend `existing` : id et lien), y met `catch_up`, puis chaque `push`.
+    pub fn start(title: String, public: bool, existing: Option<(String, String)>, catch_up: Vec<(String, String)>) -> LiveList {
+        let (tx, rx) = std::sync::mpsc::channel::<(String, String)>();
+        let state = std::sync::Arc::new(std::sync::Mutex::new(LiveState { public, ..Default::default() }));
+        let st = state.clone();
+        std::thread::spawn(move || {
+            let set = |f: &dyn Fn(&mut LiveState)| {
+                if let Ok(mut s) = st.lock() {
+                    f(&mut s);
+                }
+            };
+            let fail = |e: String| {
+                crate::live::say(format!("  ✗ Spotify : {e}"));
+                set(&|s| s.error = Some(e.clone()));
+            };
+            let mut s = match Session::open() {
+                Ok(s) => s,
+                Err(e) => return fail(e),
+            };
+            let (id, url, mut have) = match existing {
+                Some((id, url)) => {
+                    let have: std::collections::HashSet<String> = s.tracks(&id).map(|t| t.into_iter().map(|t| t.uri).collect()).unwrap_or_default();
+                    crate::live::say(format!("  ♪ Spotify : playlist de la soirée reprise ({} morceau(x)) — {url}", have.len()));
+                    (id, url, have)
+                }
+                None => match s.new_playlist(&title, "Tracklist en direct, jouée avec Platine", public) {
+                    Ok((id, url)) => {
+                        let vis = if public { "publique" } else { "privée" };
+                        crate::live::say(format!("  ♪ Spotify : playlist {vis} « {title} » — {url}"));
+                        (id, url, Default::default())
+                    }
+                    Err(e) => return fail(e),
+                },
+            };
+            set(&|x| {
+                x.id = id.clone();
+                x.url = url.clone();
+            });
+            for (name, folder) in catch_up.into_iter().chain(rx) {
+                match s.find_file(&name, &folder) {
+                    Ok(Some(t)) if have.contains(&t.uri) => {}
+                    Ok(Some(t)) => match s.add(&id, std::slice::from_ref(&t.uri)) {
+                        Ok(()) => {
+                            have.insert(t.uri.clone());
+                            set(&|x| x.added += 1);
+                            crate::live::say(format!("  ♪ Spotify : + {}", t.label()));
+                        }
+                        Err(e) => fail(e),
+                    },
+                    Ok(None) => {
+                        set(&|x| x.missing.push(name.clone()));
+                        crate::live::say(format!("  ♪ Spotify : « {name} » introuvable dans le catalogue (pas ajouté)"));
+                    }
+                    Err(e) => fail(e),
+                }
+            }
+        });
+        LiveList { tx, state }
+    }
+
+    /// Un morceau noté dans l'historique (nom de fichier, dossier).
+    pub fn push(&self, name: String, folder: String) {
+        let _ = self.tx.send((name, folder));
+    }
+
+    pub fn snapshot(&self) -> LiveState {
+        self.state.lock().map(|s| s.clone()).unwrap_or_default()
+    }
+}
+
+/// Recherche dans le catalogue pour la page des demandes : une connexion partagée, ouverte au premier besoin.
+pub fn searcher() -> impl Fn(&str) -> Result<Vec<Track>, String> + Send + Sync + 'static {
+    let session: std::sync::Mutex<Option<Session>> = std::sync::Mutex::new(None);
+    move |q| {
+        let mut g = session.lock().map_err(|_| "recherche indisponible".to_string())?;
+        if g.is_none() {
+            *g = Some(Session::open()?);
+        }
+        g.as_mut().map_or(Ok(Vec::new()), |s| s.search(q))
+    }
 }
 
 /// Nom de fichier et dernier dossier d'un morceau (pour l'export).
@@ -611,7 +881,7 @@ mod tests {
     use super::*;
 
     fn t(title: &str, artists: &[&str]) -> Track {
-        Track { title: title.into(), artists: artists.iter().map(|a| a.to_string()).collect(), ms: 0, uri: format!("spotify:track:{title}") }
+        Track { title: title.into(), artists: artists.iter().map(|a| a.to_string()).collect(), ms: 0, uri: format!("spotify:track:{title}"), image: String::new() }
     }
 
     #[test]
@@ -667,7 +937,7 @@ mod tests {
 
     #[test]
     fn choix_de_la_playlist_et_noms() {
-        let pls: Vec<Playlist> = ["Warm-up", "Soirée techno", "Techno peak"].iter().enumerate().map(|(i, n)| Playlist { id: i.to_string(), name: n.to_string(), count: 0 }).collect();
+        let pls: Vec<Playlist> = ["Warm-up", "Soirée techno", "Techno peak"].iter().enumerate().map(|(i, n)| Playlist { id: i.to_string(), name: n.to_string(), count: 0, snapshot: String::new() }).collect();
         assert_eq!(pick(&pls, "2").unwrap().name, "Soirée techno");
         assert_eq!(pick(&pls, "warm").unwrap().name, "Warm-up");
         assert_eq!(pick(&pls, "soiree").unwrap().name, "Soirée techno");
@@ -676,6 +946,30 @@ mod tests {
         assert_eq!(safe_name("AC/DC: best of?"), "AC DC best of");
         assert_eq!(safe_name("..."), "Spotify");
         assert_eq!(query_of("Daft Punk - One More Time (Extended Mix)"), "daft punk one more time");
+    }
+
+    #[test]
+    fn synchro_et_titres_likes() {
+        assert!(is_likes("likes") && is_likes("Titres likés") && is_likes("liked") && !is_likes("Techno"));
+        let k = |id: &str, snap: &str, missing| Synced { id: id.into(), snapshot: snap.into(), missing, name: "x".into() };
+        let p = |snap: &str| Playlist { id: "p".into(), name: "x".into(), count: 0, snapshot: snap.into() };
+        assert_eq!(needs_sync(&k("p", "v1", 0), Some(&p("v1"))), None, "à jour");
+        assert!(needs_sync(&k("p", "v1", 0), Some(&p("v2"))).is_some(), "modifiée");
+        assert!(needs_sync(&k("p", "v1", 3), Some(&p("v1"))).is_some(), "des manquants à rechercher");
+        assert!(needs_sync(&k(LIKES_ID, "", 0), None).is_some(), "les likés sont toujours relus");
+        // Le fichier de suivi : relu tel quel, mis à jour sans doublon.
+        let dir = std::env::temp_dir().join(format!("platine-sync-{}", std::process::id()));
+        let mut l = SyncList::default();
+        l.set(k("p", "v1", 2));
+        l.set(k(LIKES_ID, "", 0));
+        l.set(k("p", "v2", 0));
+        l.save(&dir).unwrap();
+        assert_eq!(Synced::load(&dir), SyncList(vec![k("p", "v2", 0), k(LIKES_ID, "", 0)]));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Pochette : la plus petite d'au moins 60 px.
+        let v = json!({ "type": "track", "name": "Strobe", "artists": [{ "name": "deadmau5" }], "duration_ms": 1, "uri": "spotify:track:1",
+            "album": { "images": [{ "url": "https://i.scdn.co/640", "width": 640 }, { "url": "https://i.scdn.co/300", "width": 300 }, { "url": "https://i.scdn.co/64", "width": 64 }] } });
+        assert_eq!(Track::from_json(&v).unwrap().image, "https://i.scdn.co/64");
     }
 
     #[test]

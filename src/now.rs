@@ -28,6 +28,8 @@ pub struct State {
     pub key: Option<String>,
     /// Morceaux précédents (le plus récent d'abord).
     pub history: Vec<String>,
+    /// Playlist publique de la soirée (`spotify live`), vide sinon.
+    pub playlist: String,
 }
 
 impl State {
@@ -39,6 +41,8 @@ impl State {
             "bpm": (self.bpm * 10.0).round() / 10.0,
             "key": self.key.clone().unwrap_or_default(),
             "history": self.history,
+            "playlist": self.playlist,
+            "playlist_qr": if self.playlist.is_empty() { String::new() } else { crate::demandes::qr_svg(&self.playlist).unwrap_or_default() },
         })
     }
 
@@ -140,13 +144,18 @@ const PAGE: &str = r#"<!DOCTYPE html>
   body.ecran #artist { font-size: 4vw; } body.ecran #title { font-size: 7vw; } body.ecran #meta { font-size: 2.4vw; }
   body.ecran #history { font-size: 2vw; }
   .vide { opacity: 0 !important; }
+  #pl { display: none; position: fixed; right: 3vw; bottom: 3vw; text-align: center; font-size: 1.6vw; opacity: .85; }
+  #pl svg { width: 12vw; height: 12vw; display: block; margin-bottom: .6vw; border-radius: .6vw; }
+  body.ecran #pl.on { display: block; }
 </style></head>
 <body><div id="card" class="vide"><div id="artist"></div><div id="title"></div><div id="meta"></div><div id="history"></div></div>
+<div id="pl"><div id="qr"></div>la playlist de ce soir</div>
 <script>
   const q = new URLSearchParams(location.search);
   if (q.has('ecran')) document.body.classList.add('ecran');
   const histo = q.has('historique') || q.has('ecran');
   let last = '';
+  let lastQr = '';
   async function tick() {
     try {
       const s = await (await fetch('now.json', { cache: 'no-store' })).json();
@@ -162,6 +171,10 @@ const PAGE: &str = r#"<!DOCTYPE html>
       }
       document.getElementById('meta').textContent = s.title ? [s.bpm ? s.bpm + ' bpm' : '', s.key].filter(Boolean).join(' · ') : '';
       document.getElementById('history').textContent = histo && s.history.length ? 'avant : ' + s.history.slice(0, 3).join(' · ') : '';
+      // QR code de la playlist (SVG fabriqué par Platine, jamais du texte venu d'ailleurs).
+      const pl = document.getElementById('pl');
+      if (s.playlist_qr !== lastQr) { document.getElementById('qr').innerHTML = s.playlist_qr; lastQr = s.playlist_qr; }
+      pl.classList.toggle('on', !!s.playlist_qr);
     } catch (e) { /* Platine fermé : on réessaie */ }
   }
   tick(); setInterval(tick, 1000);
@@ -183,7 +196,7 @@ mod tests {
     #[test]
     fn page_et_etat() {
         let srv = Server::start(false, 18_090).unwrap();
-        srv.set(&State { name: "Daft Punk - One More Time".into(), bpm: 122.04, key: Some("8A".into()), history: vec!["Avant".into()] });
+        srv.set(&State { name: "Daft Punk - One More Time".into(), bpm: 122.04, key: Some("8A".into()), history: vec!["Avant".into()], playlist: "https://open.spotify.com/playlist/abc".into() });
         let get = |path: &str| {
             let mut s = TcpStream::connect(srv.addr).unwrap();
             write!(s, "GET {path} HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
@@ -198,6 +211,7 @@ mod tests {
         assert_eq!(body["title"], "One More Time");
         assert_eq!(body["bpm"], 122.0);
         assert_eq!(body["history"][0], "Avant");
+        assert!(body["playlist_qr"].as_str().unwrap().starts_with("<svg"));
         assert!(get("/?ecran").contains("en ce moment"));
         assert!(get("/secret").starts_with("HTTP/1.1 404"));
         assert!(srv.url().starts_with("http://127.0.0.1:"));

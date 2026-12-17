@@ -27,6 +27,13 @@ const MAX_CONN: usize = 16;
 const COOLDOWN: Duration = Duration::from_secs(60);
 /// Votes à partir desquels la console prévient.
 const MILESTONES: &[u32] = &[3, 5, 10, 20, 50];
+/// Recherches Spotify : par téléphone et en tout, par minute ; pause après un quota épuisé.
+const SEARCH_PER_IP: u32 = 20;
+const SEARCH_ALL: u32 = 60;
+const QUOTA_PAUSE: Duration = Duration::from_secs(600);
+
+/// Recherche dans le catalogue Spotify (fournie par la console quand Spotify est connecté).
+pub type SearchFn = dyn Fn(&str) -> Result<Vec<crate::spotify::Track>, String> + Send + Sync;
 
 #[derive(Clone, Debug, PartialEq)]
 pub struct Request {
@@ -38,6 +45,8 @@ pub struct Request {
     pub played: bool,
     /// Le fichier de la bibliothèque qui correspond (rempli par la console).
     pub found: Option<PathBuf>,
+    /// Le morceau choisi dans les suggestions Spotify (plus sûr que le texte libre).
+    pub track: Option<crate::spotify::Track>,
 }
 
 /// Ce que la console doit annoncer.
@@ -81,6 +90,16 @@ pub struct Board {
     /// Morceau qui joue (affiché en haut de la page).
     pub now: String,
     pub news: Vec<News>,
+    /// Lien de la playlist de la soirée (`spotify live`), vide sinon.
+    pub playlist: String,
+    /// Recherche Spotify proposée sur la page.
+    pub search_on: bool,
+    /// Morceaux proposés par la recherche : seuls ceux-là sont acceptés comme choix Spotify.
+    served: HashMap<String, crate::spotify::Track>,
+    cache: HashMap<String, Vec<crate::spotify::Track>>,
+    searches: HashMap<IpAddr, (Instant, u32)>,
+    searches_all: Option<(Instant, u32)>,
+    paused_until: Option<Instant>,
 }
 
 /// Texte d'un invité : sans caractères de contrôle, espaces resserrés, 80 caractères au plus.
@@ -91,10 +110,19 @@ pub fn clean(text: &str) -> Option<String> {
 }
 
 impl Board {
-    pub fn ask(&mut self, ip: IpAddr, text: &str, now: Instant, clock: &str) -> Outcome {
-        let Some(text) = clean(text) else { return Outcome::Invalid };
-        // Déjà demandé : c'est un vote.
-        if let Some(id) = self.reqs.iter().find(|r| !r.played && fold(&r.text) == fold(&text)).map(|r| r.id) {
+    /// Une demande : texte libre, ou `uri` d'un morceau que la recherche a proposé.
+    pub fn ask(&mut self, ip: IpAddr, text: &str, uri: Option<&str>, now: Instant, clock: &str) -> Outcome {
+        let track = uri.and_then(|u| self.served.get(u)).cloned();
+        let text = match &track {
+            Some(t) => t.label().chars().take(MAX_TEXT).collect(),
+            None => match clean(text) {
+                Some(t) => t,
+                None => return Outcome::Invalid,
+            },
+        };
+        // Déjà demandé (même texte, ou même morceau Spotify) : c'est un vote.
+        let same = |r: &Request| fold(&r.text) == fold(&text) || track.as_ref().is_some_and(|t| r.track.as_ref().is_some_and(|x| x.uri == t.uri));
+        if let Some(id) = self.reqs.iter().find(|r| !r.played && same(r)).map(|r| r.id) {
             return self.vote(ip, id);
         }
         if let Some(t) = self.last_ask.get(&ip)
@@ -107,7 +135,7 @@ impl Board {
         }
         self.next += 1;
         let id = self.next;
-        self.reqs.push(Request { id, text, votes: 1, at: clock.to_string(), played: false, found: None });
+        self.reqs.push(Request { id, text, votes: 1, at: clock.to_string(), played: false, found: None, track });
         self.voters.insert((ip, id));
         self.last_ask.insert(ip, now);
         self.news.push(News::New(id));
@@ -153,7 +181,54 @@ impl Board {
     /// Ce que voit la page (jamais de chemin de fichier).
     pub fn to_json(&self) -> Value {
         let list: Vec<Value> = self.ranked().iter().map(|r| json!({ "id": r.id, "text": r.text, "votes": r.votes, "played": r.played })).collect();
-        json!({ "now": self.now, "list": list })
+        json!({ "now": self.now, "list": list, "search": self.search_on, "playlist": self.playlist })
+    }
+
+    /// Avant une recherche : réponse en cache, ou refus (limites), ou feu vert (`Ok(None)`).
+    fn search_gate(&mut self, ip: IpAddr, q: &str, now: Instant) -> Result<Option<Vec<crate::spotify::Track>>, &'static str> {
+        if !self.search_on {
+            return Err("recherche Spotify fermée");
+        }
+        if self.paused_until.is_some_and(|t| now < t) {
+            return Err("recherche Spotify en pause (quota) : écris ta demande à la main");
+        }
+        if let Some(hit) = self.cache.get(&fold(q)) {
+            return Ok(Some(hit.clone()));
+        }
+        let allow = |slot: &mut (Instant, u32), max: u32| {
+            if now.duration_since(slot.0) >= Duration::from_secs(60) {
+                *slot = (now, 0);
+            }
+            slot.1 += 1;
+            slot.1 <= max
+        };
+        if !allow(self.searches.entry(ip).or_insert((now, 0)), SEARCH_PER_IP) {
+            return Err("trop de recherches : attends un peu");
+        }
+        if !allow(self.searches_all.get_or_insert((now, 0)), SEARCH_ALL) {
+            return Err("beaucoup de recherches en ce moment : réessaie dans une minute");
+        }
+        Ok(None)
+    }
+
+    /// Après une recherche : garde les résultats (cache, morceaux proposés), ou met en pause sur un quota.
+    fn search_done(&mut self, q: &str, r: &Result<Vec<crate::spotify::Track>, String>, now: Instant) {
+        match r {
+            Ok(hits) => {
+                if self.cache.len() > 300 {
+                    self.cache.clear();
+                }
+                if self.served.len() > 3000 {
+                    self.served.clear();
+                }
+                self.cache.insert(fold(q), hits.clone());
+                for t in hits {
+                    self.served.insert(t.uri.clone(), t.clone());
+                }
+            }
+            Err(e) if e.contains("quota") => self.paused_until = Some(now + QUOTA_PAUSE),
+            Err(_) => {}
+        }
     }
 }
 
@@ -187,6 +262,7 @@ pub fn find(text: &str, lib: &[Entry]) -> Option<usize> {
 pub struct Server {
     pub addr: SocketAddr,
     pub board: Arc<Mutex<Board>>,
+    search: Arc<Mutex<Option<Arc<SearchFn>>>>,
     stop: Arc<AtomicBool>,
 }
 
@@ -201,7 +277,8 @@ impl Server {
         listener.set_nonblocking(true).map_err(|e| e.to_string())?;
         let stop = Arc::new(AtomicBool::new(false));
         let board = Arc::new(Mutex::new(Board::default()));
-        let (b, sp) = (board.clone(), stop.clone());
+        let search: Arc<Mutex<Option<Arc<SearchFn>>>> = Arc::new(Mutex::new(None));
+        let (b, sp, sf) = (board.clone(), stop.clone(), search.clone());
         let busy = Arc::new(AtomicUsize::new(0));
         std::thread::spawn(move || {
             while !sp.load(Ordering::Relaxed) {
@@ -212,9 +289,9 @@ impl Server {
                             continue;
                         }
                         busy.fetch_add(1, Ordering::Relaxed);
-                        let (b, busy) = (b.clone(), busy.clone());
+                        let (b, busy, sf) = (b.clone(), busy.clone(), sf.clone());
                         std::thread::spawn(move || {
-                            serve(s, peer.ip(), &b);
+                            serve(s, peer.ip(), &b, &sf);
                             busy.fetch_sub(1, Ordering::Relaxed);
                         });
                     }
@@ -223,7 +300,17 @@ impl Server {
                 }
             }
         });
-        Ok(Server { addr, board, stop })
+        Ok(Server { addr, board, stop, search })
+    }
+
+    /// Propose la recherche Spotify sur la page (ou la retire avec `None`).
+    pub fn set_search(&self, f: Option<Arc<SearchFn>>) {
+        if let Ok(mut b) = self.board.lock() {
+            b.search_on = f.is_some();
+        }
+        if let Ok(mut s) = self.search.lock() {
+            *s = f;
+        }
     }
 
     pub fn url(&self) -> String {
@@ -246,6 +333,20 @@ pub fn qr(url: &str) -> Option<String> {
     Some(code.render::<Dense1x2>().dark_color(Dense1x2::Light).light_color(Dense1x2::Dark).quiet_zone(true).build())
 }
 
+/// Le même QR code en SVG (noir sur blanc), pour une page web.
+pub fn qr_svg(url: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(url.as_bytes()).ok()?;
+    let w = code.width();
+    let mut path = String::new();
+    for (i, c) in code.to_colors().iter().enumerate() {
+        if *c == qrcode::Color::Dark {
+            path.push_str(&format!("M{} {}h1v1h-1z", i % w + 2, i / w + 2));
+        }
+    }
+    let n = w + 4;
+    Some(format!(r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 {n} {n}" shape-rendering="crispEdges"><rect width="{n}" height="{n}" fill="#fff"/><path d="{path}" fill="#000"/></svg>"##))
+}
+
 /// Une requête HTTP lue avec ses limites : méthode, chemin, type de contenu, corps.
 fn read_request(s: &TcpStream) -> Option<(String, String, String, Vec<u8>)> {
     let mut r = BufReader::new(s.take((MAX_HEAD + MAX_BODY) as u64));
@@ -253,7 +354,7 @@ fn read_request(s: &TcpStream) -> Option<(String, String, String, Vec<u8>)> {
     r.read_line(&mut line).ok()?;
     let mut parts = line.split_whitespace();
     let method = parts.next()?.to_string();
-    let path = parts.next()?.split('?').next()?.to_string();
+    let path = parts.next()?.to_string();
     let (mut len, mut ctype, mut head) = (0usize, String::new(), line.len());
     loop {
         let mut h = String::new();
@@ -284,13 +385,50 @@ fn read_request(s: &TcpStream) -> Option<(String, String, String, Vec<u8>)> {
     Some((method, path, ctype, body))
 }
 
-fn serve(mut s: TcpStream, ip: IpAddr, board: &Mutex<Board>) {
+/// `GET /search?q=…` : jusqu'à 8 morceaux du catalogue (titre, artistes, pochette, identifiant).
+fn search_route(ip: IpAddr, q: &str, board: &Mutex<Board>, search: &Mutex<Option<Arc<SearchFn>>>) -> (&'static str, Value) {
+    let q: String = clean(q).unwrap_or_default().chars().take(60).collect();
+    if q.chars().count() < 3 {
+        return ("400 Bad Request", json!({ "msg": "3 lettres au moins" }));
+    }
+    let f = search.lock().ok().and_then(|s| s.clone());
+    let now = Instant::now();
+    let gate = match board.lock() {
+        Ok(mut b) => b.search_gate(ip, &q, now),
+        Err(_) => Err("indisponible"),
+    };
+    let hits = match (gate, f) {
+        (Err(msg), _) => return ("429 Too Many Requests", json!({ "msg": msg })),
+        (Ok(Some(hits)), _) => hits,
+        (Ok(None), None) => return ("503 Service Unavailable", json!({ "msg": "recherche Spotify fermée" })),
+        (Ok(None), Some(f)) => {
+            // Le réseau, sans tenir le tableau verrouillé.
+            let r = f(&q);
+            if let Ok(mut b) = board.lock() {
+                b.search_done(&q, &r, now);
+            }
+            match r {
+                Ok(h) => h,
+                Err(_) => return ("502 Bad Gateway", json!({ "msg": "Spotify ne répond pas : écris ta demande à la main" })),
+            }
+        }
+    };
+    let list: Vec<Value> = hits.iter().take(8).map(|t| json!({ "uri": t.uri, "title": t.title, "artists": t.artists.join(", "), "image": t.image })).collect();
+    ("200 OK", json!({ "list": list }))
+}
+
+fn serve(mut s: TcpStream, ip: IpAddr, board: &Mutex<Board>, search: &Mutex<Option<Arc<SearchFn>>>) {
     let _ = s.set_nonblocking(false);
     let _ = s.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = s.set_write_timeout(Some(Duration::from_secs(3)));
     let (status, ctype, body) = match read_request(&s) {
         None => ("400 Bad Request", "text/plain; charset=utf-8", "requête refusée".to_string()),
-        Some((m, path, ct, body)) => match (m.as_str(), path.as_str()) {
+        Some((m, target, ct, body)) => match (m.as_str(), target.split('?').next().unwrap_or("/")) {
+            ("GET", "/search") => {
+                let q = target.split_once('?').and_then(|(_, qs)| qs.split('&').find_map(|kv| kv.strip_prefix("q="))).map(crate::spotify::dec).unwrap_or_default();
+                let (st, v) = search_route(ip, &q, board, search);
+                (st, "application/json; charset=utf-8", v.to_string())
+            }
             ("GET", "/" | "/index.html") => ("200 OK", "text/html; charset=utf-8", PAGE.to_string()),
             ("GET", "/demandes.json") => ("200 OK", "application/json; charset=utf-8", board.lock().map(|b| b.to_json().to_string()).unwrap_or_default()),
             ("POST", "/ask" | "/vote") if !ct.starts_with("application/json") => ("415 Unsupported Media Type", "text/plain; charset=utf-8", "JSON attendu".into()),
@@ -298,7 +436,7 @@ fn serve(mut s: TcpStream, ip: IpAddr, board: &Mutex<Board>) {
                 let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
                 let out = match board.lock() {
                     Ok(mut b) if p == "/ask" => match v["text"].as_str() {
-                        Some(t) => b.ask(ip, t, Instant::now(), &crate::session::clock_now()),
+                        Some(t) => b.ask(ip, t, v["uri"].as_str(), Instant::now(), &crate::session::clock_now()),
                         None => Outcome::Invalid,
                     },
                     Ok(mut b) => match v["id"].as_u64() {
@@ -315,7 +453,7 @@ fn serve(mut s: TcpStream, ip: IpAddr, board: &Mutex<Board>) {
     };
     let _ = write!(
         s,
-        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; connect-src 'self'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nReferrer-Policy: no-referrer\r\nContent-Security-Policy: default-src 'none'; script-src 'unsafe-inline'; style-src 'unsafe-inline'; img-src https://i.scdn.co; connect-src 'self'; form-action 'none'; frame-ancestors 'none'\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     // Ce que le client a envoyé en trop (corps refusé) : lu et jeté, pour que la réponse lui parvienne.
@@ -342,11 +480,19 @@ const PAGE: &str = r#"<!DOCTYPE html>
   li.played .t { opacity: .45; text-decoration: line-through; }
   li button { background: #2a2a2a; min-width: 64px; }
   li button.done { background: #3a1a28; }
+  #sugg { list-style: none; padding: 0; margin: 0 0 8px; border-radius: 10px; overflow: hidden; background: #1a1a1a; }
+  #sugg li { padding: 8px 10px; border-bottom: 1px solid #262626; cursor: pointer; }
+  #sugg li:active { background: #2a2a2a; }
+  #sugg img { width: 40px; height: 40px; border-radius: 4px; object-fit: cover; }
+  #sugg .a { opacity: .6; font-size: 13px; }
+  #pl { display: none; margin: 10px 0; padding: 10px 14px; border-radius: 10px; background: #1db954; color: #000; font-weight: 600; text-decoration: none; }
 </style></head>
 <body><main>
 <h1>🎧 Demande un morceau</h1>
 <div id="now"></div>
+<a id="pl" target="_blank" rel="noopener">🎵 La playlist de ce soir sur Spotify</a>
 <form id="f"><input id="q" maxlength="80" placeholder="Artiste – titre" autocomplete="off"><button>Envoyer</button></form>
+<ul id="sugg"></ul>
 <div id="msg"></div>
 <ul id="list"></ul>
 </main>
@@ -370,6 +516,9 @@ const PAGE: &str = r#"<!DOCTYPE html>
     try {
       const s = await (await fetch('demandes.json', { cache: 'no-store' })).json();
       document.getElementById('now').textContent = s.now ? '♪ en ce moment : ' + s.now : '';
+      searchOn = s.search;
+      const pl = document.getElementById('pl');
+      if (s.playlist && s.playlist.startsWith('https://open.spotify.com/')) { pl.href = s.playlist; pl.style.display = 'block'; } else { pl.style.display = 'none'; }
       const ul = document.getElementById('list');
       ul.replaceChildren(...s.list.map(r => {
         const li = document.createElement('li');
@@ -387,10 +536,43 @@ const PAGE: &str = r#"<!DOCTYPE html>
       }));
     } catch (e) { /* DJ hors ligne : on réessaie */ }
   }
+  // Suggestions du catalogue Spotify pendant la frappe (si le DJ est connecté).
+  let searchOn = false, timer = 0, asked = '';
+  const sugg = document.getElementById('sugg');
+  const input = document.getElementById('q');
+  input.oninput = () => {
+    clearTimeout(timer);
+    const q = input.value.trim();
+    if (!searchOn || q.length < 3) { sugg.replaceChildren(); return; }
+    timer = setTimeout(async () => {
+      asked = q;
+      try {
+        const r = await fetch('search?q=' + encodeURIComponent(q));
+        const j = await r.json();
+        if (asked !== q) return;
+        if (!r.ok) { sugg.replaceChildren(); msg(j.msg || ''); return; }
+        sugg.replaceChildren(...j.list.map(t => {
+          const li = document.createElement('li');
+          li.style.display = 'flex'; li.style.gap = '10px'; li.style.alignItems = 'center';
+          if (t.image) { const img = document.createElement('img'); img.src = t.image; img.alt = ''; li.append(img); }
+          const d = document.createElement('div');
+          const ti = document.createElement('div'); ti.textContent = t.title;
+          const ar = document.createElement('div'); ar.className = 'a'; ar.textContent = t.artists;
+          d.append(ti, ar); li.append(d);
+          li.onclick = async () => {
+            sugg.replaceChildren();
+            if (await post('ask', { text: t.artists + ' — ' + t.title, uri: t.uri })) input.value = '';
+            refresh();
+          };
+          return li;
+        }));
+      } catch (e) { sugg.replaceChildren(); }
+    }, 350);
+  };
   document.getElementById('f').onsubmit = async ev => {
     ev.preventDefault();
-    const q = document.getElementById('q');
-    if (await post('ask', { text: q.value })) q.value = '';
+    sugg.replaceChildren();
+    if (await post('ask', { text: input.value })) input.value = '';
     refresh();
   };
   refresh(); setInterval(refresh, 4000);
@@ -409,17 +591,17 @@ mod tests {
     fn demandes_votes_et_limites() {
         let mut b = Board::default();
         let t0 = Instant::now();
-        assert_eq!(b.ask(ip(1), "  Daft Punk \n- One More Time\u{7} ", t0, "23:00:00"), Outcome::Added(1));
+        assert_eq!(b.ask(ip(1), "  Daft Punk \n- One More Time\u{7} ", None, t0, "23:00:00"), Outcome::Added(1));
         assert_eq!(b.reqs[0].text, "Daft Punk - One More Time");
-        assert_eq!(b.ask(ip(1), "Strobe", t0 + Duration::from_secs(10), "23:00:10"), Outcome::TooSoon(50));
+        assert_eq!(b.ask(ip(1), "Strobe", None, t0 + Duration::from_secs(10), "23:00:10"), Outcome::TooSoon(50));
         // La même demande (casse, accents) : un vote, pas un doublon.
-        assert_eq!(b.ask(ip(2), "daft punk - one more time", t0, "23:00:11"), Outcome::Voted(2));
+        assert_eq!(b.ask(ip(2), "daft punk - one more time", None, t0, "23:00:11"), Outcome::Voted(2));
         assert_eq!(b.vote(ip(2), 1), Outcome::AlreadyVoted);
         assert_eq!(b.vote(ip(1), 1), Outcome::AlreadyVoted, "l'auteur a déjà voté");
         assert_eq!(b.vote(ip(3), 1), Outcome::Voted(3));
         assert_eq!(b.vote(ip(3), 9), Outcome::Unknown);
-        assert_eq!(b.ask(ip(4), "!!", t0, "23:01:00"), Outcome::Invalid);
-        assert_eq!(b.ask(ip(4), &"a".repeat(300), t0, "23:01:00"), Outcome::Added(2));
+        assert_eq!(b.ask(ip(4), "!!", None, t0, "23:01:00"), Outcome::Invalid);
+        assert_eq!(b.ask(ip(4), &"a".repeat(300), None, t0, "23:01:00"), Outcome::Added(2));
         assert_eq!(b.get(2).unwrap().text.chars().count(), 80);
         assert_eq!(b.news, [News::New(1), News::Votes(1, 3), News::New(2)]);
         // Classement : votes, puis ancienneté ; jouées à la fin.
@@ -431,9 +613,44 @@ mod tests {
         assert!(j["list"][0].get("found").is_none(), "pas de chemin de fichier sur la page");
         assert!(b.remove(2) && !b.remove(2));
         for i in 0..MAX_REQS as u8 {
-            b.ask(IpAddr::from([10, 0, 0, i]), &format!("morceau {i}"), t0, "23:02:00");
+            b.ask(IpAddr::from([10, 0, 0, i]), &format!("morceau {i}"), None, t0, "23:02:00");
         }
-        assert_eq!(b.ask(ip(9), "encore un", t0, "23:03:00"), Outcome::Full);
+        assert_eq!(b.ask(ip(9), "encore un", None, t0, "23:03:00"), Outcome::Full);
+    }
+
+    fn track(title: &str, artist: &str) -> crate::spotify::Track {
+        crate::spotify::Track { title: title.into(), artists: vec![artist.into()], ms: 200_000, uri: format!("spotify:track:{title}"), image: "https://i.scdn.co/image/x".into() }
+    }
+
+    #[test]
+    fn recherche_spotify_limitee_et_verifiee() {
+        let mut b = Board::default();
+        let t0 = Instant::now();
+        assert!(b.search_gate(ip(1), "strobe", t0).is_err(), "fermée tant que Spotify n'est pas branché");
+        b.search_on = true;
+        assert_eq!(b.search_gate(ip(1), "strobe", t0), Ok(None));
+        b.search_done("strobe", &Ok(vec![track("Strobe", "deadmau5")]), t0);
+        assert_eq!(b.search_gate(ip(2), "STROBE", t0).unwrap().unwrap()[0].title, "Strobe", "en cache");
+        // Un morceau proposé : accepté, avec son titre exact ; un identifiant inventé : texte libre.
+        assert_eq!(b.ask(ip(1), "n'importe quoi", Some("spotify:track:Strobe"), t0, "23:00:00"), Outcome::Added(1));
+        assert_eq!(b.get(1).unwrap().text, "deadmau5 — Strobe");
+        assert!(b.get(1).unwrap().track.is_some());
+        assert_eq!(b.ask(ip(2), "Strobe remix", Some("spotify:track:Inventé"), t0, "23:00:01"), Outcome::Added(2));
+        assert!(b.get(2).unwrap().track.is_none());
+        // Le même morceau choisi par un autre : un vote.
+        assert_eq!(b.ask(ip(3), "", Some("spotify:track:Strobe"), t0, "23:00:02"), Outcome::Voted(2));
+        // Limites : 20 par téléphone et par minute.
+        for i in 0..SEARCH_PER_IP - 1 {
+            assert_eq!(b.search_gate(ip(1), &format!("q{i}"), t0), Ok(None));
+        }
+        assert!(b.search_gate(ip(1), "encore", t0).is_err());
+        assert_eq!(b.search_gate(ip(1), "encore", t0 + Duration::from_secs(61)), Ok(None), "la minute suivante");
+        // Quota épuisé : pause de 10 minutes.
+        b.search_done("x", &Err("quota Spotify épuisé".into()), t0);
+        assert!(b.search_gate(ip(5), "autre", t0 + Duration::from_secs(60)).is_err());
+        assert_eq!(b.search_gate(ip(5), "autre", t0 + Duration::from_secs(601)), Ok(None));
+        let j = b.to_json();
+        assert_eq!(j["search"], true);
     }
 
     #[test]
@@ -470,6 +687,11 @@ mod tests {
         let j = send("GET /demandes.json HTTP/1.1\r\n\r\n".into());
         assert!(j.contains("\"text\":\"Strobe\"") && j.contains("Content-Security-Policy"));
         assert_eq!(srv.board.lock().unwrap().news, [News::New(1)]);
+        assert!(send("GET /search?q=strobe HTTP/1.1\r\n\r\n".into()).starts_with("HTTP/1.1 429"), "pas de recherche sans Spotify");
+        srv.set_search(Some(Arc::new(|q: &str| Ok(vec![track(q, "Artiste")]))));
+        let r = send("GET /search?q=one+more%20time HTTP/1.1\r\n\r\n".into());
+        assert!(r.starts_with("HTTP/1.1 200") && r.contains("\"title\":\"one more time\"") && r.contains("img-src https://i.scdn.co"), "{r}");
+        assert!(send("GET /search?q=ab HTTP/1.1\r\n\r\n".into()).starts_with("HTTP/1.1 400"));
         assert!(qr(&srv.url()).is_some_and(|q| q.lines().count() > 10));
     }
 }

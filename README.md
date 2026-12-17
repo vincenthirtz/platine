@@ -260,7 +260,10 @@ Les listes sont des fichiers `.m3u8` dans `%LOCALAPPDATA%\platine\listes\`, lisi
 ### Spotify : tes playlists, pas le son
 
 Platine ne peut pas jouer la musique de Spotify. Son flux est chiffré, et depuis 2025 Spotify ne l'ouvre qu'à des logiciels partenaires (rekordbox, Serato, djay). En revanche, Platine échange des **titres** avec ton compte :
-- **importer une playlist** en liste Platine : chaque morceau est retrouvé dans tes fichiers ;
+- **importer une playlist** ou tes **titres likés** en liste Platine : chaque morceau est retrouvé dans tes fichiers ;
+- **synchroniser** les listes importées quand une playlist change sur Spotify ;
+- **remplir en direct la playlist de la soirée** pendant que tu joues, pour que le public la retrouve ;
+- **laisser le public chercher dans le catalogue** sur la page des demandes ;
 - **exporter la tracklist de la soirée** en playlist privée, à partager après le set.
 
 **Une fois** : crée ton accès (il faut un compte **Premium**, exigé par Spotify depuis 2026).
@@ -272,11 +275,30 @@ Platine ne peut pas jouer la musique de Spotify. Son flux est chiffré, et depui
 platine spotify login <client-id>      # ouvre le navigateur : accepte, c'est fini
 platine spotify                        # tes playlists, numérotées
 platine spotify import 3               # (ou un nom : import "warm up") → liste Platine
+platine spotify import likes           # tes titres likés → liste « Titres likés »
+platine spotify sync                   # réimporte ce qui a changé
 platine spotify export                 # la dernière soirée → playlist privée
 platine spotify logout
 ```
 
-En live, les mêmes opérations tournent en arrière-plan : `spotify`, `spotify import 3`, `spotify export`. La connexion, elle, se fait dans un terminal.
+En live, les mêmes opérations tournent en arrière-plan : `spotify`, `spotify import 3`, `spotify import likes`, `spotify sync`, `spotify export`. La connexion, elle, se fait dans un terminal.
+
+**Titres likés** : Platine demande désormais aussi l'autorisation de lire ta bibliothèque. Si Spotify répond « autorisation manquante », relance une fois `platine spotify login <client-id>`. Platine importe jusqu'à 5000 titres likés, les plus récents d'abord.
+
+**Synchro** : chaque import est retenu dans `listes\spotify-sync.txt`. `spotify sync` compare l'empreinte de chaque playlist (Spotify la change à chaque modification) et réimporte celles qui ont changé. Il réimporte aussi celles qui avaient des manquants, au cas où tu aurais ajouté les fichiers depuis, et relit toujours les titres likés. Une playlist supprimée de ton compte garde sa liste telle quelle.
+
+**Playlist de la soirée en direct** (`spotify live`) : Platine crée « Platine — soirée du JJ/MM/AAAA » et y ajoute chaque morceau dès qu'il est noté dans l'historique (30 s dans la salle), en arrière-plan. Les morceaux déjà joués ce soir-là sont rattrapés au lancement.
+
+| | |
+|---|---|
+| `spotify live` | playlist **publique** : visible sur ton profil, son lien et son QR code s'affichent dans la console, sur la page des demandes et sur l'écran de salle (`now`, `?ecran`) |
+| `spotify live prive` | playlist privée, pour toi seul (rien n'est affiché au public) |
+| `spotify live ?` | lien, nombre de morceaux ajoutés, morceaux introuvables, QR code |
+| `spotify live off` | n'ajoute plus rien ; la playlist reste dans ton compte |
+
+Un morceau introuvable dans le catalogue (edit perso, bootleg, promo) n'est pas ajouté, et la console le signale. Après un plantage, `restore` reprend la même playlist sans doublons.
+
+**Recherche pour le public** : si Spotify est connecté, la page des demandes (`demandes on`) propose des suggestions du catalogue pendant la frappe, avec la pochette. Une demande choisie dans la liste arrive avec son titre exact, et Platine la retrouve dans ta bibliothèque avec la même correspondance que pour les imports. Les recherches passent par ton compte : 20 par minute et par téléphone, 60 par minute en tout, résultats gardés en mémoire. Si Spotify annonce un quota épuisé, la recherche s'arrête 10 minutes et la page revient au texte libre. Seuls les morceaux que la page a proposés sont acceptés comme choix Spotify : un invité ne peut pas en inventer un.
 
 **Correspondance** : un morceau Spotify est rapproché d'un fichier par son titre et son artiste. L'artiste peut être dans le nom du fichier ou dans son dossier. La comparaison ignore les accents et les mentions « Extended Mix », « Radio Edit », « feat. », « 2011 Remaster ». Elle ne confond pas les versions : un remix, un dub ou une version live n'est pas l'original. Les correspondances peu sûres sont signalées `? à vérifier`. Les morceaux introuvables sont listés dans `NOM — manquants.txt`, à côté de la liste : c'est ta liste d'achats. Réimporter une playlist remplace la liste du même nom.
 
@@ -753,7 +775,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.8.0.vsix --force
+code --install-extension platine-dj-0.9.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -765,7 +787,7 @@ src/
   live.rs     sortie et entrée audio (cpal, reconnexion), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
   tui.rs      interface plein écran (ratatui), bibliothèque, raccourcis du deck actif
   library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8
-  spotify.rs  Spotify (OAuth PKCE, API Web) : playlists → listes associées à tes fichiers, tracklist → playlist
+  spotify.rs  Spotify (OAuth PKCE, API Web) : playlists et titres likés → listes associées à tes fichiers, synchro, playlist de la soirée en direct, recherche pour le public, tracklist → playlist
   structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses, cues automatiques
   now.rs      page « en ce moment » (petit serveur HTTP local, lecture seule) pour OBS ou un écran
   demandes.rs demandes du public : page sur le réseau local, votes, limites, QR code, correspondance avec la bibliothèque

@@ -471,6 +471,8 @@ pub struct Control {
     pub now: Option<crate::now::Server>,
     /// Demandes du public (page sur le réseau local).
     pub crowd: Option<crate::demandes::Server>,
+    /// Playlist Spotify de la soirée, tenue à jour en direct.
+    pub spotify_live: Option<crate::spotify::LiveList>,
     now_state: crate::now::State,
     pub music_root: Option<PathBuf>,
     pub scanning: bool,
@@ -596,6 +598,7 @@ impl Control {
             rec: None,
             now: None,
             crowd: None,
+            spotify_live: None,
             now_state: Default::default(),
             music_root: None,
             scanning: false,
@@ -734,6 +737,10 @@ impl Control {
         }
         for d in logged {
             self.rec_mark(d, self.heard[d]);
+            if let (Some(l), Some(m)) = (&self.spotify_live, self.media[d].as_ref()) {
+                let (name, folder) = crate::spotify::name_and_folder(&m.path, &m.name);
+                l.push(name, folder);
+            }
         }
     }
 
@@ -807,6 +814,12 @@ impl Control {
         if let Some(f) = &self.tracklist.file {
             let _ = writeln!(s, "tracklist {}", f.display());
         }
+        if let Some(l) = &self.spotify_live {
+            let st = l.snapshot();
+            if !st.id.is_empty() {
+                let _ = writeln!(s, "spotify_live {} {} {}", u8::from(st.public), st.id, st.url);
+            }
+        }
         for d in 0..DECKS {
             let st = &self.strips[d];
             let _ = writeln!(s, "strip {} {} {} {} {} {} {}", l(d), st.vol, st.eq[0], st.eq[1], st.eq[2], st.filter, st.assign);
@@ -861,6 +874,12 @@ impl Control {
                 "tracklist" => {
                     if let Some(t) = crate::session::Tracklist::load(Path::new(rest)) {
                         self.tracklist = t;
+                    }
+                }
+                "spotify_live" => {
+                    let mut f = rest.splitn(3, ' ');
+                    if let (Some(public), Some(id), Some(url)) = (f.next(), f.next(), f.next()) {
+                        self.spotify_live = Some(crate::spotify::LiveList::start(String::new(), public == "1", Some((id.to_string(), url.to_string())), Vec::new()));
                     }
                 }
                 "strip" => {
@@ -2019,7 +2038,8 @@ impl Control {
         let cur = self.mix_target(shared).and_then(|(d, _)| self.media[d].as_ref().filter(|m| !m.loading).map(|m| (m.name.clone(), shared.deck(d).bpm, m.meta.key.clone())));
         let (name, bpm, key) = cur.unwrap_or_default();
         let history: Vec<String> = self.tracklist.played.iter().rev().map(|p| p.name.clone()).filter(|n| *n != name).take(5).collect();
-        let st = crate::now::State { name, bpm: (bpm * 10.0).round() / 10.0, key: key.filter(|k| k != "?"), history };
+        let playlist = self.spotify_live.as_ref().map(|l| l.snapshot()).filter(|s| s.public).map(|s| s.url).unwrap_or_default();
+        let st = crate::now::State { name, bpm: (bpm * 10.0).round() / 10.0, key: key.filter(|k| k != "?"), history, playlist };
         if st != self.now_state {
             if st.name != self.now_state.name {
                 let _ = std::fs::write(media::data_dir().join("en-cours.txt"), st.line());
@@ -2046,6 +2066,10 @@ impl Control {
                     }
                 }
                 out.push_str("\n    les invités du même Wi-Fi scannent le QR code, proposent un morceau et votent (une demande par minute et par téléphone)");
+                if crate::spotify::connected() {
+                    s.set_search(Some(std::sync::Arc::new(crate::spotify::searcher())));
+                    out.push_str("\n    recherche Spotify sur la page : les invités choisissent dans le catalogue (20 recherches par minute et par téléphone, 60 en tout)");
+                }
                 out.push_str("\n    réseau local seulement · le pare-feu Windows peut demander d'autoriser Platine · `demandes` : la liste · `demandes off` : fermer");
                 say(out);
                 self.crowd = Some(s);
@@ -2058,13 +2082,20 @@ impl Control {
     fn crowd_tick(&mut self, shared: &Shared) {
         let Some(srv) = &self.crowd else { return };
         let now = self.mix_target(shared).and_then(|(d, _)| self.media[d].as_ref().filter(|m| !m.loading).map(|m| m.name.clone())).unwrap_or_default();
+        let playlist = self.spotify_live.as_ref().map(|l| l.snapshot()).filter(|s| s.public).map(|s| s.url).unwrap_or_default();
         let Ok(mut b) = srv.board.lock() else { return };
         b.now = now;
+        b.playlist = playlist;
         for n in std::mem::take(&mut b.news) {
             match n {
                 crate::demandes::News::New(id) => {
-                    let Some(text) = b.get(id).map(|r| r.text.clone()) else { continue };
-                    let found = crate::demandes::find(&text, &self.library).map(|i| self.library[i].path.clone());
+                    let Some((text, track)) = b.get(id).map(|r| (r.text.clone(), r.track.clone())) else { continue };
+                    // Choisi dans le catalogue Spotify : la correspondance des imports ; sinon les mots du texte.
+                    let hit = match &track {
+                        Some(t) => crate::spotify::best_match(t, &self.library).map(|(i, _)| i),
+                        None => crate::demandes::find(&text, &self.library),
+                    };
+                    let found = hit.map(|i| self.library[i].path.clone());
                     let what = match &found {
                         Some(p) => format!("dans ta bibliothèque : {} · `demandes load b {id}`", p.file_stem().unwrap_or_default().to_string_lossy()),
                         None if self.library.is_empty() => "bibliothèque vide : `music <dossier>`".into(),
@@ -2205,6 +2236,73 @@ impl Control {
                 say(format!("  ✓ playlist privée « {title} » : {} morceau(x) — {}", r.added, r.url));
                 for m in &r.missing {
                     say(format!("    ✗ pas trouvé : {m}"));
+                }
+            }
+            Err(e) => say(format!("  ✗ {e}")),
+        });
+    }
+
+    /// `spotify live` : la playlist de la soirée, remplie à chaque morceau noté (et ceux déjà joués).
+    pub fn spotify_live_start(&mut self, public: bool) {
+        if !crate::spotify::connected() {
+            say(format!("  ✗ {}", crate::spotify::NOT_CONNECTED));
+            return;
+        }
+        if self.spotify_live.as_ref().is_some_and(|l| l.snapshot().error.is_none()) {
+            self.spotify_live_status();
+            return;
+        }
+        let (y, mo, d, ..) = crate::session::local_now();
+        let title = format!("Platine — soirée du {d:02}/{mo:02}/{y}");
+        let catch_up: Vec<(String, String)> = self.tracklist.played.iter().map(|p| crate::spotify::name_and_folder(&p.path, &p.name)).collect();
+        let vis = if public { "publique : visible sur ton profil, le public peut l'ouvrir" } else { "privée : pour toi seul" };
+        say(format!("  ♪ Spotify : création de la playlist de la soirée ({vis}) ; {} morceau(x) déjà joué(s) à rattraper…", catch_up.len()));
+        self.spotify_live = Some(crate::spotify::LiveList::start(title, public, None, catch_up));
+    }
+
+    pub fn spotify_live_status(&self) {
+        let Some(l) = &self.spotify_live else {
+            say("  playlist de la soirée : pas lancée — `spotify live` (publique) ou `spotify live prive`");
+            return;
+        };
+        let st = l.snapshot();
+        if let Some(e) = &st.error {
+            say(format!("  ✗ playlist de la soirée : {e} — `spotify live` pour réessayer"));
+            return;
+        }
+        if st.url.is_empty() {
+            say("  playlist de la soirée : création en cours…");
+            return;
+        }
+        let mut out = format!("  ♪ playlist de la soirée ({}) : {} morceau(x) ajouté(s) — {}", if st.public { "publique" } else { "privée" }, st.added, st.url);
+        if !st.missing.is_empty() {
+            out.push_str(&format!("\n    introuvables sur Spotify : {}", st.missing.join(" · ")));
+        }
+        if st.public
+            && let Some(q) = crate::demandes::qr(&st.url)
+        {
+            for l in q.lines() {
+                out.push_str(&format!("\n  {l}"));
+            }
+        }
+        say(out);
+    }
+
+    /// `spotify sync` : réimporte ce qui a changé (playlists modifiées, manquants peut-être retrouvés).
+    pub fn spotify_sync(&self) {
+        if self.library.is_empty() {
+            say("  bibliothèque vide : choisis d'abord ton dossier (`music D:\\Musique`)");
+            return;
+        }
+        let (lib, me) = (self.library.clone(), self.me.clone());
+        say("  Spotify : synchronisation des listes importées…");
+        thread::spawn(move || match crate::spotify::Session::open().and_then(|mut s| crate::spotify::sync(&mut s, &lib, &crate::library::Crate::dir())) {
+            Ok(lines) => {
+                for l in lines {
+                    say(format!("  {l}"));
+                }
+                if let Some(c) = me.upgrade() {
+                    c.lock().unwrap().reload_crates();
                 }
             }
             Err(e) => say(format!("  ✗ {e}")),
@@ -3016,7 +3114,10 @@ Morceaux
   list | list NOM          listes de morceaux | contenu d'une liste (numéroté pour `load b 3`)
   list add NOM [D|N]       ajoute le morceau du deck D (ou le n° N de find / suggest) | list del NOM N
   spotify | spotify import N  tes playlists Spotify | en faire une liste Platine (connexion : `platine spotify login`)
+  spotify import likes     tes titres likés → liste « Titres likés » (si Spotify refuse : refais `platine spotify login` une fois)
+  spotify sync             réimporte les playlists modifiées sur Spotify, et celles qui avaient des manquants
   spotify export           la tracklist de ce soir → playlist Spotify privée
+  spotify live [prive|off] playlist de la soirée remplie en direct à chaque morceau noté (publique par défaut, QR code) | `spotify live ?`
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
   now on | now lan | now off  page « en ce moment » pour OBS ou un écran (lan : visible du réseau local), et en-cours.txt
   restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
@@ -3520,7 +3621,19 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
         ["spotify"] => c.spotify_playlists(),
         ["spotify", "import", which @ ..] if !which.is_empty() => c.spotify_import(&which.join(" ")),
         ["spotify", "export"] => c.spotify_export(),
-        ["spotify", ..] => say("  usage : spotify | spotify import N | spotify export (connexion : `platine spotify login <client-id>` dans un terminal)"),
+        ["spotify", "live"] | ["spotify", "live", "on" | "public" | "publique"] => c.spotify_live_start(true),
+        ["spotify", "live", "prive" | "privé" | "private"] => c.spotify_live_start(false),
+        ["spotify", "live", "off"] => {
+            if let Some(l) = c.spotify_live.take() {
+                let st = l.snapshot();
+                say(format!("  ♪ playlist de la soirée arrêtée ({} morceau(x)) — elle reste dans ton compte : {}", st.added, st.url));
+            } else {
+                say("  playlist de la soirée : pas lancée");
+            }
+        }
+        ["spotify", "live", "?" | "status"] => c.spotify_live_status(),
+        ["spotify", "sync"] => c.spotify_sync(),
+        ["spotify", ..] => say("  usage : spotify | spotify import N|likes | spotify sync | spotify export | spotify live [prive|off] (connexion : `platine spotify login <client-id>` dans un terminal)"),
         ["list" | "liste"] => c.show_crates(None, shared),
         ["list" | "liste", "add" | "ajoute", name, what @ ..] => match list_target(&c, what, shared) {
             Some(p) => c.crate_add(name, &p),
@@ -5025,7 +5138,7 @@ mod tests {
         c.crowd = Some(crate::demandes::Server::start(false, 18_191).unwrap());
         let board = c.crowd.as_ref().unwrap().board.clone();
         let ip = std::net::IpAddr::from([192, 168, 1, 7]);
-        board.lock().unwrap().ask(ip, "strobe deadmau5", std::time::Instant::now(), "23:00:00");
+        board.lock().unwrap().ask(ip, "strobe deadmau5", None, std::time::Instant::now(), "23:00:00");
         c.crowd_tick(&sh);
         let found = board.lock().unwrap().get(1).unwrap().found.clone();
         assert_eq!(found.as_deref(), Some(root.join("Deadmau5 - Strobe.mp3").as_path()));
