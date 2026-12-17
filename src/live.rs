@@ -584,6 +584,27 @@ pub fn transition_kind(kind: &str) -> Option<&'static str> {
 }
 
 /// « voix ● · batterie ○ · basse ● · mélodie 50 % ».
+/// Le texte avec la ligne `line` remplacée, si elle vaut toujours `seen` (tabulations comptées
+/// comme deux espaces, comme dans la vue code). Les fins de ligne sont gardées.
+pub fn replace_line(src: &str, line: usize, seen: &str, new: &str) -> Option<String> {
+    let mut out = String::with_capacity(src.len() + new.len());
+    let mut found = false;
+    for (i, l) in src.split_inclusive('\n').enumerate() {
+        if i == line {
+            let body = l.trim_end_matches(['\n', '\r']);
+            if body.replace('\t', "  ") != seen {
+                return None;
+            }
+            out.push_str(new);
+            out.push_str(&l[body.len()..]);
+            found = true;
+        } else {
+            out.push_str(l);
+        }
+    }
+    found.then_some(out)
+}
+
 pub fn stems_line(g: [f32; 4]) -> String {
     crate::stems::NAMES
         .iter()
@@ -991,6 +1012,18 @@ impl Control {
         std::fs::write(&path, src).map_err(|e| format!("{} : {e}", path.display()))?;
         self.reload_deck(deck, false);
         Ok(())
+    }
+
+    /// Remplace une ligne du set du deck `deck` (vue code de la fenêtre), seulement si le fichier
+    /// a toujours la ligne qu'on a vue : rien n'écrase une modification faite ailleurs.
+    pub fn edit_set_line(&mut self, deck: usize, line: usize, seen: &str, new: &str) -> Result<(), String> {
+        let path = self.decks[deck].as_ref().map(|d| d.path.clone()).ok_or("pas de set sur ce deck")?;
+        let src = std::fs::read_to_string(&path).map_err(|e| format!("{} : {e}", path.display()))?;
+        let out = replace_line(&src, line, seen, new).ok_or("le fichier a changé entre-temps : la vue se met à jour, recommence")?;
+        if out == src {
+            return Ok(());
+        }
+        self.save_set_src(deck, &out)
     }
 
     /// Noms des scènes des deux decks (`b.` devant celles du deck B).
@@ -7949,6 +7982,17 @@ mod tests {
         c.external = true;
         c.set_tempo(None, 130.0, &sh);
         assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn ligne_remplacee_si_inchangee() {
+        let src = "bpm 124\r\nkick \"bd*4\"\n\thats \"~ hh\"";
+        assert_eq!(replace_line(src, 1, "kick \"bd*4\"", "kick \"bd ~ bd ~\"").as_deref(), Some("bpm 124\r\nkick \"bd ~ bd ~\"\n\thats \"~ hh\""));
+        assert_eq!(replace_line(src, 0, "bpm 124", "bpm 126").as_deref(), Some("bpm 126\r\nkick \"bd*4\"\n\thats \"~ hh\""));
+        // Vue code : tabulation = deux espaces ; la ligne vue n'est plus là → rien.
+        assert!(replace_line(src, 2, "  hats \"~ hh\"", "  hats \"hh*8\"").is_some());
+        assert!(replace_line(src, 1, "kick \"bd*2\"", "x").is_none());
+        assert!(replace_line(src, 9, "", "x").is_none());
     }
 
     #[test]

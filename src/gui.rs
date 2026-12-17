@@ -341,6 +341,27 @@ impl Acts {
 }
 
 /// Onglets sous les decks.
+/// Un nombre réglé à la molette dans la vue code, pas encore écrit.
+struct CodeNudge {
+    deck: usize,
+    line: usize,
+    /// Position du nombre dans la ligne.
+    pos: usize,
+    /// La ligne telle qu'elle est dans le fichier.
+    seen: String,
+    text: String,
+    at: Instant,
+}
+
+/// Une ligne ouverte dans la vue code.
+struct CodeEdit {
+    deck: usize,
+    line: usize,
+    seen: String,
+    text: String,
+    focused: bool,
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Tracks,
@@ -499,6 +520,14 @@ struct Gui {
     editor: Option<Editor>,
     /// Séquenceur ouvert par deck, et le fichier lu (chemin, texte, quand).
     steps_open: [bool; DECKS],
+    /// Vue code en direct dans le panneau d'un deck .dj, et ce qu'on y touche.
+    code_live: [bool; DECKS],
+    code_first: [Option<usize>; DECKS],
+    code_rest: std::collections::HashMap<(usize, usize, usize), String>,
+    code_nudge: Option<CodeNudge>,
+    code_edit: Option<CodeEdit>,
+    code_wheel: f32,
+    code_solo: Option<String>,
     steps_src: [Option<(PathBuf, String, Instant)>; DECKS],
     /// Planificateur : fenêtre ouverte, durée (minutes), courbe, liste source.
     plan_open: bool,
@@ -577,6 +606,13 @@ impl Gui {
             tr_bars: 4.0,
             editor: None,
             steps_open: [false; DECKS],
+            code_live: [true; DECKS],
+            code_first: [None; DECKS],
+            code_rest: Default::default(),
+            code_nudge: None,
+            code_edit: None,
+            code_wheel: 0.0,
+            code_solo: None,
             steps_src: Default::default(),
             plan_open: false,
             plan_minutes: 120.0,
@@ -742,7 +778,7 @@ impl Gui {
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
             loop_size: c.loop_size,
-            code: if c.screen {
+            code: if c.screen || self.code_live.iter().any(|x| *x) {
                 (0..DECKS)
                     .filter_map(|d| {
                         let f = c.decks[d].as_ref()?;
@@ -913,6 +949,7 @@ impl eframe::App for Gui {
         let snap = self.snapshot();
         let mut acts = Acts::default();
         self.keys(&ctx, &snap, &mut acts);
+        self.flush_code(&mut acts, false);
         // Pilote : les decks qu'il fait jouer ou prépare (C, D) s'affichent à la place d'un deck inactif.
         if let Some(p) = &snap.pilot {
             let busy = |d: usize| snap.decks[d].view.playing || p.next.as_ref().is_some_and(|n| n.1 == d);
@@ -1945,14 +1982,18 @@ impl Gui {
                     Content::Track(t) => self.track_deck(ui, d, t, ds, s, acts),
                     Content::Set { name, versions, cursor, tracks, path, scenes, error } => {
                         let editing = self.editor.as_ref().is_some_and(|e| e.deck == d);
-                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d]), acts) {
+                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d]), acts) {
                             Some(SetOpen::Code) if editing => self.editor = None,
                             Some(SetOpen::Code) => self.open_editor(d, path, name),
                             Some(SetOpen::Steps) => self.steps_open[d] = !self.steps_open[d],
+                            Some(SetOpen::Live) => self.code_live[d] = !self.code_live[d],
                             None => {}
                         }
                         if self.steps_open[d] {
                             self.steps_window(ui.ctx(), d, path, name, tracks, acts);
+                        }
+                        if self.code_live[d] {
+                            self.code_view(ui, d, s, acts);
                         }
                     }
                     Content::Input { follow } => input_deck(ui, *follow, self.meters[d], acts),
@@ -1984,6 +2025,190 @@ impl Gui {
     }
 
     /// Petite fenêtre de correction de la grille d'un deck (tempo, premier temps).
+    /// Écrit le nombre réglé à la molette dans la vue code, une fois qu'on a fini de tourner
+    /// (une seule version du fichier, pas une par cran).
+    fn flush_code(&mut self, acts: &mut Acts, now: bool) {
+        if self.code_nudge.as_ref().is_some_and(|n| now || n.at.elapsed() > Duration::from_millis(350))
+            && let Some(n) = self.code_nudge.take()
+        {
+            acts.op(move |c, _| {
+                if let Err(e) = c.edit_set_line(n.deck, n.line, &n.seen, &n.text) {
+                    say(format!("  ✗ {e}"));
+                }
+            });
+        }
+    }
+
+    /// Une ligne du set réécrite depuis la vue code.
+    fn code_write(&mut self, d: usize, line: usize, seen: String, text: String, acts: &mut Acts) {
+        self.flush_code(acts, true);
+        acts.op(move |c, _| {
+            if let Err(e) = c.edit_set_line(d, line, &seen, &text) {
+                say(format!("  ✗ {e}"));
+            }
+        });
+    }
+
+    /// Le code du set en action, comme sur l'écran public, mais qu'on touche : un pas cliqué
+    /// devient un silence (et revient), le nom coupe la piste (clic droit : solo), la molette règle
+    /// un nombre, un double-clic ouvre la ligne. Chaque changement réécrit le fichier, qui se recharge.
+    fn code_view(&mut self, ui: &mut Ui, d: usize, s: &Snap, acts: &mut Acts) {
+        let Some(base) = s.code.iter().find(|c| c.deck == d) else { return };
+        let mut deck = base.clone();
+        // Un nombre en cours de réglage s'affiche déjà, avant d'être écrit.
+        if let Some(n) = self.code_nudge.as_ref().filter(|n| n.deck == d)
+            && deck.lines.get(n.line) == Some(&n.seen)
+        {
+            let delta = n.text.len() as isize - n.seen.len() as isize;
+            if let Some(t) = deck.tracks.iter_mut().find(|t| t.line == n.line)
+                && n.pos < t.pat.start
+            {
+                t.pat = t.pat.start.saturating_add_signed(delta)..t.pat.end.saturating_add_signed(delta);
+            }
+            deck.lines[n.line] = n.text.clone();
+        }
+        ui.add_space(6.0);
+        ui.label(
+            RichText::new("Code en direct — clic sur un pas : coup ⇄ silence · sur le nom : coupe (clic droit : solo) · molette sur un nombre (Maj : plus fin) · double-clic : modifier la ligne")
+                .small()
+                .color(DIM),
+        );
+        let avail = ui.available_size();
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(avail.x, avail.y.max(140.0)), Sense::click());
+        let p = ui.painter_at(rect);
+        let running = self.shared.running.load(std::sync::atomic::Ordering::Relaxed);
+        let m = crate::vj::Moment { beats: self.shared.pos_now() * 4.0, running, t: ui.input(|i| i.time) as f32, energy: 3.0, ..Default::default() };
+        let lv = &self.track_lv;
+        let lay = crate::vj::code(&p, rect, std::slice::from_ref(&deck), &[], &[], &m, &|slot| lv.get(slot).copied().unwrap_or(0.0), &|k| DECK[k.min(DECKS - 1)], GOLD, Some(15.0), self.code_first[d]);
+        enum Spot {
+            Name,
+            Step(usize, std::ops::Range<usize>),
+            Num(std::ops::Range<usize>),
+        }
+        let pos = resp.hover_pos();
+        let hit = pos.and_then(|q| lay.hits.iter().find(|h| h.row.contains(q)));
+        let spot = hit.zip(pos).and_then(|(h, q)| {
+            if h.name.contains(q) {
+                return Some((Spot::Name, h.name));
+            }
+            if let Some((i, (r, range))) = h.steps.iter().enumerate().find(|(_, (r, _))| r.contains(q)) {
+                return Some((Spot::Step(i, range.clone()), *r));
+            }
+            h.nums.iter().find(|(r, _)| r.contains(q)).map(|(r, range)| (Spot::Num(range.clone()), *r))
+        });
+        if let Some((kind, r)) = &spot {
+            let (col, icon) = match kind {
+                Spot::Name => (DECK[d], egui::CursorIcon::PointingHand),
+                Spot::Step(..) => (GOLD, egui::CursorIcon::PointingHand),
+                Spot::Num(_) => (TEAL, egui::CursorIcon::ResizeVertical),
+            };
+            p.rect_stroke(*r, CornerRadius::same(3), Stroke::new(1.5, col), StrokeKind::Outside);
+            ui.ctx().set_cursor_icon(icon);
+        } else if hit.is_some() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Text);
+        }
+        // Molette : sur un nombre, il monte ou descend ; ailleurs, les lignes défilent.
+        if resp.hovered() {
+            let (notches, fine) = ui.input(|i| {
+                let mut n = 0.0;
+                for e in &i.events {
+                    if let egui::Event::MouseWheel { unit, delta, .. } = e {
+                        let v = delta.y + delta.x;
+                        n += if *unit == egui::MouseWheelUnit::Point { v / 50.0 } else { v };
+                    }
+                }
+                (n, i.modifiers.shift)
+            });
+            self.code_wheel += notches;
+            let whole = self.code_wheel.trunc();
+            self.code_wheel -= whole;
+            if whole != 0.0 {
+                match (&spot, hit) {
+                    (Some((Spot::Num(r), _)), Some(h)) => {
+                        let line = deck.lines[h.line].clone();
+                        let num = crate::vj::nudge(&line[r.clone()], whole as i32, fine);
+                        let text = format!("{}{num}{}", &line[..r.start], &line[r.end..]);
+                        let same = self.code_nudge.as_ref().is_some_and(|n| n.deck == d && n.line == h.line);
+                        if !same {
+                            self.flush_code(acts, true);
+                        }
+                        let seen = self.code_nudge.take().filter(|_| same).map_or(line, |n| n.seen);
+                        self.code_nudge = Some(CodeNudge { deck: d, line: h.line, pos: r.start, seen, text, at: Instant::now() });
+                    }
+                    _ => {
+                        let start = lay.hits.first().map_or(0, |h| h.line);
+                        self.code_first[d] = Some(start.saturating_add_signed(-(whole as isize) * 3));
+                    }
+                }
+            }
+        }
+        // Clics.
+        if let (Some(h), Some((kind, _))) = (hit, &spot) {
+            let line = deck.lines[h.line].clone();
+            let track = h.track.map(|i| deck.tracks[i].clone());
+            match kind {
+                Spot::Name if resp.secondary_clicked() => {
+                    if let Some(t) = track {
+                        let on = self.code_solo.as_deref() == Some(t.name.as_str());
+                        acts.cmd(if on { "unsolo".to_string() } else { format!("solo {}", t.name) });
+                        self.code_solo = (!on).then_some(t.name);
+                    }
+                }
+                Spot::Name if resp.clicked() => {
+                    if let Some(t) = track {
+                        acts.cmd(format!("{} {}", if t.muted { "unmute" } else { "mute" }, t.name));
+                    }
+                }
+                Spot::Step(i, r) if resp.clicked() => {
+                    let key = (d, h.line, *i);
+                    let tok = &line[r.clone()];
+                    let new = if tok == "~" {
+                        let pat = track.as_ref().map_or("", |t| &line[t.pat.clone()]);
+                        let short = track.as_ref().map_or("x", |t| t.name.rsplit('.').next().unwrap_or("x"));
+                        self.code_rest.remove(&key).or_else(|| crate::vj::common_word(pat)).unwrap_or_else(|| short.to_string())
+                    } else {
+                        self.code_rest.insert(key, tok.to_string());
+                        "~".to_string()
+                    };
+                    let text = format!("{}{new}{}", &line[..r.start], &line[r.end..]);
+                    self.code_write(d, h.line, line, text, acts);
+                }
+                _ => {}
+            }
+        }
+        if resp.double_clicked()
+            && let Some(h) = hit
+            && !matches!(spot, Some((Spot::Step(..) | Spot::Name, _)))
+        {
+            self.flush_code(acts, true);
+            let line = deck.lines[h.line].clone();
+            self.code_edit = Some(CodeEdit { deck: d, line: h.line, text: line.clone(), seen: line, focused: false });
+        }
+        // La ligne ouverte : Entrée l'écrit, Échap l'abandonne.
+        if let Some(mut e) = self.code_edit.take() {
+            let row = lay.hits.iter().find(|h| h.line == e.line).map(|h| h.row);
+            match row {
+                Some(row) if e.deck == d => {
+                    let te = egui::TextEdit::singleline(&mut e.text).font(FontId::monospace(lay.size)).desired_width(row.width()).text_color(TEXT);
+                    let r = ui.put(row.expand2(Vec2::new(0.0, 2.0)), te);
+                    if !e.focused {
+                        r.request_focus();
+                        e.focused = true;
+                    }
+                    if r.lost_focus() {
+                        if !ui.input(|i| i.key_pressed(egui::Key::Escape)) && e.text != e.seen {
+                            self.code_write(d, e.line, e.seen, e.text, acts);
+                        }
+                    } else {
+                        self.code_edit = Some(e);
+                    }
+                }
+                _ if e.deck != d => self.code_edit = Some(e),
+                _ => {}
+            }
+        }
+    }
+
     /// Séquenceur 16 pas du set du deck `d` : les motifs simples deviennent des grilles à cliquer.
     fn steps_window(&mut self, ctx: &egui::Context, d: usize, path: &Path, name: &str, tracks: &[(String, bool)], acts: &mut Acts) {
         use crate::steps::{STEPS, from_steps, main_sound, replace, rows, to_steps};
@@ -3044,7 +3269,7 @@ impl Gui {
                 let state = screen_state(s);
                 let cmds: Vec<String> = self.history.iter().rev().take(3).rev().cloned().collect();
                 let lv = &self.track_lv;
-                crate::vj::code(&p, area, &s.code, &state, &cmds, &m, &|slot| lv.get(slot).copied().unwrap_or(0.0), &|d| DECK[d.min(DECKS - 1)], pal[2]);
+                crate::vj::code(&p, area, &s.code, &state, &cmds, &m, &|slot| lv.get(slot).copied().unwrap_or(0.0), &|d| DECK[d.min(DECKS - 1)], pal[2], None, None);
             }
             // Sobre : quatre temps qui s'allument.
             _ => {
@@ -4580,6 +4805,7 @@ fn drop_into_queue(ui: &Ui, r: &egui::Response, at: usize, acts: &mut Acts) {
 enum SetOpen {
     Code,
     Steps,
+    Live,
 }
 
 /// Deck qui joue un set .dj : versions, scènes, pistes, erreur. Rend la fenêtre à ouvrir ou fermer.
@@ -4591,7 +4817,7 @@ fn set_deck(
     tracks: &[(String, bool)],
     (scenes, current): (&[String], Option<&str>),
     error: Option<&str>,
-    (editing, stepping): (bool, bool),
+    (editing, stepping, live): (bool, bool, bool),
     acts: &mut Acts,
 ) -> Option<SetOpen> {
     let mut open = None;
@@ -4626,6 +4852,13 @@ fn set_deck(
             .clicked()
         {
             open = Some(SetOpen::Steps);
+        }
+        if ui
+            .add(pill("◉ DIRECT", live, TEAL))
+            .on_hover_text("Le code en action, comme sur l'écran public, et qu'on touche : pas, pistes, nombres, lignes")
+            .clicked()
+        {
+            open = Some(SetOpen::Live);
         }
     });
     if let Some(e) = error {

@@ -171,7 +171,10 @@ impl Stars {
 // ─── Code en action ─────────────────────────────────────────────────────────
 
 /// Une piste du set, telle qu'on la voit dans le fichier.
+#[derive(Clone)]
 pub struct CodeTrack {
+    /// Nom qualifié (`b.kick`).
+    pub name: String,
     /// Ligne du fichier (0 = première).
     pub line: usize,
     /// Motif entre guillemets : position dans la ligne (octets).
@@ -183,6 +186,7 @@ pub struct CodeTrack {
 }
 
 /// Un deck qui joue un set `.dj`.
+#[derive(Clone)]
 pub struct CodeDeck {
     pub deck: usize,
     pub file: String,
@@ -203,8 +207,8 @@ pub fn code_deck(deck: usize, file: &str, src: &str, prev: Option<&str>, since: 
         let line = starts.partition_point(|s| *s <= row.at.start).saturating_sub(1);
         let base = starts[line];
         let found = tracks.iter().find(|(n, ..)| n.rsplit('.').next() == Some(row.name.as_str()));
-        if let Some((_, slot, muted, track)) = found {
-            out.push(CodeTrack { line, pat: row.at.start - base..row.at.end - base, slot: *slot, muted: *muted, track: track.clone() });
+        if let Some((name, slot, muted, track)) = found {
+            out.push(CodeTrack { name: name.clone(), line, pat: row.at.start - base..row.at.end - base, slot: *slot, muted: *muted, track: track.clone() });
         }
     }
     let changed = match prev {
@@ -274,10 +278,32 @@ fn line_job(line: &str, tr: Option<&CodeTrack>, font: &FontId, color: Color32, b
     job
 }
 
+/// Une ligne affichée de la vue code, et ce qu'on peut y toucher (fenêtre principale).
+pub struct Hit {
+    pub line: usize,
+    pub row: Rect,
+    /// Indice de la piste dans `CodeDeck::tracks`.
+    pub track: Option<usize>,
+    /// Le nom de la piste et la marge (couper / rétablir).
+    pub name: Rect,
+    /// Les pas du motif (position dans la ligne).
+    pub steps: Vec<(Rect, Range<usize>)>,
+    /// Les nombres réglables à la molette.
+    pub nums: Vec<(Rect, Range<usize>)>,
+}
+
+/// Ce que la vue a dessiné : les lignes touchables et la taille du texte.
+pub struct Layout {
+    pub hits: Vec<Hit>,
+    pub size: f32,
+}
+
 /// La vue « code » : le(s) set(s) qui jouent, sinon l'état de la console écrit comme du code ;
 /// en bas, les dernières commandes tapées. `level(case)` : niveau récent d'une piste (0 … 1).
+/// `fixed` : taille de texte au plus (la vue défile, ligne `first` en haut) ; sinon tout tient.
 #[allow(clippy::too_many_arguments)]
-pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds: &[String], m: &Moment, level: &dyn Fn(usize) -> f32, colors: &dyn Fn(usize) -> Color32, accent: Color32) {
+pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds: &[String], m: &Moment, level: &dyn Fn(usize) -> f32, colors: &dyn Fn(usize) -> Color32, accent: Color32, fixed: Option<f32>, first: Option<usize>) -> Layout {
+    let mut hits = Vec::new();
     p.rect_filled(rect, CornerRadius::same(10), Color32::from_black_alpha(185));
     let pad = (rect.height() * 0.025).clamp(8.0, 24.0);
     let inner = rect.shrink(pad);
@@ -289,7 +315,10 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
     // Taille du texte : tout doit tenir en hauteur, et la ligne la plus longue + la mesure en largeur.
     let by_h = inner.height() / (total_rows as f32 * 1.25);
     let by_w = col_w / ((widest as f32 + 22.0) * 0.62);
-    let size = by_h.min(by_w).clamp(9.0, 30.0);
+    let size = match fixed {
+        Some(max) => by_w.clamp(10.0, max.max(10.0)),
+        None => by_h.min(by_w).clamp(9.0, 30.0),
+    };
     let font = FontId::monospace(size);
     let cw = p.layout_no_wrap("M".repeat(20), font.clone(), TEXT).size().x / 20.0;
     let lh = size * 1.25;
@@ -311,16 +340,21 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
             p.galley(pos2(inner.left(), y), p.layout_job(job), TEXT);
         }
     }
+    let span = |x0: f32, y: f32, line: &str, r: &Range<usize>| {
+        let col0 = line[..r.start].chars().count();
+        let n = line[r.clone()].chars().count();
+        Rect::from_min_size(pos2(x0 + col0 as f32 * cw - 2.0, y - 1.0), Vec2::new(n as f32 * cw + 4.0, lh - 2.0))
+    };
     let mut evs = Vec::new();
     for (ci, d) in decks.iter().enumerate() {
         let x0 = inner.left() + ci as f32 * (col_w + pad);
         let color = colors(d.deck);
         let head = format!("▶ {} · {} · mesure {} · temps {}", ["A", "B", "C", "D"][d.deck.min(3)], d.file, bar + 1, (m.beats.rem_euclid(4.0) as usize) + 1);
         p.text(pos2(x0, inner.top()), Align2::LEFT_TOP, head, font.clone(), color);
-        // Fenêtre de lignes : celles des pistes, avec un peu de contexte.
+        // Fenêtre de lignes : celles des pistes, avec un peu de contexte (ou à partir de `first`).
         let rows = (((body_bottom - inner.top()) / lh) as usize).saturating_sub(1).max(1);
         let first_track = d.tracks.iter().map(|t| t.line).min().unwrap_or(0);
-        let mut start = first_track.saturating_sub(2);
+        let mut start = first.unwrap_or(first_track.saturating_sub(2));
         if d.lines.len().saturating_sub(start) < rows {
             start = d.lines.len().saturating_sub(rows);
         }
@@ -329,31 +363,34 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
         for (row, li) in (start..d.lines.len()).take(rows).enumerate() {
             let y = inner.top() + (row + 1) as f32 * lh + lh * 0.25;
             let line = &d.lines[li];
-            let tr = d.tracks.iter().find(|t| t.line == li);
+            let ti = d.tracks.iter().position(|t| t.line == li);
+            let tr = ti.map(|i| &d.tracks[i]);
             let lv = tr.filter(|t| !t.muted).map_or(0.0, |t| level(t.slot).min(1.0));
+            let row_rect = Rect::from_min_size(pos2(x0 - 4.0, y - 2.0), Vec2::new(col_w + 4.0, lh));
             // Ligne qu'on vient de modifier : elle clignote en vert quelques secondes.
             if d.changed.contains(&li) && d.since < 4.0 {
                 let a = (1.0 - d.since / 4.0) * (0.5 + 0.5 * (d.since * 8.0).cos().abs());
-                p.rect_filled(Rect::from_min_size(pos2(x0 - 4.0, y - 2.0), Vec2::new(col_w + 4.0, lh)), CornerRadius::same(3), GREEN.gamma_multiply(0.28 * a));
+                p.rect_filled(row_rect, CornerRadius::same(3), GREEN.gamma_multiply(0.28 * a));
             }
+            let code_end = line.find("//").unwrap_or(line.len());
+            let mut hit = Hit { line: li, row: row_rect, track: ti, name: Rect::NOTHING, steps: Vec::new(), nums: Vec::new() };
+            hit.nums = numbers(&line[..code_end]).into_iter().filter(|r| tr.is_none_or(|t| r.end <= t.pat.start || r.start >= t.pat.end)).map(|r| (span(x0, y, line, &r), r)).collect();
             if let Some(t) = tr {
+                let name_end = line.find(char::is_whitespace).unwrap_or(line.len()).min(t.pat.start);
+                hit.name = Rect::from_min_max(pos2(x0 - 12.0, y - 2.0), pos2(x0 + line[..name_end].chars().count() as f32 * cw + 2.0, y + lh - 2.0));
                 // La piste sonne : la ligne s'éclaire, le vumètre de marge aussi.
                 if lv > 0.02 {
                     p.rect_filled(Rect::from_min_size(pos2(x0 - 4.0, y - 2.0), Vec2::new((widest as f32 + 1.0) * cw, lh)), CornerRadius::same(3), color.gamma_multiply(0.22 * lv));
                 }
                 p.rect_filled(Rect::from_min_size(pos2(x0 - 10.0, y + lh * (1.0 - lv) - 2.0), Vec2::new(4.0, lh * lv)), CornerRadius::same(1), color);
-                // Le pas du motif qui joue.
-                if !t.muted && m.running && t.pat.end <= line.len() {
-                    let pat = &line[t.pat.clone()];
-                    let toks = tokens(pat);
-                    if !toks.is_empty() {
+                if t.pat.end <= line.len() {
+                    let toks: Vec<Range<usize>> = tokens(&line[t.pat.clone()]).into_iter().map(|r| r.start + t.pat.start..r.end + t.pat.start).collect();
+                    // Le pas du motif qui joue.
+                    if !t.muted && m.running && !toks.is_empty() {
                         let k = ((in_bar * toks.len() as f32) as usize).min(toks.len() - 1);
-                        let r = &toks[k];
-                        let col0 = line[..t.pat.start + r.start].chars().count();
-                        let n = pat[r.clone()].chars().count();
-                        let box_ = Rect::from_min_size(pos2(x0 + col0 as f32 * cw - 2.0, y - 1.0), Vec2::new(n as f32 * cw + 4.0, lh - 2.0));
-                        p.rect_filled(box_, CornerRadius::same(3), accent.gamma_multiply(0.25 + 0.45 * lv.max(m.pulse() * 0.5)));
+                        p.rect_filled(span(x0, y, line, &toks[k]), CornerRadius::same(3), accent.gamma_multiply(0.25 + 0.45 * lv.max(m.pulse() * 0.5)));
                     }
+                    hit.steps = toks.into_iter().map(|r| (span(x0, y, line, &r), r)).collect();
                 }
                 // La mesure de la piste : ses coups, et la tête de lecture.
                 if let (Some(trk), true) = (&t.track, lane_w > cw * 8.0) {
@@ -373,6 +410,7 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
                 }
             }
             p.galley(pos2(x0, y), p.layout_job(line_job(line, tr, &font, color, lv)), TEXT);
+            hits.push(hit);
         }
         if let Some(e) = &d.error {
             p.text(pos2(x0, body_bottom), Align2::LEFT_BOTTOM, format!("! {e}"), FontId::monospace(size * 0.85), RED);
@@ -384,6 +422,62 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
         let fade = 0.45 + 0.55 * (i + 1) as f32 / foot_rows as f32;
         p.text(pos2(inner.left(), y), Align2::LEFT_TOP, format!("> {cmd}"), font.clone(), accent.gamma_multiply(fade));
     }
+    Layout { hits, size }
+}
+
+/// Les nombres d'un bout de ligne (hors guillemets) : `gain 0.9`, `cutoff 800`, `pan -0.5`.
+/// Un nombre collé à des lettres (`kick2`, `c4`, `4n`) n'en est pas un.
+pub fn numbers(code: &str) -> Vec<Range<usize>> {
+    let b = code.as_bytes();
+    let word = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'.';
+    let (mut out, mut i, mut quoted) = (Vec::new(), 0, false);
+    while i < b.len() {
+        let c = b[i];
+        if c == b'"' {
+            quoted = !quoted;
+            i += 1;
+            continue;
+        }
+        let starts = c.is_ascii_digit() || (c == b'-' && b.get(i + 1).is_some_and(u8::is_ascii_digit));
+        if quoted || !starts || (i > 0 && word(b[i - 1])) {
+            i += 1;
+            continue;
+        }
+        let s = i;
+        i += 1;
+        let mut dot = false;
+        while i < b.len() && (b[i].is_ascii_digit() || (b[i] == b'.' && !dot && b.get(i + 1).is_some_and(u8::is_ascii_digit))) {
+            dot |= b[i] == b'.';
+            i += 1;
+        }
+        if i < b.len() && (b[i].is_ascii_alphabetic() || b[i] == b'_') {
+            while i < b.len() && word(b[i]) {
+                i += 1;
+            }
+            continue;
+        }
+        out.push(s..i);
+    }
+    out
+}
+
+/// Un nombre monté ou baissé d'un cran : le cran suit ses décimales (`0.9` → 0.1, `800` → 1) ;
+/// `fine` ajoute une décimale. `steps` peut être négatif.
+pub fn nudge(num: &str, steps: i32, fine: bool) -> String {
+    let Ok(v) = num.parse::<f64>() else { return num.to_string() };
+    let mut dec = num.split_once('.').map_or(0, |(_, d)| d.len());
+    if fine {
+        dec += 1;
+    }
+    let step = 10f64.powi(-(dec as i32));
+    let out = format!("{:.*}", dec, v + step * steps as f64);
+    if out.trim_start_matches('-').chars().all(|c| c == '0' || c == '.') { out.trim_start_matches('-').to_string() } else { out }
+}
+
+/// Le mot qui revient le plus dans un motif (le son à remettre sur un silence).
+pub fn common_word(pat: &str) -> Option<String> {
+    let words: Vec<&str> = tokens(pat).into_iter().map(|r| &pat[r]).filter(|w| *w != "~" && w.chars().all(|c| c.is_alphanumeric() || c == ':' || c == '_')).collect();
+    words.iter().max_by_key(|w| words.iter().filter(|x| x == w).count()).map(|w| w.to_string())
 }
 
 #[cfg(test)]
@@ -397,6 +491,21 @@ mod tests {
         assert_eq!(t, ["bd", "~", "[sn sn]", "<cp hh>"]);
         assert_eq!(tokens("bd*4").len(), 1);
         assert!(tokens("   ").is_empty());
+    }
+
+    #[test]
+    fn nombres_reglables_a_la_molette() {
+        let l = "kick2 \"bd*4 c4\" gain 0.9 pan -0.5 cutoff 800 lfo 4n x_1 1.";
+        let n: Vec<&str> = numbers(l).into_iter().map(|r| &l[r]).collect();
+        assert_eq!(n, ["0.9", "-0.5", "800", "1"]);
+        assert_eq!(nudge("0.9", 1, false), "1.0");
+        assert_eq!(nudge("0.9", -2, false), "0.7");
+        assert_eq!(nudge("800", 5, false), "805");
+        assert_eq!(nudge("1", -1, true), "0.9");
+        assert_eq!(nudge("0.1", -1, false), "0.0");
+        assert_eq!(nudge("-0.5", 5, false), "0.0");
+        assert_eq!(common_word("bd ~ bd [sn sn] hh"), Some("bd".into()));
+        assert_eq!(common_word("~ ~"), None);
     }
 
     #[test]

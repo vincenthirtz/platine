@@ -156,6 +156,20 @@ Une commande mal tapée propose la bonne (`stauts` → « tu voulais dire « sta
 
 Chaque version valide du fichier est gardée (200 maximum). `back` réécrit le fichier avec la version précédente, qui rejoue à la mesure suivante. `back 3` recule de trois versions, `fwd` avance. `history` liste les dernières versions avec l'heure et le nombre de lignes changées. Ton éditeur recharge le fichier : tu peux reprendre de là. Avec deux decks, ces commandes agissent sur le dernier fichier modifié.
 
+### Code en direct : jouer avec le code à la souris
+
+Sous les pistes d'un deck `.dj`, la vue **◉ DIRECT** (allumée d'office, le bouton l'éteint) montre le set en action, comme l'[écran public](#écran-public) : chaque piste s'éclaire quand elle sonne, le pas joué de son motif est surligné, les notes de la mesure défilent à droite, une ligne modifiée clignote en vert. Mais ici, on la touche :
+
+| | |
+|---|---|
+| clic sur un **pas** du motif | le coup devient un silence `~` ; reclic : le coup d'origine revient |
+| clic sur le **nom** d'une piste | coupe / rétablit la piste (clic droit : solo, reclic droit : fin du solo) |
+| **molette sur un nombre** | `gain 0.9`, `lpf 800`, `pan -0.5`… montent ou descendent d'un cran, qui suit leurs décimales (Maj : une décimale de plus) |
+| **double-clic** sur une ligne | la ligne s'ouvre sur place : Entrée l'écrit, Échap l'abandonne |
+| molette ailleurs | fait défiler les lignes |
+
+Chaque geste réécrit le fichier, qui part comme une nouvelle version à la prochaine mesure (ou au `quant` du set) : `back` le défait, et ton éditeur ou VS Code le recharge. La molette n'écrit qu'une fois qu'on s'arrête de tourner, pour ne pas créer une version par cran. Si le fichier a changé entre-temps (sauvegardé ailleurs), rien n'est écrasé : la vue se met à jour, et il suffit de recommencer.
+
 ### Scènes
 
 ```
