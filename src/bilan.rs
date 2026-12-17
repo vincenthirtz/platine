@@ -30,6 +30,8 @@ pub struct Heard {
     pub bpm: f64,
     /// Tonalité entendue (après transposition).
     pub key: Option<Key>,
+    /// Ses basses dans la salle : volume × crossfader × EQ grave (0 … 1).
+    pub bass: f32,
 }
 
 /// Une transition finie, avec ce qui ne va pas (rien : propre).
@@ -46,9 +48,25 @@ pub struct Transition {
     pub clash: Option<(String, String)>,
     /// Morceau étiré, et de combien (%).
     pub stretch: Option<(String, f32)>,
+    /// Coach : note sur 10, conseils, et ce qui était bien.
+    pub score: f32,
+    pub tips: Vec<String>,
+    pub good: Vec<String>,
 }
 
 impl Transition {
+    /// Une ligne pour la console : « Un → Deux : 7.5/10 — conseil ».
+    pub fn coach_line(&self) -> String {
+        let mut s = format!("« {} » → « {} » : {:.1}/10", self.from, self.to, self.score);
+        if !self.good.is_empty() {
+            s.push_str(&format!(" · {}", self.good.join(", ")));
+        }
+        for t in &self.tips {
+            s.push_str(&format!("\n      → {t}"));
+        }
+        s
+    }
+
     pub fn clean(&self) -> bool {
         self.off_secs < 2.0 && self.clash.is_none() && self.stretch.is_none()
     }
@@ -77,6 +95,18 @@ struct Blend {
     worst_ms: f32,
     clash: Option<(String, String)>,
     stretch: Option<(String, f32)>,
+    /// Niveau (lissé) juste avant le mélange, puis le plus bas et le plus haut pendant.
+    level0: f32,
+    lmin: f32,
+    lmax: f32,
+    /// Décalage moyen (somme, nombre de mesures).
+    ms_sum: f32,
+    ms_n: u32,
+    /// Secondes où deux basses jouent ensemble ; qui avait les basses au début ; échange vu.
+    bass_secs: f32,
+    bass_owner: Option<String>,
+    swapped: bool,
+    bpm: f32,
 }
 
 /// Niveau d'un morceau joué seul : moyenne en puissance.
@@ -104,6 +134,10 @@ pub struct Night {
     /// Secondes où le limiteur écrase, et sa réduction maximale (dB).
     pub limit_secs: f32,
     pub limit_max: f32,
+    /// Niveau de sortie lissé (sur ~2 s).
+    ema: Option<f32>,
+    /// Transitions finies depuis la dernière lecture (pour le coach en direct).
+    pub fresh: Vec<Transition>,
 }
 
 impl Night {
@@ -117,6 +151,10 @@ impl Night {
             self.start = Some(now.to_string());
         }
         self.secs += dt;
+        if level_db > -45.0 {
+            let a = (dt / 2.0).min(1.0);
+            self.ema = Some(self.ema.map_or(level_db, |e| e + a * (level_db - e)));
+        }
         if limiter_db > LIMIT_DB {
             self.limit_secs += dt;
         }
@@ -131,9 +169,44 @@ impl Night {
         let b = self.blend.get_or_insert_with(|| {
             let from = self.last_solo.clone().filter(|n| heard.iter().any(|h| h.name == *n)).unwrap_or_else(|| heard[0].name.clone());
             let to = heard.iter().find(|h| h.name != from).map(|h| h.name.clone()).unwrap_or_default();
-            Blend { at: now.to_string(), from, to, secs: 0.0, off_secs: 0.0, worst_ms: 0.0, clash: None, stretch: None }
+            Blend {
+                at: now.to_string(),
+                from,
+                to,
+                secs: 0.0,
+                off_secs: 0.0,
+                worst_ms: 0.0,
+                clash: None,
+                stretch: None,
+                level0: self.ema.unwrap_or(f32::NAN),
+                lmin: f32::INFINITY,
+                lmax: f32::NEG_INFINITY,
+                ms_sum: 0.0,
+                ms_n: 0,
+                bass_secs: 0.0,
+                bass_owner: None,
+                swapped: false,
+                bpm,
+            }
         });
         b.secs += dt;
+        if b.secs > 1.0
+            && let Some(e) = self.ema
+        {
+            b.lmin = b.lmin.min(e);
+            b.lmax = b.lmax.max(e);
+        }
+        // Basses : deux à la fois (elles se marchent dessus), ou passées de l'un à l'autre.
+        let full: Vec<&Heard> = heard.iter().filter(|h| h.bass > 0.5).collect();
+        if full.len() >= 2 {
+            b.bass_secs += dt;
+        } else if let [one] = full[..] {
+            match &b.bass_owner {
+                None => b.bass_owner = Some(one.name.clone()),
+                Some(o) if *o != one.name => b.swapped = true,
+                _ => {}
+            }
+        }
         // Phase : écart entre les decks (et non au maître), ramené à ±½ temps.
         let ph: Vec<f32> = heard.iter().map(|h| h.phase).collect();
         if ph.iter().all(|p| p.is_finite()) {
@@ -148,6 +221,8 @@ impl Night {
                 b.off_secs += dt;
             }
             b.worst_ms = b.worst_ms.max(ms);
+            b.ms_sum += ms;
+            b.ms_n += 1;
         }
         if b.clash.is_none() {
             let keys: Vec<&Key> = heard.iter().filter_map(|h| h.key.as_ref()).collect();
@@ -169,7 +244,10 @@ impl Night {
         if let Some(b) = self.blend.take()
             && b.secs >= MIN_BLEND
         {
-            self.transitions.push(Transition { at: b.at, from: b.from, to: b.to, secs: b.secs, off_secs: b.off_secs, worst_ms: b.worst_ms, clash: b.clash, stretch: b.stretch });
+            let (score, tips, good) = judge(&b);
+            let t = Transition { at: b.at, from: b.from, to: b.to, secs: b.secs, off_secs: b.off_secs, worst_ms: b.worst_ms, clash: b.clash, stretch: b.stretch, score, tips, good };
+            self.fresh.push(t.clone());
+            self.transitions.push(t);
         }
     }
 
@@ -207,15 +285,23 @@ impl Night {
             return "rien encore : le bilan suit les morceaux (mp3, wav…) qui passent dans la salle".into();
         };
         let bad: Vec<&Transition> = self.transitions.iter().filter(|t| !t.clean()).collect();
+        let avg = self.transitions.iter().map(|t| t.score).sum::<f32>() / self.transitions.len().max(1) as f32;
         out.push_str(&format!(
             "bilan de la soirée (depuis {start}, {} de musique, {tracks} morceau(x) noté(s))\n",
             dur(self.secs)
         ));
-        out.push_str(&format!("transitions : {} — {} propre(s), {} à revoir\n", self.transitions.len(), self.transitions.len() - bad.len(), bad.len()));
-        for t in &bad {
-            out.push_str(&format!("  {}  « {} » → « {} » ({})\n", t.at, t.from, t.to, dur(t.secs)));
+        out.push_str(&format!("transitions : {} — {} propre(s), {} à revoir", self.transitions.len(), self.transitions.len() - bad.len(), bad.len()));
+        if !self.transitions.is_empty() {
+            out.push_str(&format!(" — coach : {avg:.1}/10 en moyenne"));
+        }
+        out.push('\n');
+        for t in self.transitions.iter().filter(|t| !t.clean() || t.score < 8.0) {
+            out.push_str(&format!("  {}  « {} » → « {} » ({}) : {:.1}/10\n", t.at, t.from, t.to, dur(t.secs), t.score));
             for p in t.problems() {
                 out.push_str(&format!("      {p}\n"));
+            }
+            for tip in t.tips.iter().filter(|x| x.starts_with("deux basses") || x.starts_with("creux") || x.starts_with("pic")) {
+                out.push_str(&format!("      {tip}\n"));
             }
         }
         if self.jumps.is_empty() {
@@ -237,6 +323,53 @@ impl Night {
         out.pop();
         out
     }
+}
+
+/// Coach : note sur 10 d'un mélange, ce qui l'a fait baisser (avec quoi faire) et ce qui était bien.
+fn judge(b: &Blend) -> (f32, Vec<String>, Vec<String>) {
+    let (mut s, mut tips, mut good) = (10.0f32, Vec::new(), Vec::new());
+    let avg = if b.ms_n > 0 { b.ms_sum / b.ms_n as f32 } else { f32::NAN };
+    if b.off_secs >= 2.0 || avg > PHASE_MS {
+        s -= 3.0;
+        tips.push(format!("temps décalés (en moyenne {avg:.0} ms) : laisse la sync active, ou recale au jog (`nudge`) avant de monter le volume"));
+    } else if avg > 12.0 {
+        s -= 1.0;
+        tips.push(format!("calage un peu lâche ({avg:.0} ms) : vérifie la grille du morceau (`grid`)"));
+    } else if avg.is_finite() {
+        good.push(format!("calage au poil ({avg:.0} ms)"));
+    }
+    let bars = b.bass_secs * b.bpm / 240.0;
+    if bars >= 2.0 {
+        s -= if bars >= 8.0 { 2.5 } else { 1.5 };
+        tips.push(format!(
+            "deux basses ensemble pendant {bars:.0} mesure(s) : coupe le LOW du morceau qui entre, puis échange les basses d'un coup sur un « 1 » (`tr basses`)"
+        ));
+    } else if b.swapped {
+        good.push("basses échangées proprement".into());
+    }
+    if b.level0.is_finite() && b.lmin.is_finite() {
+        let (dip, bump) = (b.level0 - b.lmin, b.lmax - b.level0);
+        if dip > LEVEL_DB {
+            s -= 2.0;
+            tips.push(format!("creux de {dip:.0} dB pendant le mélange : monte le nouveau morceau avant de baisser l'ancien"));
+        }
+        if bump > 3.0 {
+            s -= 1.5;
+            tips.push(format!("pic de {bump:+.0} dB : les deux morceaux s'additionnent, baisse un peu les volumes (ou les basses) pendant le mélange"));
+        }
+        if dip <= 2.0 && bump <= 2.0 {
+            good.push("niveau stable".into());
+        }
+    }
+    if let Some((a, k)) = &b.clash {
+        s -= 2.0;
+        tips.push(format!("tonalités qui frottent ({a} / {k}) : transition plus courte (`tr filtre`, `tr echo`) ou `key D match`"));
+    }
+    if let Some((n, p)) = &b.stretch {
+        s -= 1.0;
+        tips.push(format!("« {n} » étiré de {p:+.0} % : `tr pont` amène le tempo en douceur"));
+    }
+    ((s.clamp(0.0, 10.0) * 2.0).round() / 2.0, tips, good)
 }
 
 /// Écart au tempo d'origine (%), en tenant compte du double / demi-tempo.
@@ -268,7 +401,7 @@ mod tests {
     use super::*;
 
     fn h(name: &str, phase: f32, tempo: f32, bpm: f64, key: &str) -> Heard {
-        Heard { name: name.into(), phase, tempo, bpm, key: Key::from_camelot(key) }
+        Heard { name: name.into(), phase, tempo, bpm, key: Key::from_camelot(key), bass: 1.0 }
     }
 
     #[test]

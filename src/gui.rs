@@ -198,6 +198,8 @@ struct Snap {
     filter: f32,
     bpm: f32,
     has_cue: bool,
+    /// Le tempo suit une horloge MIDI externe.
+    external: bool,
     rec: bool,
     crowd: bool,
     live_url: Option<String>,
@@ -233,6 +235,8 @@ struct Snap {
     pilot: Option<PilotSnap>,
     /// Liste d'achats (à acheter seulement), dossier surveillé par l'import automatique, derniers rangements.
     achats: Vec<crate::achats::Wanted>,
+    /// Dernière note du coach (texte, note sur 10), affichée 30 s.
+    coach: Option<(String, f32)>,
     inbox: Option<PathBuf>,
     imported: Vec<String>,
     set: Settings,
@@ -305,6 +309,9 @@ struct Row {
     loaded: bool,
     score: Option<f32>,
     note: crate::library::Note,
+    /// Énergie estimée d'après le son (0 : inconnue) et sa description (« 3.4 · hypnotique · techno »).
+    auto: u8,
+    vibe: String,
 }
 
 /// Une action à rejouer sur la console.
@@ -463,6 +470,11 @@ struct Gui {
     /// Fenêtre « grille » ouverte par deck, et le tempo tapé dedans.
     grid_open: [bool; DECKS],
     grid_bpm: [String; DECKS],
+    /// Chiffre du tempo en cours de saisie (`DECKS` : le maître) ; focus à donner ; glisser et molette en cours.
+    bpm_edit: Option<(usize, String)>,
+    bpm_focus: bool,
+    bpm_drag: f32,
+    bpm_wheel: f32,
     /// Nom de la liste à créer (panneau des listes).
     new_list: String,
     /// Mesures enregistrées par le sampler (menu des pads).
@@ -535,6 +547,10 @@ impl Gui {
             devices: None,
             grid_open: [false; DECKS],
             grid_bpm: Default::default(),
+            bpm_edit: None,
+            bpm_focus: false,
+            bpm_drag: 0.0,
+            bpm_wheel: 0.0,
             new_list: String::new(),
             sample_bars: 4.0,
             tr_bars: 4.0,
@@ -578,7 +594,7 @@ impl Gui {
                 "bands3" => self.bands3 = v != "false",
                 "vinyl" => self.vinyl = v != "false",
                 "tab" => self.tab = Tab::from_key(v),
-                "trbars" => self.tr_bars = v.parse().ok().filter(|b| [1.0, 2.0, 4.0, 8.0, 16.0].contains(b)).unwrap_or(4.0),
+                "trbars" => self.tr_bars = v.parse().ok().filter(|b| [1.0, 2.0, 4.0, 8.0, 16.0, 32.0].contains(b)).unwrap_or(4.0),
                 "pads" => {
                     for (d, m) in v.split(',').take(DECKS).enumerate() {
                         self.pads[d] = PadMode::from_key(m);
@@ -682,6 +698,7 @@ impl Gui {
             decks,
             xf: shared.xf(),
             filter: c.filter,
+            external: c.external,
             bpm: shared.bpm(),
             has_cue: c.cue_name.is_some(),
             rec: c.rec.is_some(),
@@ -733,7 +750,7 @@ impl Gui {
                             name: e.map(|e| e.name.clone()).unwrap_or_else(|| p.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
                             bpm: e.and_then(|e| e.bpm()),
                             key: e.and_then(|e| e.key().map(str::to_string)),
-                            energy: e.map_or(0, |e| e.note.energy),
+                            energy: e.map_or(0, |e| e.energy_level()),
                             missing: e.is_none() && !p.is_file(),
                         }
                     })
@@ -760,6 +777,7 @@ impl Gui {
                 log: p.log.iter().cloned().collect(),
             }),
             achats: c.achats.wanted().into_iter().cloned().collect(),
+            coach: c.coach_last.as_ref().filter(|(_, _, at)| at.elapsed() < Duration::from_secs(30)).map(|(t, s, _)| (t.clone(), *s)),
             inbox: c.inbox_dir.clone(),
             imported: c.imported.iter().rev().cloned().collect(),
             screen: c.screen,
@@ -822,6 +840,8 @@ impl Gui {
                         loaded: c.media.iter().flatten().any(|m| m.path == e.path),
                         score: target.as_ref().and_then(|t| crate::library::score(e, t)),
                         note: e.note,
+                        auto: e.meta.as_ref().and_then(|m| m.energy).map_or(0, |x| x.round().clamp(1.0, 5.0) as u8),
+                        vibe: e.meta.as_ref().and_then(|m| Some(format!("{:.1} · {} · {}", m.energy?, m.mood.as_deref().unwrap_or("?"), m.style.as_deref().unwrap_or("?")))).unwrap_or_default(),
                     }
                 })
                 .collect();
@@ -1313,12 +1333,10 @@ impl Gui {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("PLATINE").size(20.0).strong().color(DECK[0]));
             ui.add_space(18.0);
-            ui.label(
-                RichText::new(format!("{:.1}", s.bpm))
-                    .size(24.0)
-                    .strong()
-                    .monospace(),
-            );
+            let locked = s.external.then_some("Le tempo suit l'horloge MIDI externe");
+            if let Some(b) = self.bpm_number(ui, DECKS, s.bpm, 24.0, locked) {
+                acts.op(move |c, sh| c.set_tempo(None, b, sh));
+            }
             ui.label(RichText::new("BPM").color(DIM));
             if ui
                 .add(pill("TAP", false, DIM))
@@ -2074,6 +2092,82 @@ impl Gui {
     }
 
     /// La bibliothèque sera relue à la prochaine image (après une note ou un ajout à une liste).
+    /// Le chiffre du tempo, réglable sur place : glisser vers le haut ou le bas (Maj : au centième),
+    /// molette (Ctrl : au bpm entier), double-clic pour taper la valeur, clic droit pour l'arrondir.
+    /// `who` : `DECKS` pour le maître, sinon le deck. Rend le tempo voulu.
+    fn bpm_number(&mut self, ui: &mut Ui, who: usize, bpm: f32, size: f32, locked: Option<&str>) -> Option<f32> {
+        if let Some((w, text)) = &mut self.bpm_edit
+            && *w == who
+        {
+            let r = ui.add(egui::TextEdit::singleline(text).font(FontId::monospace(size * 0.75)).desired_width(size * 3.0).hint_text(format!("{bpm:.1}")));
+            if self.bpm_focus {
+                r.request_focus();
+                self.bpm_focus = false;
+            }
+            if r.lost_focus() {
+                let typed = text.trim().replace(',', ".").parse::<f32>().ok().filter(|b| b.is_finite() && *b > 0.0);
+                let enter = ui.input(|i| i.key_pressed(egui::Key::Enter));
+                self.bpm_edit = None;
+                return if enter { typed } else { None };
+            }
+            return None;
+        }
+        let r = ui.add(egui::Label::new(RichText::new(format!("{bpm:.1}")).size(size).strong().monospace()).sense(Sense::click_and_drag()));
+        if let Some(why) = locked {
+            r.on_hover_text(why);
+            return None;
+        }
+        let r = r.on_hover_cursor(egui::CursorIcon::ResizeVertical).on_hover_text(
+            "Tempo : glisse vers le haut ou le bas (Maj : plus fin) · molette ±0,1 (Ctrl : ±1) · double-clic : taper la valeur · clic droit : arrondir",
+        );
+        let round = |b: f32| (b * 100.0).round() / 100.0;
+        if r.double_clicked() {
+            self.bpm_edit = Some((who, format!("{bpm:.2}")));
+            self.bpm_focus = true;
+            return None;
+        }
+        if r.secondary_clicked() {
+            return Some(bpm.round());
+        }
+        if r.drag_started() {
+            self.bpm_drag = bpm;
+        }
+        if r.dragged() {
+            let dy = r.drag_delta().y;
+            if dy != 0.0 {
+                let rate = if ui.input(|i| i.modifiers.shift) { 0.01 } else { 0.05 };
+                self.bpm_drag -= dy * rate;
+                return Some(round(self.bpm_drag));
+            }
+            return None;
+        }
+        if r.hovered() {
+            let (notches, coarse) = ui.input(|i| {
+                let mut n = 0.0;
+                for e in &i.events {
+                    match e {
+                        egui::Event::MouseWheel { unit, delta, .. } => {
+                            let v = delta.y + delta.x;
+                            n += if *unit == egui::MouseWheelUnit::Point { v / 50.0 } else { v };
+                        }
+                        egui::Event::Zoom(f) if *f != 1.0 => n += if *f > 1.0 { 1.0 } else { -1.0 },
+                        _ => {}
+                    }
+                }
+                (n, i.modifiers.ctrl || i.events.iter().any(|e| matches!(e, egui::Event::Zoom(_))))
+            });
+            self.bpm_wheel += notches;
+            let whole = self.bpm_wheel.trunc();
+            if whole != 0.0 {
+                self.bpm_wheel -= whole;
+                return Some(round(bpm + whole * if coarse { 1.0 } else { 0.1 }));
+            }
+        } else {
+            self.bpm_wheel = 0.0;
+        }
+        None
+    }
+
     fn refresh_rows(&mut self) {
         self.rows_key.0 = "\u{0}".into();
     }
@@ -2090,7 +2184,10 @@ impl Gui {
         let v = ds.view;
         // Infos : tempo, tonalité, temps, phase.
         ui.horizontal(|ui| {
-            ui.label(RichText::new(format!("{:.1}", v.bpm)).size(26.0).strong().monospace());
+            let locked = (s.external && v.sync).then_some("Synchronisé sur l'horloge MIDI externe : coupe la sync pour régler son pitch");
+            if let Some(b) = self.bpm_number(ui, d, v.bpm, 26.0, locked) {
+                acts.op(move |c, sh| c.set_tempo(Some(d), b, sh));
+            }
             let pct = if t.meta.bpm > 0.0 { (v.bpm as f64 / t.meta.bpm - 1.0) * 100.0 } else { 0.0 };
             ui.vertical(|ui| {
                 ui.label(RichText::new(format!("{:+.1} %", pct)).small().color(DIM));
@@ -2519,18 +2616,26 @@ impl Gui {
                 ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
                 let bars = self.tr_bars;
                 let tips = [
+                    ("AUTO", "auto", "Platine choisit la transition qui va le mieux aux deux morceaux (tempo, tonalité, énergie, structure)"),
                     ("FONDU", "fondu", "Fondu au crossfader, basses échangées à mi-chemin"),
+                    ("BASSES", "basses", "Le suivant entre plein sans basses, les basses passent d'un coup sur le « 1 » de la mi-temps"),
                     ("FILTRE", "filtre", "Le sortant monte en passe-haut pendant le fondu"),
                     ("ÉCHO", "echo", "Écho sur le dernier temps, le suivant tombe sur le « 1 »"),
+                    ("BOUCLE", "boucle", "Le sortant se fige en boucle qui raccourcit (1 → ½ → ¼ mesure) et s'efface"),
+                    ("ROLL", "roll", "Roll qui s'accélère sur une mesure, puis le suivant claque sur le « 1 »"),
+                    ("DROP", "drop", "Une mesure de montée, puis le suivant entre directement dans son drop"),
+                    ("HACHE", "hachage", "Gate en croches de plus en plus marqué sur le sortant pendant que le suivant monte"),
+                    ("JET", "jet", "Le flanger du master balaie le sortant, puis le suivant"),
+                    ("REVERB", "reverb", "La reverb du master monte, le suivant entre quand elle se coupe"),
+                    ("PONT", "pont", "Tempos différents : le tempo glisse vers celui du suivant pendant le fondu (keylock)"),
                     ("FREIN", "frein", "Une mesure de freinage de platine, puis le suivant"),
                     ("SPIN", "spinback", "Spinback, puis le suivant sur la mesure d'après"),
                     ("COUPE", "coupure", "Coupure nette sur la prochaine mesure"),
-                    ("REVERB", "reverb", "La reverb du master monte, le suivant entre quand elle se coupe"),
                 ];
                 for (label, kind, tip) in tips {
-                    let long = matches!(kind, "fondu" | "filtre" | "reverb");
+                    let long = matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont");
                     let tip = if long { format!("{tip} — sur {bars} mesures") } else { tip.to_string() };
-                    if ui.add(pill(label, false, if long { ORANGE } else { VIOLET })).on_hover_text(tip).clicked() {
+                    if ui.add(pill(label, false, if kind == "auto" { GREEN } else if long { ORANGE } else { VIOLET })).on_hover_text(tip).clicked() {
                         acts.op(move |c, sh| {
                             c.transition(kind, (None, None), long.then_some(bars), sh);
                         });
@@ -2538,8 +2643,8 @@ impl Gui {
                 }
                 let r = ui
                     .add(pill(&format!("{bars} m"), false, DIM))
-                    .on_hover_text("Longueur du fondu, du filtre et de la reverb (clic : suivante, clic droit : précédente)");
-                const LENS: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
+                    .on_hover_text("Longueur des transitions longues (orange) — clic : suivante, clic droit : précédente");
+                const LENS: [f32; 6] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0];
                 let i = LENS.iter().position(|l| *l == bars).unwrap_or(2);
                 if r.clicked() {
                     self.tr_bars = LENS[(i + 1) % LENS.len()];
@@ -2550,6 +2655,16 @@ impl Gui {
                     acts.op(|c, _| c.mix_cancel());
                 }
             });
+            if let Some((text, score)) = &s.coach {
+                let col = if *score >= 8.0 { GREEN } else if *score >= 5.0 { GOLD } else { RED };
+                let first = text.lines().next().unwrap_or("");
+                let tips: Vec<&str> = text.lines().skip(1).map(|l| l.trim_start().trim_start_matches("→ ")).collect();
+                let r = ui.label(RichText::new(format!("◆ {first}")).small().color(col));
+                if !tips.is_empty() {
+                    r.on_hover_text(tips.join("\n"));
+                    ui.label(RichText::new(format!("→ {}", tips[0])).small().color(DIM));
+                }
+            }
             ui.horizontal(|ui| {
                 ui.label(RichText::new("filtre master").small().color(DIM));
                 if let Some(nv) = knob(
@@ -3432,7 +3547,13 @@ impl Gui {
                                 ui.allocate_ui(Vec2::new(50.0, ROW - 4.0), |ui| {
                                     ui.set_min_size(Vec2::new(50.0, ROW - 4.0));
                                     if row.note.energy > 0 {
-                                        energy_bars(ui, Vec2::new(40.0, ROW - 9.0), row.note.energy, Sense::hover());
+                                        let (r, _) = energy_bars(ui, Vec2::new(40.0, ROW - 9.0), row.note.energy, Sense::hover());
+                                        if !row.vibe.is_empty() {
+                                            r.on_hover_text(format!("énergie notée à la main : {}/5 — estimée d'après le son : {}", row.note.energy, row.vibe));
+                                        }
+                                    } else if row.auto > 0 {
+                                        let (r, _) = energy_bars(ui, Vec2::new(40.0, ROW - 9.0), row.auto, Sense::hover());
+                                        r.on_hover_text(format!("estimée d'après le son : énergie {} (note-la à la main pour la remplacer)", row.vibe));
                                     }
                                 });
                                 let color = if row.loaded {

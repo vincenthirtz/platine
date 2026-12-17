@@ -247,6 +247,56 @@ pub fn plan(out: &Side, inn: &Side, style: Style, now_bar: f64) -> Transition {
     Transition { kind, bars, out_bar: start, in_bar, semis, tempo_jump, why: why.join(" ; ") }
 }
 
+/// `tr auto` : la transition qui va le mieux de `out` vers `inn`, tout de suite (genre, mesures, pourquoi).
+/// Tempos très éloignés : sortie franche ; proches mais différents : pont de tempo ; tonalités qui
+/// frottent : fondu court au filtre ; énergie qui monte avec un drop repéré : droit dans le drop ;
+/// énergie qui chute : reverb ; sinon échange des basses (long si les deux morceaux ont la place).
+pub fn choose(out: &Side, inn: &Side) -> (&'static str, f32, String) {
+    let gap = tempo_gap(out.bpm, inn.bpm);
+    if gap > 0.08 {
+        return ("echo", 1.0, format!("tempos trop éloignés ({:.0} → {:.0} bpm) : sortie franche en écho, le suivant à son tempo", out.bpm, inn.bpm));
+    }
+    if gap > 0.025 {
+        return ("pont", 16.0, format!("tempos différents ({:.0} → {:.0} bpm) : le tempo glisse sur 16 mesures pendant le fondu", out.bpm, inn.bpm));
+    }
+    if let (Some(o), Some(i)) = (out.key, inn.key)
+        && i.mix_score(&o).min(o.mix_score(&i)) < 0.5
+    {
+        return ("filtre", 4.0, format!("tonalités qui frottent ({} → {}) : fondu court, le sortant filtré", o.camelot(), i.camelot()));
+    }
+    let rise = inn.energy - out.energy;
+    let has_drop = inn.parts.is_some_and(|p| p.sections.iter().any(|s| s.part == Part::Drop));
+    if rise >= 1.5 && has_drop {
+        return ("drop", 1.0, format!("l'énergie monte ({:.0} → {:.0}) : une mesure de montée, puis droit dans le drop", out.energy, inn.energy));
+    }
+    if rise <= -1.5 {
+        return ("reverb", 2.0, format!("l'énergie redescend ({:.0} → {:.0}) : le sortant s'efface dans la reverb", out.energy, inn.energy));
+    }
+    let room = |s: &Side, intro: bool| s.parts.map_or(0, |p| if intro { p.intro_bars() } else { p.outro().map_or(0, |o| o.bars) });
+    if room(out, false) >= 16 && room(inn, true) >= 16 {
+        return ("basses", 16.0, "outro et intro longues : long mélange, basses échangées sur la phrase".into());
+    }
+    ("basses", 8.0, "même tempo, tonalités compatibles : mélange de 8 mesures, basses échangées sur le « 1 »".into())
+}
+
+/// Varie les mélanges du pilote : là où `plan` a choisi un fondu (même tempo, tonalités qui
+/// vont ensemble), le genre tourne d'une transition à l'autre selon le style. Les sorties
+/// franches (tempos éloignés), le filtre (tonalités qui jurent) et la reverb restent tels quels.
+/// La première transition reste un fondu.
+pub fn vary(kind: &'static str, style: Style, n: u32, out: &Side, inn: &Side) -> &'static str {
+    if kind != "fondu" {
+        return kind;
+    }
+    let rising = inn.energy - out.energy >= 1.0 && inn.parts.is_some_and(|p| p.sections.iter().any(|s| s.part == Part::Drop));
+    let turn: &[&'static str] = match style {
+        Style::Doux => &["fondu", "basses", "fondu", "filtre"],
+        Style::Equilibre => &["fondu", "basses", "boucle", "fondu", "filtre", "hachage"],
+        Style::Energique => &["fondu", "basses", "roll", "hachage", "jet", "boucle"],
+    };
+    let k = turn[n as usize % turn.len()];
+    if rising && style != Style::Doux && n > 0 { "drop" } else { k }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -332,5 +382,35 @@ mod tests {
         assert_eq!(artist_of("Daft Punk - Da Funk"), Some("daft punk".into()));
         assert_eq!(artist_of("Sans tiret"), None);
         assert_eq!(Style::from_key("énergique"), Some(Style::Energique));
+    }
+    #[test]
+    fn transition_auto() {
+        let club = st(&[(Part::Intro, 16), (Part::Main, 32), (Part::Drop, 16), (Part::Outro, 16)]);
+        let short = st(&[(Part::Intro, 4), (Part::Main, 32), (Part::Drop, 16), (Part::Outro, 4)]);
+        let pick = |a: Side, b: Side| choose(&a, &b).0;
+        assert_eq!(pick(side(124.0, "8A", 3.0, &club), side(174.0, "8A", 3.0, &club)), "echo");
+        assert_eq!(choose(&side(124.0, "8A", 3.0, &club), &side(128.0, "8A", 3.0, &club)).1, 16.0);
+        assert_eq!(pick(side(124.0, "8A", 3.0, &club), side(128.0, "8A", 3.0, &club)), "pont");
+        assert_eq!(pick(side(124.0, "8A", 3.0, &club), side(124.0, "2B", 3.0, &club)), "filtre");
+        assert_eq!(pick(side(124.0, "8A", 2.0, &club), side(124.0, "8A", 4.0, &club)), "drop");
+        assert_eq!(pick(side(124.0, "8A", 4.5, &club), side(124.0, "8A", 2.5, &club)), "reverb");
+        assert_eq!(choose(&side(124.0, "8A", 3.0, &club), &side(124.0, "9A", 3.0, &club)).1, 16.0);
+        assert_eq!(choose(&side(124.0, "8A", 3.0, &short), &side(124.0, "8A", 3.0, &short)), ("basses", 8.0, choose(&side(124.0, "8A", 3.0, &short), &side(124.0, "8A", 3.0, &short)).2));
+    }
+
+    #[test]
+    fn pilote_varie_ses_melanges() {
+        let s = st(&[(Part::Intro, 16), (Part::Main, 32), (Part::Outro, 16)]);
+        let (a, b) = (side(124.0, "8A", 3.0, &s), side(124.0, "8A", 3.0, &s));
+        let kinds: Vec<_> = (0..6).map(|n| vary("fondu", Style::Energique, n, &a, &b)).collect();
+        assert_eq!(kinds, ["fondu", "basses", "roll", "hachage", "jet", "boucle"]);
+        // Ce qui n'est pas un fondu (écho, filtre…) ne change pas.
+        assert_eq!(vary("echo", Style::Energique, 3, &a, &b), "echo");
+        // L'énergie qui monte vers un drop : droit dedans, sauf en style doux et pour la première.
+        let d = st(&[(Part::Intro, 16), (Part::Drop, 16), (Part::Outro, 16)]);
+        let up = side(124.0, "8A", 4.5, &d);
+        assert_eq!(vary("fondu", Style::Equilibre, 2, &a, &up), "drop");
+        assert_eq!(vary("fondu", Style::Equilibre, 0, &a, &up), "fondu");
+        assert_eq!(vary("fondu", Style::Doux, 3, &a, &up), "filtre");
     }
 }

@@ -18,6 +18,8 @@ mod now;
 mod pattern;
 mod pads;
 mod plan;
+mod profil;
+mod publier;
 mod pilot;
 mod player;
 mod session;
@@ -229,12 +231,15 @@ fn cmd_analyse(args: &[String]) -> Result<(), String> {
                     let name = p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
                     match media::prepare(p, force) {
                         Ok((m, _)) => println!(
-                            "  [{:>4}/{}] {:6.2} bpm {:>3} {:+5.1} dB  {name}",
+                            "  [{:>4}/{}] {:6.2} bpm {:>3} {:+5.1} dB  énergie {:.1} · {} · {}  {name}",
                             i + 1,
                             todo.len(),
                             m.bpm,
                             m.key.as_deref().unwrap_or(""),
-                            m.gain_db.unwrap_or(0.0)
+                            m.gain_db.unwrap_or(0.0),
+                            m.energy.unwrap_or(0.0),
+                            m.mood.as_deref().unwrap_or("?"),
+                            m.style.as_deref().unwrap_or("?")
                         ),
                         Err(e) => {
                             errors.fetch_add(1, Ordering::Relaxed);

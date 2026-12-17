@@ -186,6 +186,10 @@ pub struct Meta {
     pub gain_db: Option<f32>,
     /// Durée (secondes), pour la bibliothèque.
     pub secs: Option<f64>,
+    /// Énergie estimée d'après le son (1 … 5), ambiance et style probable (voir `profil`).
+    pub energy: Option<f32>,
+    pub mood: Option<String>,
+    pub style: Option<String>,
 }
 
 impl Meta {
@@ -202,7 +206,7 @@ impl Meta {
     }
     /// Tout est déjà analysé (rien à recalculer au chargement).
     pub fn is_complete(&self) -> bool {
-        self.secs.is_some() && self.gain_db.is_some() && self.key.is_some()
+        self.secs.is_some() && self.gain_db.is_some() && self.key.is_some() && self.energy.is_some()
     }
 
     /// Tonalité, si elle est connue.
@@ -234,6 +238,15 @@ impl Meta {
         if let Some(d) = self.secs {
             s.push_str(&format!("secs {d:.2}\n"));
         }
+        if let Some(e) = self.energy {
+            s.push_str(&format!("energy {e:.1}\n"));
+        }
+        if let Some(m) = &self.mood {
+            s.push_str(&format!("mood {m}\n"));
+        }
+        if let Some(st) = &self.style {
+            s.push_str(&format!("style {st}\n"));
+        }
         s
     }
 
@@ -256,6 +269,9 @@ impl Meta {
                 Some("key") => m.key = w.get(1).map(|k| k.to_string()),
                 Some("gain") => m.gain_db = num(1).map(|g| g as f32),
                 Some("secs") => m.secs = num(1),
+                Some("energy") => m.energy = num(1).map(|e| e as f32),
+                Some("mood") => m.mood = w.get(1).map(|x| x.to_string()),
+                Some("style") => m.style = line.split_once(' ').map(|(_, s)| s.trim().to_string()),
                 _ => {}
             }
         }
@@ -343,7 +359,7 @@ pub fn prepare(path: &Path, force: bool) -> Result<(Meta, bool), String> {
         }
     };
     if force {
-        (m.key, m.gain_db, m.secs) = (None, None, None);
+        (m.key, m.gain_db, m.secs, m.energy) = (None, None, None, None);
     }
     complete(&mut m, &audio);
     save_meta(path, &m);
@@ -364,59 +380,82 @@ pub fn auto_gain(lufs: f32) -> f32 {
 /// blocs de 400 ms tous les 100 ms, porte absolue à -70 LUFS puis relative à -10 LU.
 /// None si le morceau est silencieux.
 pub fn loudness(a: &Audio) -> Option<f32> {
-    let fs = a.sr as f64;
-    // Pondération K : étage « tête » (plateau aigu) puis passe-haut (coefficients de BS.1770, recalculés pour `fs`).
-    let shelf = {
-        let (f0, g, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
-        let k = (std::f64::consts::PI * f0 / fs).tan();
-        let vh = 10f64.powf(g / 20.0);
-        let vb = vh.powf(0.4996667741545416);
-        let a0 = 1.0 + k / q + k * k;
-        [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
-    };
-    let hp = {
-        let (f0, q) = (38.13547087602444, 0.5003270373238773);
-        let k = (std::f64::consts::PI * f0 / fs).tan();
-        let a0 = 1.0 + k / q + k * k;
-        [1.0, -2.0, 1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
-    };
-    // Biquad (forme directe II transposée).
-    fn run(c: &[f64; 5], s: &mut [f64; 2], x: f64) -> f64 {
-        let y = c[0] * x + s[0];
-        s[0] = c[1] * x - c[3] * y + s[1];
-        s[1] = c[2] * x - c[4] * y;
-        y
+    let mut m = Meter::new(a.sr)?;
+    for fr in a.data.as_chunks::<2>().0 {
+        m.push(fr[0], fr[1]);
     }
-    let hop = (fs * 0.1) as usize;
-    if hop == 0 {
-        return None;
+    m.lufs()
+}
+
+/// Mesure de sonie au fil de l'eau (pour un enregistrement trop long pour la mémoire) :
+/// on pousse les échantillons, on lit le résultat à la fin. Même calcul que `loudness`.
+pub struct Meter {
+    shelf: [f64; 5],
+    hp: [f64; 5],
+    st: [[[f64; 2]; 2]; 2], // [canal][étage]
+    hop: usize,
+    n: usize,
+    acc: f64,
+    /// Énergie moyenne de chaque tranche de 100 ms.
+    sub: Vec<f64>,
+}
+
+impl Meter {
+    pub fn new(sr: f32) -> Option<Meter> {
+        let fs = sr as f64;
+        // Pondération K : étage « tête » (plateau aigu) puis passe-haut (coefficients de BS.1770, recalculés pour `fs`).
+        let shelf = {
+            let (f0, g, q) = (1681.974450955533, 3.999843853973347, 0.7071752369554196);
+            let k = (std::f64::consts::PI * f0 / fs).tan();
+            let vh = 10f64.powf(g / 20.0);
+            let vb = vh.powf(0.4996667741545416);
+            let a0 = 1.0 + k / q + k * k;
+            [(vh + vb * k / q + k * k) / a0, 2.0 * (k * k - vh) / a0, (vh - vb * k / q + k * k) / a0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
+        };
+        let hp = {
+            let (f0, q) = (38.13547087602444, 0.5003270373238773);
+            let k = (std::f64::consts::PI * f0 / fs).tan();
+            let a0 = 1.0 + k / q + k * k;
+            [1.0, -2.0, 1.0, 2.0 * (k * k - 1.0) / a0, (1.0 - k / q + k * k) / a0]
+        };
+        let hop = (fs * 0.1) as usize;
+        (hop > 0).then(|| Meter { shelf, hp, st: [[[0.0; 2]; 2]; 2], hop, n: 0, acc: 0.0, sub: Vec::new() })
     }
-    let mut st = [[[0f64; 2]; 2]; 2]; // [canal][étage]
-    let mut sub = Vec::with_capacity(a.frames() / hop + 1); // énergie moyenne de chaque tranche de 100 ms
-    let mut acc = 0f64;
-    for (i, fr) in a.data.as_chunks::<2>().0.iter().enumerate() {
-        for ch in 0..2 {
-            let k = run(&shelf, &mut st[ch][0], fr[ch] as f64);
-            let y = run(&hp, &mut st[ch][1], k);
-            acc += y * y;
+
+    pub fn push(&mut self, l: f32, r: f32) {
+        // Biquad (forme directe II transposée).
+        fn run(c: &[f64; 5], s: &mut [f64; 2], x: f64) -> f64 {
+            let y = c[0] * x + s[0];
+            s[0] = c[1] * x - c[3] * y + s[1];
+            s[1] = c[2] * x - c[4] * y;
+            y
         }
-        if (i + 1) % hop == 0 {
-            sub.push(acc / hop as f64);
-            acc = 0.0;
+        for (ch, x) in [l, r].into_iter().enumerate() {
+            let k = run(&self.shelf, &mut self.st[ch][0], x as f64);
+            let y = run(&self.hp, &mut self.st[ch][1], k);
+            self.acc += y * y;
+        }
+        self.n += 1;
+        if self.n == self.hop {
+            self.sub.push(self.acc / self.hop as f64);
+            (self.acc, self.n) = (0.0, 0);
         }
     }
-    let lufs = |e: f64| -0.691 + 10.0 * e.max(1e-20).log10();
-    let blocks: Vec<f64> = sub.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).filter(|&e| lufs(e) > -70.0).collect();
-    if blocks.is_empty() {
-        return None;
+
+    pub fn lufs(&self) -> Option<f32> {
+        let lufs = |e: f64| -0.691 + 10.0 * e.max(1e-20).log10();
+        let blocks: Vec<f64> = self.sub.windows(4).map(|w| w.iter().sum::<f64>() / 4.0).filter(|&e| lufs(e) > -70.0).collect();
+        if blocks.is_empty() {
+            return None;
+        }
+        let mean = |v: &mut dyn Iterator<Item = f64>| {
+            let (s, n) = v.fold((0.0, 0usize), |(s, n), e| (s + e, n + 1));
+            s / n.max(1) as f64
+        };
+        let gate = lufs(mean(&mut blocks.iter().copied())) - 10.0;
+        let loud = mean(&mut blocks.iter().copied().filter(|&e| lufs(e) > gate));
+        Some(lufs(loud) as f32)
     }
-    let mean = |v: &mut dyn Iterator<Item = f64>| {
-        let (s, n) = v.fold((0.0, 0usize), |(s, n), e| (s + e, n + 1));
-        s / n.max(1) as f64
-    };
-    let gate = lufs(mean(&mut blocks.iter().copied())) - 10.0;
-    let loud = mean(&mut blocks.iter().copied().filter(|&e| lufs(e) > gate));
-    Some(lufs(loud) as f32)
 }
 
 /// Remplit les champs absents de l'analyse (durée…). Renvoie vrai si quelque chose a changé.
@@ -431,8 +470,17 @@ fn complete(m: &mut Meta, audio: &Audio) -> bool {
         m.key = Some(crate::key::detect(&mono(audio), audio.sr).map_or_else(|| "?".to_string(), |k| k.camelot()));
         changed = true;
     }
+    let lufs = if m.gain_db.is_none() || m.energy.is_none() { loudness(audio) } else { None };
     if m.gain_db.is_none() {
-        m.gain_db = Some(loudness(audio).map_or(0.0, auto_gain));
+        m.gain_db = Some(lufs.map_or(0.0, auto_gain));
+        changed = true;
+    }
+    if m.energy.is_none() {
+        // Morceau sans profil possible (silence…) : énergie moyenne, pour ne pas le réanalyser.
+        let p = crate::profil::analyse(&mono(audio), audio.sr, m.bpm, lufs, m.key.as_deref());
+        m.energy = Some(p.as_ref().map_or(3.0, |p| p.energy));
+        m.mood = p.as_ref().map(|p| p.mood.to_string());
+        m.style = p.as_ref().map(|p| p.style.to_string());
         changed = true;
     }
     changed

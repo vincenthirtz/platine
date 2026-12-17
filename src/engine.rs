@@ -104,10 +104,12 @@ pub enum Timed {
     Mfx { slot: usize, on: bool, amt: f32, beats: f32 },
     /// Tempo maître sauté d'un coup (sortie franche vers un morceau d'un autre tempo).
     Bpm(f32),
+    /// Tempo maître amené en douceur sur N mesures (pont de tempo entre deux morceaux).
+    BpmRamp { bpm: f32, bars: f32 },
 }
 
 /// Actions datées en attente (tableau fixe : pas d'allocation dans le thread audio).
-const AT_MAX: usize = 64;
+const AT_MAX: usize = 256;
 
 /// Ce qu'on fait sur un deck.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -417,6 +419,13 @@ impl Shared {
             rolling: f & F_ROLL != 0,
             phase: f32::from_bits(self.deck_phase[d].load(SeqCst)),
         }
+    }
+    /// Tests : un morceau qui joue sur `d` à `bpm`, synchronisé ou non, meneur ou non.
+    #[cfg(test)]
+    pub fn test_deck(&self, d: usize, bpm: f32, sync: bool, leader: bool) {
+        let f = F_PLAYER | F_PLAYING | if sync { F_SYNC } else { 0 } | if leader { F_LEADER } else { 0 };
+        self.deck_flags[d].store(f, SeqCst);
+        self.deck_bpm[d].store(bpm.to_bits(), SeqCst);
     }
     /// Tests : fait croire qu'un morceau joue sur le deck `d`.
     #[cfg(test)]
@@ -1098,6 +1107,7 @@ impl Engine {
                     Timed::Xfade { to, bars } => self.handle(Cmd::Xfade { to, bars }),
                     Timed::Mfx { slot, on, amt, beats } => self.handle(Cmd::MasterFx { slot, on, amt, beats }),
                     Timed::Bpm(bpm) => self.handle(Cmd::Bpm { bpm, bars: 0.0 }),
+                    Timed::BpmRamp { bpm, bars } => self.handle(Cmd::Bpm { bpm, bars }),
                 }
             }
         }

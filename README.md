@@ -73,6 +73,14 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
   - EFFETS : le rack du master (écho, reverb, phaser, flanger, filtre balayé) : bouton, dosage et durée en temps pour chacun, « Tout couper ». Ctrl+1 … 5 au clavier ; quand un effet tourne, une pastille « FX » le rappelle en haut ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
 
+**Le tempo se règle sur le chiffre**, en haut (la soirée) comme sur chaque deck :
+- glisse-le vers le haut ou le bas : 0,05 bpm par pixel, Maj pour 0,01 ;
+- molette : ±0,1 bpm, Ctrl+molette : ±1 ;
+- double-clic : tape la valeur (`128`, `127,5`), Entrée pour valider, Échap pour annuler ;
+- clic droit : arrondit au bpm entier.
+
+Sur un deck synchronisé, c'est le tempo de la soirée qui change (un morceau joué à moitié tempo garde son rapport). Sur un deck libre, c'est son pitch (±50 %). Si un deck meneur joue au pitch, le chiffre du haut règle ce deck, puisque la soirée le suit. Sous horloge MIDI externe, le tempo n'est pas réglable.
+
 Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, vérifié pendant que tu tapes (la ligne fautive en rouge), enregistré avec Ctrl+S, et il entre à la prochaine mesure. **▦ PAS** ouvre le séquenceur : chaque piste au motif simple (`bd*4`, `~ cp ~ cp`, `c2 ~ eb2 ~`…) devient une grille de 16 pas à cliquer, avec le pas qui joue en surbrillance ; le motif est réécrit dans le fichier. Les motifs avancés (crochets, alternances, euclidiens) restent à modifier dans le code. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
 
 Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
@@ -377,6 +385,13 @@ La tonalité est détectée par un profil de chroma (Krumhansl). Elle confond pa
 - **étoiles et énergie** (de 1 à 5) dans la barre de préparation du morceau sélectionné, ou au clic droit. Reclique sur la même valeur pour effacer. Les notes sont dans `%LOCALAPPDATA%\platine\notes.txt`, à part de l'analyse : `analyse --force` ne les efface pas. Les tris « note » et « énergie » mettent les meilleurs en tête ;
 - **listes** : crée-en une avec le champ « nouvelle liste… », puis glisse des morceaux dessus (lâcher un morceau sur le nom tapé crée la liste avec lui).
 
+**Énergie, ambiance et style estimés** : l'analyse mesure aussi le son de chaque morceau (sonie, attaques, aigus, basses, part du morceau jouée à fond) et en tire :
+- une **énergie** de 1 à 5, affichée en barres dans la bibliothèque (survole-les pour le détail ; ta note à la main reste prioritaire) : elle sert au tri « énergie », au pilote et au planificateur ;
+- une **ambiance** : chill, planant, groovy, hypnotique, euphorique, sombre ou intense (d'après le mode mineur / majeur et la brillance) ;
+- un **style probable** (house, techno, drum & bass…) d'après le tempo et le son.
+
+C'est une estimation, pas une écoute : elle place bien un morceau lo-fi sous un morceau de club, moins bien deux morceaux de club entre eux. La recherche les connaît : `find hypnotique`, `find techno`. Dans la fenêtre, `analyse` repasse la bibliothèque en fond (ce qui manque), `analyse tout` refait tout, `analyse stop` l'arrête ; elle se lance seule après le parcours du dossier. `platine analyse` les affiche aussi.
+
 ### Mixer au clavier
 
 Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck occupé à l'autre. Ces raccourcis marchent même pendant la saisie d'une commande :
@@ -517,18 +532,28 @@ En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les derni
 
 ### Transitions en un geste
 
-Sous le crossfader, sept boutons enchaînent du morceau qui joue vers l'autre deck prêt, **sur la prochaine mesure** (aussi en console : `tr echo`, `tr filtre a b 8`, `tr` seul pour la liste) :
+Sous le crossfader, quinze boutons enchaînent du morceau qui joue vers l'autre deck prêt, **sur la prochaine mesure** (aussi en console : `tr echo`, `tr filtre a b 8`, `tr` seul pour la liste) :
 
 | | |
 |---|---|
+| **AUTO** (`tr auto`) | Platine regarde les deux morceaux et choisit, en disant pourquoi : tempos trop éloignés → écho ; un peu différents → pont ; tonalités qui frottent → filtre ; énergie qui monte vers un drop → drop ; qui redescend → reverb ; sinon basses (16 mesures si l'outro et l'intro ont la place) |
 | FONDU (`tr fondu`) | la transition MIX : fondu au crossfader, basses échangées à mi-chemin |
+| BASSES (`tr basses`) | le suivant entre sans basses, puis **échange franc des basses** sur le « 1 » à mi-parcours, et le sortant s'efface (8 mesures) |
 | FILTRE (`tr filtre`) | le sortant monte en passe-haut pendant le fondu, les basses s'échangent à mi-chemin |
 | ÉCHO (`tr echo`) | echo out sur le dernier temps, le suivant tombe sur le « 1 » pendant la traîne |
+| BOUCLE (`tr boucle`) | le sortant boucle 4 temps, la boucle se resserre (2, puis 1 temps) pendant que son filtre monte et que le suivant entre (4 mesures) |
+| ROLL (`tr roll`) | sur une mesure, le sortant répète 1 temps, ½, ¼, ⅛ (la montée de caisse claire), puis coupure sur le suivant |
+| DROP (`tr drop`) | le suivant est calé sur son premier drop ; une mesure de montée (filtre et écho sur le sortant), puis on tombe droit dedans |
+| HACHE (`tr hachage`) | le sortant est haché en doubles croches (gate) de plus en plus fort pendant le fondu (2 mesures) |
+| JET (`tr jet`) | un flanger « avion » balaie le master pendant un fondu court (2 mesures) |
+| REVERB (`tr reverb`) | la reverb du master monte sur le sortant, qui s'éclaircit ; le suivant entre quand elle se coupe, sa traîne s'éteint seule |
+| PONT (`tr pont`) | pour deux tempos différents : keylock sur les deux decks, **le tempo glisse** vers celui du suivant pendant un long mélange (16 mesures) avec échange des basses |
 | FREIN / SPIN (`tr frein`, `tr spinback`) | une mesure de freinage (ou un spinback), puis le suivant sur la mesure d'après |
 | COUPE (`tr coupure`) | coupure nette sur la mesure |
-| REVERB (`tr reverb`) | la reverb du master monte sur le sortant, qui s'éclaircit ; le suivant entre quand elle se coupe, sa traîne s'éteint seule |
 
-Le bouton « 4 m » règle la longueur du fondu, du filtre et de la reverb (1 à 16 mesures ; clic droit : plus court). Le suivant est synchronisé et lancé pile sur son temps. ✕ ANNULER (ou `mix cancel`) arrête en route et remet le filtre et la reverb comme avant.
+Le bouton « 4 m » règle la longueur des transitions longues, en orange (1 à 32 mesures ; clic droit : plus court). En console, sans nombre, chacune prend sa longueur habituelle (`tr basses` : 8, `tr pont` : 16…). Le suivant est synchronisé et lancé pile sur son temps. ✕ ANNULER (ou `mix cancel`) arrête en route et remet le filtre, la boucle, le roll, le gate et l'effet du master comme avant.
+
+Le pilote automatique varie aussi ses mélanges : là où il aurait fait un fondu (même tempo, tonalités qui vont ensemble), il tourne entre fondu, basses, boucle, filtre et hachage en style équilibré, fondu, basses, roll, hachage, jet et boucle en style énergique, fondu, basses et filtre en style doux, et plonge dans le drop du suivant quand l'énergie monte.
 
 ### File d'attente de la soirée
 
@@ -690,6 +715,14 @@ limiteur : 1 min 10 à plus de 3 dB (jusqu'à 6.8 dB) — le son a été écras�
 - le **niveau** de chaque morceau est mesuré quand il joue seul, sur la sortie ; un écart de plus de 4 dB avec le précédent est signalé ;
 - le **limiteur** compte le temps où il a réduit le son de plus de 3 dB.
 
+**Coach de mix** : chaque transition est notée sur 10 dès qu'elle finit, dans le journal (`◆ coach — 7.5/10 …`) et sur une carte sous les boutons de transition (verte à partir de 8, dorée à partir de 5, rouge en dessous), avec un conseil :
+- **calage** : −3 si les deux morceaux ont été hors phase (plus de 25 ms en moyenne, ou plus de 2 s dans le rouge), −1 au-dessus de 12 ms ;
+- **basses** : −1,5 si deux lignes de basse ont joué ensemble plus de 2 mesures, −2,5 au-delà de 8 (« coupe les basses du suivant et échange-les sur le « 1 » ») ;
+- **niveau** : −2 pour un creux de plus de 4 dB au milieu du mélange, −1,5 pour une bosse de plus de 3 dB ;
+- **tonalités** : −2 si elles se heurtent, −1 si un morceau est étiré de plus de 8 %.
+
+`coach` affiche la moyenne de la soirée, les 8 dernières notes et le conseil qui revient le plus ; `coach off` le fait taire (le bilan garde les notes). Le bilan ajoute la moyenne et le détail des transitions sous 8.
+
 Le bilan repart de zéro au lancement : il n'est pas repris par `restore`.
 
 **Plantage, coupure de courant** : toutes les 5 s, Platine sauvegarde la session. Elle contient les morceaux et leur position, la console, le crossfader, le keylock, le gain, l'écho et l'historique. Si Platine ne s'est pas fermé normalement, il le signale au lancement suivant :
@@ -718,6 +751,14 @@ Une sortie normale (`q`, `Ctrl+C`) efface la session.
 - Un `.txt` au format `0:00 Artiste - Titre`. Colle-le dans la description YouTube pour obtenir des chapitres cliquables, ou dans la tracklist d'une mise en ligne Mixcloud.
 
 Un chapitre commence quand le morceau s'entend dans la salle, avec les mêmes règles que l'historique. Le morceau qui joue au moment de `rec on` ouvre le premier chapitre.
+
+**Mix prêt à publier** : à chaque `rec off` (enregistrement de plus de 20 s), Platine prépare en fond une version à mettre en ligne, « Set … (publié).flac » à côté du WAV :
+- les silences du début et de la fin sont coupés, avec un fondu d'entrée de 10 ms et de sortie de 3 s ;
+- la sonie est amenée à **−11 LUFS** (niveau habituel des mixes en ligne), un limiteur à anticipation garde les crêtes sous −1 dBFS ;
+- 16 bits avec dither, en FLAC (sans perte, deux fois plus léger que le WAV) ; une copie MP3 320 kb/s si `ffmpeg` est installé ;
+- les chapitres `.txt` et `.cue` suivent, décalés du silence coupé.
+
+`publier` refait le dernier enregistrement, `publier D:Setssamedi.wav` un autre ; `publier lufs -14` vise un autre niveau (−14 pour YouTube et Spotify, qui baissent les mixes plus forts). `publier auto off` ne le fait plus seul. Le WAV d'origine n'est jamais touché.
 
 **Page « en ce moment »** : elle affiche l'artiste, le titre, le tempo et la tonalité du morceau qu'on entend, avec un fondu à chaque changement.
 - **OBS** : ajoute une *source navigateur* sur `http://127.0.0.1:8090/`. Le fond est transparent, la carte se pose sur ta vidéo. `?historique` ajoute les morceaux précédents.
@@ -932,7 +973,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.17.0.vsix --force
+code --install-extension platine-dj-0.18.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -951,7 +992,9 @@ src/
   demandes.rs demandes du public : page sur le réseau local, votes, limites, QR code, correspondance avec la bibliothèque
   key.rs      détection de tonalité (chroma, profils de Krumhansl), roue de Camelot
   session.rs  heure locale, historique de la soirée (tracklist)
-  bilan.rs    bilan de soirée : transitions (phase, tonalités, étirement), sauts de niveau, limiteur
+  bilan.rs    bilan de soirée : transitions (phase, tonalités, étirement), sauts de niveau, limiteur, coach (note sur 10, conseils)
+  profil.rs   énergie, ambiance et style estimés d'après le son
+  publier.rs  mix prêt à publier : silences coupés, sonie, limiteur à anticipation, dither, FLAC (flacenc)
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL

@@ -123,6 +123,9 @@ pub enum OutReq {
     Cue(Option<String>),
 }
 
+/// Effet maître posé par une transition : (deck, temps de fin, slot, état d'avant à remettre).
+type MixFx = (usize, f32, usize, (bool, f32, f32));
+
 #[derive(Default)]
 pub struct LiveOpts {
     pub rec: Option<PathBuf>,
@@ -281,7 +284,7 @@ pub struct Recording {
 
 impl Recording {
     /// Chapitres à côté du WAV : `.cue` (standard) et `.txt` (« 0:00 Artiste - Titre », Mixcloud / YouTube).
-    fn write_chapters(&self) -> Result<(), String> {
+    pub fn write_chapters(&self) -> Result<(), String> {
         let wav = self.file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let title = self.file.file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
         let q = |s: &str| s.replace('"', "'");
@@ -470,6 +473,8 @@ pub struct Pilot {
     glide: Option<f64>,
     /// Le morceau qui sort boucle en attendant le suivant.
     holding: bool,
+    /// Transitions faites : fait tourner les genres de mélange d'une fois à l'autre.
+    mixes: u32,
     /// Morceaux que le pilote a déjà fait jouer (même moins de 30 s).
     played: Vec<PathBuf>,
     /// Rien à jouer : déjà dit.
@@ -491,7 +496,7 @@ pub struct NextUp {
 
 impl Pilot {
     fn new(style: crate::pilot::Style) -> Pilot {
-        Pilot { style, fx: 1, next: None, log: Default::default(), skip: Vec::new(), quiet: 0.0, glide: None, holding: false, played: Vec::new(), starved: false }
+        Pilot { style, fx: 1, next: None, log: Default::default(), skip: Vec::new(), quiet: 0.0, glide: None, holding: false, played: Vec::new(), starved: false, mixes: 0 }
     }
 
     fn note(&mut self, msg: impl Into<String>) {
@@ -553,7 +558,47 @@ fn title_of(p: &Path) -> String {
 }
 
 /// Transitions toutes prêtes (`transition NOM`).
-pub const TRANSITIONS: [&str; 7] = ["fondu", "filtre", "echo", "frein", "spinback", "coupure", "reverb"];
+pub const TRANSITIONS: [&str; 15] = ["fondu", "basses", "filtre", "echo", "boucle", "roll", "drop", "hachage", "jet", "reverb", "pont", "frein", "spinback", "coupure", "auto"];
+
+/// Nom de transition tapé (accents, anglais, abréviations) → nom de `TRANSITIONS`.
+pub fn transition_kind(kind: &str) -> Option<&'static str> {
+    Some(match crate::library::fold(kind).as_str() {
+        "fondu" | "mix" | "fade" => "fondu",
+        "basses" | "basse" | "bass" | "swap" => "basses",
+        "filtre" | "filter" => "filtre",
+        "echo" => "echo",
+        "boucle" | "loop" => "boucle",
+        "roll" | "stutter" => "roll",
+        "drop" => "drop",
+        "hachage" | "hache" | "gate" | "chop" => "hachage",
+        "jet" | "flanger" => "jet",
+        "reverb" => "reverb",
+        "pont" | "tempo" | "bridge" => "pont",
+        "frein" | "brake" => "frein",
+        "spinback" | "spin" => "spinback",
+        "coupure" | "coupe" | "cut" => "coupure",
+        "auto" => "auto",
+        _ => return None,
+    })
+}
+
+/// « filtre sur 4 mesures », « écho », « pont de tempo sur 16 mesures ».
+pub fn transition_label(kind: &str, bars: f64) -> String {
+    let name = match kind {
+        "echo" => "écho",
+        "basses" => "échange de basses",
+        "boucle" => "sortie en boucle",
+        "pont" => "pont de tempo",
+        "hachage" => "hachage (gate)",
+        "jet" => "jet (flanger)",
+        k => k,
+    };
+    if matches!(kind, "fondu" | "basses" | "filtre" | "boucle" | "hachage" | "jet" | "reverb" | "pont") {
+        format!("{name} sur {bars} mesure{}", if bars > 1.0 { "s" } else { "" })
+    } else {
+        name.to_string()
+    }
+}
 
 /// « gate 1/8 (80%) », « flanger 8 temps (80%) », « effet coupé ».
 pub fn fx_label((kind, beats, amt): (u8, f32, f32)) -> String {
@@ -656,11 +701,19 @@ pub struct Control {
     /// Ce que la transition va changer sur la console, et quand (pour l'affichage).
     planned: Vec<(f64, Planned)>,
     /// Ce qu'une transition à effets (filtre, reverb) remet en place si on l'annule : deck, filtre, reverb du master.
-    mix_fx: Option<(usize, f32, (bool, f32, f32))>,
+    mix_fx: Option<MixFx>,
     /// Saut de tempo à faire quand le prochain morceau entre (pilote, sortie franche).
     jump_tempo: Option<f32>,
     /// Pilote automatique (None : coupé).
     pub pilot: Option<Pilot>,
+    /// Dernier enregistrement fini (pour `publier`), et préparation automatique à l'arrêt.
+    pub last_rec: Option<PathBuf>,
+    pub publish_auto: bool,
+    /// Coach : note chaque transition dans la console (la dernière reste affichée sous le crossfader).
+    pub coach: bool,
+    pub coach_last: Option<(String, f32, Instant)>,
+    /// Analyse de la bibliothèque en arrière-plan (vrai : en cours ; faux : arrêt demandé).
+    analysing: Arc<AtomicBool>,
     /// Liste d'achats (morceaux Spotify absents de la bibliothèque).
     pub achats: crate::achats::Achats,
     /// Import automatique : surveillance de Téléchargements (None : coupé), son dossier, derniers rangés.
@@ -813,6 +866,11 @@ impl Control {
             jump_tempo: None,
             pilot: None,
             planned: Vec::new(),
+            analysing: Arc::new(AtomicBool::new(false)),
+            coach: true,
+            last_rec: None,
+            publish_auto: true,
+            coach_last: None,
             achats: Default::default(),
             inbox: None,
             inbox_dir: None,
@@ -1050,6 +1108,12 @@ impl Control {
 
     /// Ce qui s'entend dans la salle, pour le bilan.
     fn night_tick(&mut self, shared: &Shared, dt: f32) {
+        let xf = shared.xf();
+        let side = |a: u8| match a {
+            SIDE_A => (2.0 * (1.0 - xf)).min(1.0),
+            SIDE_B => (2.0 * xf).min(1.0),
+            _ => 1.0,
+        };
         let heard: Vec<crate::bilan::Heard> = (0..DECKS)
             .filter_map(|d| {
                 let m = self.media[d].as_ref().filter(|m| !m.loading)?;
@@ -1060,11 +1124,18 @@ impl Control {
                     tempo: v.bpm,
                     bpm: m.meta.bpm,
                     key: self.deck_key(d),
+                    bass: self.strips[d].vol * side(self.strips[d].assign) * self.strips[d].eq[0].min(1.0),
                 })
             })
             .collect();
         let lim = shared.take_limiter_night_db();
         self.night.tick(&heard, lim, shared.level_db(), shared.bpm(), &crate::session::clock_now(), dt);
+        for t in std::mem::take(&mut self.night.fresh) {
+            if self.coach {
+                say(format!("  ◆ coach — {}", t.coach_line()));
+            }
+            self.coach_last = Some((t.coach_line(), t.score, Instant::now()));
+        }
     }
 
     /// `bilan` : le rapport, écrit à côté de l'historique de la soirée. Renvoie le fichier.
@@ -1080,6 +1151,35 @@ impl Control {
         std::fs::create_dir_all(file.parent()?).ok()?;
         std::fs::write(&file, format!("Platine — {}\n", self.night.report(self.tracklist.played.len()))).ok()?;
         Some(file)
+    }
+
+    /// `coach` : les notes de la soirée, la moyenne et ce qui revient le plus souvent.
+    pub fn coach_show(&self) {
+        let ts = &self.night.transitions;
+        if ts.is_empty() {
+            say(format!(
+                "  coach {} : pas encore de transition notée (il juge chaque mélange de plus de 4 s : calage, basses, niveau, tonalités)",
+                if self.coach { "actif" } else { "discret" }
+            ));
+            return;
+        }
+        let avg = ts.iter().map(|t| t.score).sum::<f32>() / ts.len() as f32;
+        say(format!("  coach : {} transition(s), {avg:.1}/10 en moyenne", ts.len()));
+        for t in ts.iter().rev().take(8).rev() {
+            say(format!("  {}  {}", t.at, t.coach_line()));
+        }
+        // Le conseil qui revient le plus : ce qu'il faut travailler en premier.
+        let mut count: Vec<(&str, usize)> = Vec::new();
+        for tip in ts.iter().flat_map(|t| &t.tips) {
+            let head = tip.split(" (").next().unwrap_or(tip).split(" :").next().unwrap_or(tip);
+            match count.iter_mut().find(|(h, _)| *h == head) {
+                Some((_, n)) => *n += 1,
+                None => count.push((head, 1)),
+            }
+        }
+        if let Some((head, n)) = count.iter().max_by_key(|(_, n)| *n).filter(|(_, n)| *n >= 2) {
+            say(format!("  à travailler en premier : {head} ({n} fois)"));
+        }
     }
 
     pub fn show_bilan(&self) {
@@ -1570,6 +1670,7 @@ impl Control {
                 c.reload_crates();
                 c.scanning = false;
                 c.achats_refresh();
+                c.analyse_library(false);
             }
         });
     }
@@ -1871,7 +1972,11 @@ impl Control {
         }
         let notes = self.notes_mut().clone();
         let entry = |p: &PathBuf| self.library.iter().find(|e| e.path == *p).cloned().unwrap_or_else(|| crate::library::Entry::new(p.parent().unwrap_or(Path::new("")), p.clone()));
-        let energy = |p: &Path| notes.get(p).map_or(0, |n| n.energy);
+        let lib = &self.library;
+        let energy = |p: &Path| match notes.get(p).map_or(0, |n| n.energy) {
+            0 => lib.iter().find(|e| e.path == p).map_or(0, |e| e.energy_level()),
+            n => n,
+        };
         let mut rest: Vec<(PathBuf, crate::library::Entry)> = self.queue.iter().map(|p| (p.clone(), entry(p))).collect();
         let mut cur = self.mix_target(shared).map(|(d, t)| (t, self.media[d].as_ref().map_or(0, |m| energy(&m.path))));
         let mut out = Vec::new();
@@ -2099,11 +2204,12 @@ impl Control {
         // Le suivant est chargé : la transition se décide une fois, avec la structure des deux morceaux.
         if p.next.as_ref().is_some_and(|n| n.plan.is_none()) {
             let (Some(outm), Some(inm)) = (self.media[cd].as_ref(), self.media[nd].as_ref().filter(|m| !m.loading)) else { return };
-            let energy = |path: &Path| self.library.iter().find(|e| e.path == path).map_or(3.0, |e| if e.note.energy > 0 { e.note.energy as f32 } else { 3.0 });
+            let energy = |path: &Path| self.library.iter().find(|e| e.path == path).and_then(|e| e.energy()).unwrap_or(3.0);
             let out_side = crate::pilot::Side { bpm: outm.meta.bpm, key: self.deck_key(cd), energy: energy(&outm.path), beats: outm.meta.beat_at(outm.secs), parts: outm.parts.as_deref() };
             let in_side = crate::pilot::Side { bpm: inm.meta.bpm, key: inm.meta.tonality(), energy: energy(&inm.path), beats: inm.meta.beat_at(inm.secs), parts: inm.parts.as_deref() };
             let beat = outm.meta.beat_at(v.secs);
-            let t = crate::pilot::plan(&out_side, &in_side, p.style, beat / 4.0);
+            let mut t = crate::pilot::plan(&out_side, &in_side, p.style, beat / 4.0);
+            t.kind = crate::pilot::vary(t.kind, p.style, p.mixes, &out_side, &in_side);
             let mut start = ((master + (t.out_bar as f64 * 4.0 - beat)) / 4.0).round() * 4.0;
             if v.looping {
                 start = ((master + 1.5) / 4.0).ceil() * 4.0;
@@ -2172,6 +2278,7 @@ impl Control {
         if !t.tempo_jump {
             p.glide = Some(in_bpm);
         }
+        p.mixes += 1;
         if let Some(m) = &self.media[cd] {
             p.played.push(m.path.clone());
         }
@@ -3002,21 +3109,98 @@ impl Control {
         }
     }
 
-    /// Transitions toutes prêtes, sur la prochaine mesure : fondu, filtre, écho, frein, spinback, coupure, reverb.
-    /// `decks` : (de, vers) ; sinon du morceau qui mène vers l'autre deck prêt. `bars` : durée (fondu, filtre, reverb).
-    pub fn transition(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, shared: &Shared) -> bool {
-        let kind = match crate::library::fold(kind).as_str() {
-            "fondu" | "mix" | "fade" => "fondu",
-            "filtre" | "filter" => "filtre",
-            "echo" => "echo",
-            "frein" | "brake" => "frein",
-            "spinback" | "spin" => "spinback",
-            "coupure" | "coupe" | "cut" => "coupure",
-            "reverb" => "reverb",
-            k => {
-                say(format!("  transition inconnue '{k}' — {}{}", TRANSITIONS.join(", "), lang::did_you_mean(k, TRANSITIONS)));
-                return false;
+    /// Amène la salle de `from` vers `to` : équilibre `t0` → `t1` (0 = tout `from`, 1 = tout `to`)
+    /// à partir du temps `at`, en `bars` mesures. Au crossfader si les decks sont de part et d'autre,
+    /// sinon aux volumes (les deux pleins au milieu, comme un DJ qui monte l'un avant de baisser l'autre).
+    fn plan_blend(&mut self, from: usize, to: usize, at: f64, bars: f64, t0: f32, t1: f32) {
+        let (sa, sb) = (self.strips[from].assign, self.strips[to].assign);
+        let end = at + bars * 4.0;
+        if (sa == SIDE_A && sb == SIDE_B) || (sa == SIDE_B && sb == SIDE_A) {
+            let pos = |t: f32| if sb == SIDE_B { t } else { 1.0 - t };
+            if (t0 - t1).abs() > 0.0 {
+                self.timed(at - 0.01, Timed::Xfade { to: pos(t0), bars: 0.0 });
             }
+            self.timed(at, Timed::Xfade { to: pos(t1), bars: bars as f32 });
+            self.planned.push((end, Planned::Xf(pos(t1))));
+            return;
+        }
+        let (vf, vt) = (self.strips[from].vol, self.strips[to].vol.max(0.5));
+        // Au plus 16 pas : le moteur garde un nombre limité d'actions datées.
+        let steps = ((bars * 4.0) as usize).clamp(1, 16);
+        for k in 0..=steps {
+            let t = t0 + (t1 - t0) * k as f32 / steps as f32;
+            let when = at + bars * 4.0 * k as f64 / steps as f64;
+            self.timed(when, Timed::Deck(to, DeckOp::Vol(vt * (2.0 * t).min(1.0))));
+            self.timed(when, Timed::Deck(from, DeckOp::Vol(vf * (2.0 * (1.0 - t)).min(1.0))));
+        }
+        self.planned.push((end, Planned::Vol(to, vt * (2.0 * t1).min(1.0))));
+        self.planned.push((end, Planned::Vol(from, vf * (2.0 * (1.0 - t1)).min(1.0))));
+    }
+
+    /// Fin d'une transition : `from` s'arrête au temps `end`, puis tout ce que la transition a
+    /// touché sur lui revient (volume, basses, filtre, effet, boucle), prêt pour le morceau suivant.
+    fn plan_release(&mut self, from: usize, to: usize, end: f64, vol: f32) {
+        self.timed(end, Timed::Deck(from, DeckOp::Pause));
+        let after = end + 1.0;
+        self.timed(after, Timed::Deck(from, DeckOp::Loop(0.0)));
+        self.timed(after, Timed::Deck(from, DeckOp::Roll(0.0)));
+        self.timed(after, Timed::Deck(from, DeckOp::Fx { kind: 0, beats: 0.5, amt: 0.0 }));
+        self.timed(after, Timed::Deck(from, DeckOp::Eq(0, 1.0)));
+        self.planned.push((after, Planned::Eq(from, 0, 1.0)));
+        self.timed_filter(after, from, 0.0);
+        let (sa, sb) = (self.strips[from].assign, self.strips[to].assign);
+        if !((sa == SIDE_A && sb == SIDE_B) || (sa == SIDE_B && sb == SIDE_A)) {
+            let v = vol.max(0.5);
+            self.timed(after + 1.0, Timed::Deck(from, DeckOp::Vol(v)));
+            self.planned.push((after + 1.0, Planned::Vol(from, v)));
+        }
+    }
+
+    /// Échange des basses sur le « 1 » du temps `at` (arrondi à la mesure).
+    fn plan_bass_swap(&mut self, from: usize, to: usize, at: f64) {
+        let at = (at / 4.0).round() * 4.0;
+        self.timed(at, Timed::Deck(from, DeckOp::Eq(0, 0.0)));
+        self.timed(at, Timed::Deck(to, DeckOp::Eq(0, 1.0)));
+        self.planned.push((at, Planned::Eq(from, 0, 0.0)));
+        self.planned.push((at, Planned::Eq(to, 0, 1.0)));
+    }
+
+    /// Effet du master monté sur `bars` mesures (reverb, flanger…), puis remis comme avant au temps `end`.
+    fn plan_master_rise(&mut self, slot: usize, from: usize, b0: f64, bars: f64, filter_to: f32) -> f64 {
+        let len = bars * 4.0;
+        let beats = crate::engine::MFX[slot].1;
+        let steps = (len as usize).clamp(1, 32);
+        for k in 0..steps {
+            let t = (k + 1) as f32 / steps as f32;
+            let at = b0 + len * k as f64 / steps as f64;
+            let amt = 0.25 + 0.75 * t;
+            self.timed(at, Timed::Mfx { slot, on: true, amt, beats });
+            self.planned.push((at, Planned::Mfx(slot, true, amt)));
+            if filter_to != 0.0 {
+                self.timed_filter(at, from, filter_to * t);
+            }
+        }
+        let end = b0 + len;
+        let (was_on, amt, beats) = self.mfx[slot];
+        self.timed(end, Timed::Mfx { slot, on: was_on, amt, beats });
+        self.planned.push((end, Planned::Mfx(slot, was_on, amt)));
+        end
+    }
+
+    /// Les deux côtés d'une transition, pour `tr auto` (tempo, tonalité entendue, énergie, structure).
+    fn mix_side(&self, d: usize) -> Option<crate::pilot::Side<'_>> {
+        let m = self.media[d].as_ref().filter(|m| !m.loading)?;
+        let energy = self.library.iter().find(|e| e.path == m.path).and_then(|e| e.energy()).or(m.meta.energy).unwrap_or(3.0);
+        Some(crate::pilot::Side { bpm: m.meta.bpm, key: self.deck_key(d), energy, beats: m.meta.beat_at(m.secs), parts: m.parts.as_deref() })
+    }
+
+    /// Transitions toutes prêtes, sur la prochaine mesure (voir `TRANSITIONS`), ou `auto` : la mieux
+    /// adaptée aux deux morceaux. `decks` : (de, vers) ; sinon du morceau qui mène vers l'autre deck prêt.
+    /// `bars` : durée (transitions longues).
+    pub fn transition(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, shared: &Shared) -> bool {
+        let Some(kind) = transition_kind(kind) else {
+            say(format!("  transition inconnue '{kind}' — {}{}", TRANSITIONS.join(", "), lang::did_you_mean(kind, TRANSITIONS)));
+            return false;
         };
         let from = decks.0.or_else(|| self.mix_target(shared).map(|(d, _)| d));
         let Some(from) = from else {
@@ -3027,6 +3211,15 @@ impl Control {
             say("  transition : charge d'abord le morceau suivant sur un autre deck");
             return false;
         };
+        if kind == "auto" {
+            let (Some(o), Some(i)) = (self.mix_side(from), self.mix_side(to)) else {
+                say("  transition : il faut un morceau sur chacun des deux decks");
+                return false;
+            };
+            let (k, b, why) = crate::pilot::choose(&o, &i);
+            say(format!("  auto → {} : {why}", transition_label(k, b as f64)));
+            return self.transition(k, (Some(from), Some(to)), Some(bars.unwrap_or(b)), shared);
+        }
         if kind == "fondu" {
             return self.mix(from, to, bars.unwrap_or(self.mix_bars), shared);
         }
@@ -3043,7 +3236,14 @@ impl Control {
             say("  transition : une autre est déjà en cours (`mix cancel` pour l'arrêter)");
             return false;
         }
-        let bars = bars.unwrap_or(if matches!(kind, "filtre" | "reverb") { 4.0 } else { 1.0 }).clamp(1.0, 32.0) as f64;
+        let default = match kind {
+            "filtre" | "reverb" | "boucle" => 4.0,
+            "basses" => 8.0,
+            "pont" => 16.0,
+            "jet" | "hachage" => 2.0,
+            _ => 1.0,
+        };
+        let bars = bars.unwrap_or(default).clamp(1.0, 64.0) as f64;
         let mb = shared.pos_now() * 4.0;
         let mut b0 = (mb / 4.0).ceil() * 4.0;
         if b0 - mb < 1.5 {
@@ -3052,8 +3252,16 @@ impl Control {
         if !shared.deck(to).sync {
             self.deck_cmd(to, DeckOp::Sync(true));
         }
-        self.mix_fx = matches!(kind, "filtre" | "reverb").then(|| (from, self.strips[from].filter, self.mfx[1]));
+        let slot = match kind {
+            "reverb" => Some(1),
+            "jet" => Some(3),
+            _ => None,
+        };
+        self.mix_fx = matches!(kind, "filtre" | "reverb" | "jet" | "boucle" | "roll" | "drop" | "hachage").then(|| (from, self.strips[from].filter, slot.unwrap_or(1), self.mfx[slot.unwrap_or(1)]));
         self.set_deck_eq(to, 0, 1.0);
+        let vol = self.strips[from].vol;
+        let len = bars * 4.0;
+        let mut note = String::new();
         let end = match kind {
             // Le morceau entre d'un coup sur le « 1 », l'autre s'arrête.
             "coupure" => {
@@ -3080,68 +3288,190 @@ impl Control {
             }
             // Le sortant monte en passe-haut pendant le fondu ; les basses s'échangent à mi-chemin.
             "filtre" => {
-                let len = bars * 4.0;
                 self.set_deck_eq(to, 0, 0.0);
                 self.plan_start(to, b0, shared);
                 self.plan_fade(from, to, b0, bars);
-                let steps = len as usize;
+                let steps = (len as usize).clamp(1, 32);
                 for k in 1..=steps {
                     let x = 0.85 * k as f32 / steps as f32;
-                    self.timed_filter(b0 + k as f64, from, x);
+                    self.timed_filter(b0 + len * k as f64 / steps as f64, from, x);
                 }
-                let mid = b0 + ((len / 2.0) / 4.0).round() * 4.0;
-                self.timed(mid, Timed::Deck(from, DeckOp::Eq(0, 0.0)));
-                self.timed(mid, Timed::Deck(to, DeckOp::Eq(0, 1.0)));
-                self.planned.push((mid, Planned::Eq(from, 0, 0.0)));
-                self.planned.push((mid, Planned::Eq(to, 0, 1.0)));
-                let end = b0 + len;
-                self.timed(end, Timed::Deck(from, DeckOp::Pause));
-                self.timed_filter(end + 1.0, from, 0.0);
-                self.timed(end + 1.0, Timed::Deck(from, DeckOp::Eq(0, 1.0)));
-                self.planned.push((end + 1.0, Planned::Eq(from, 0, 1.0)));
-                end
+                self.plan_bass_swap(from, to, b0 + len / 2.0);
+                self.plan_release(from, to, b0 + len, vol);
+                b0 + len
             }
             // La reverb du master monte sur le sortant, qui s'éclaircit ; le suivant entre sur le « 1 »,
             // la reverb s'arrête avec lui (sa traîne s'éteint seule).
-            _ => {
-                let len = bars * 4.0;
-                let (slot, beats) = (1usize, crate::engine::MFX[1].1);
-                let steps = len as usize;
-                for k in 0..steps {
-                    let t = (k + 1) as f32 / steps as f32;
-                    let amt = 0.25 + 0.75 * t;
-                    self.timed(b0 + k as f64, Timed::Mfx { slot, on: true, amt, beats });
-                    self.planned.push((b0 + k as f64, Planned::Mfx(slot, true, amt)));
-                    self.timed_filter(b0 + k as f64, from, 0.6 * t);
-                }
-                let end = b0 + len;
+            "reverb" => {
+                let end = self.plan_master_rise(1, from, b0, bars, 0.6);
                 self.plan_start(to, end, shared);
                 self.plan_fade(from, to, end, 0.0);
-                self.timed(end, Timed::Deck(from, DeckOp::Pause));
-                let (was_on, amt, beats) = self.mfx[slot];
-                self.timed(end, Timed::Mfx { slot, on: was_on, amt, beats });
-                self.planned.push((end, Planned::Mfx(slot, was_on, amt)));
-                self.timed_filter(end + 1.0, from, 0.0);
+                self.plan_release(from, to, end, vol);
                 end
+            }
+            // Jet : le flanger du master balaie le sortant, le suivant tombe sur le « 1 ».
+            "jet" => {
+                let end = self.plan_master_rise(3, from, b0, bars, 0.0);
+                self.plan_start(to, end, shared);
+                self.plan_fade(from, to, end, 0.0);
+                self.plan_release(from, to, end, vol);
+                end
+            }
+            // Échange des basses : le suivant entre plein, sans basses, sur une mesure ; les deux jouent
+            // ensemble ; sur le « 1 » de la mi-temps, les basses passent d'un coup ; le sortant s'efface.
+            "basses" => {
+                self.set_deck_eq(to, 0, 0.0);
+                self.plan_start(to, b0, shared);
+                let half = (bars / 2.0).max(1.0).round();
+                self.plan_blend(from, to, b0, 1.0, 0.0, 0.5);
+                self.plan_bass_swap(from, to, b0 + half * 4.0);
+                self.plan_blend(from, to, b0 + half * 4.0, (bars - half).max(1.0), 0.5, 1.0);
+                let end = b0 + half * 4.0 + (bars - half).max(1.0) * 4.0;
+                self.plan_release(from, to, end, vol);
+                note = format!(", basses échangées à la mesure {}", ((b0 + half * 4.0) / 4.0) as i64 + 1);
+                end
+            }
+            // Sortie en boucle : le sortant se fige sur une mesure qui raccourcit (1 → ½ → ¼),
+            // s'éclaircit et s'efface pendant que le suivant entre.
+            "boucle" => {
+                self.set_deck_eq(to, 0, 0.0);
+                self.timed(b0, Timed::Deck(from, DeckOp::Loop(4.0)));
+                self.plan_start(to, b0, shared);
+                self.plan_blend(from, to, b0, bars, 0.0, 1.0);
+                self.timed(b0 + len * 0.5, Timed::Deck(from, DeckOp::LoopScale(0.5)));
+                if len >= 8.0 {
+                    self.timed(b0 + len * 0.75, Timed::Deck(from, DeckOp::LoopScale(0.5)));
+                }
+                for k in 1..=4 {
+                    self.timed_filter(b0 + len * k as f64 / 4.0 - 0.01, from, 0.2 * k as f32);
+                }
+                self.plan_bass_swap(from, to, b0 + len / 2.0);
+                self.plan_release(from, to, b0 + len, vol);
+                b0 + len
+            }
+            // Roll qui s'accélère sur la dernière mesure (1 → ½ → ¼ → ⅛ de temps), puis le suivant claque sur le « 1 ».
+            "roll" => {
+                for (k, beats) in [1.0, 0.5, 0.25, 0.125].iter().enumerate() {
+                    self.timed(b0 + k as f64, Timed::Deck(from, DeckOp::Roll(*beats)));
+                    self.timed_filter(b0 + k as f64, from, 0.15 * (k + 1) as f32);
+                }
+                let end = b0 + 4.0;
+                self.timed(end, Timed::Deck(from, DeckOp::Roll(0.0)));
+                self.plan_start(to, end, shared);
+                self.plan_fade(from, to, end, 0.0);
+                self.plan_release(from, to, end, vol);
+                end
+            }
+            // Montée d'une mesure (passe-haut et écho qui grimpent), puis le suivant entre directement dans son drop.
+            "drop" => {
+                let entry = self.media[to].as_ref().and_then(|m| {
+                    let p = m.parts.as_deref()?;
+                    let s = p.sections.iter().find(|s| s.part == crate::structure::Part::Drop).or_else(|| p.sections.iter().find(|s| s.part == crate::structure::Part::Main))?;
+                    Some((m.meta.secs_at(s.bar as f64 * 4.0).max(0.0), s.bar))
+                });
+                match entry {
+                    Some((secs, bar)) if !shared.deck(to).playing => {
+                        self.deck_cmd(to, DeckOp::Cue { secs, play: false });
+                        note = format!(", il entre à sa mesure {}", bar + 1);
+                    }
+                    _ => note = " (pas de drop repéré : il entre où il est)".into(),
+                }
+                for k in 0..4 {
+                    self.timed_filter(b0 + k as f64, from, 0.2 * (k + 1) as f32);
+                    self.timed(b0 + k as f64, Timed::Deck(from, DeckOp::Echo { send: 0.15 * (k + 1) as f32, fb: 0.5, beats: 0.5 }));
+                }
+                let end = b0 + 4.0;
+                self.timed(end, Timed::Deck(from, DeckOp::Echo { send: self.echo[from], fb: 0.45, beats: self.echo_beats[from] }));
+                self.plan_start(to, end, shared);
+                self.plan_fade(from, to, end, 0.0);
+                self.plan_release(from, to, end, vol);
+                end
+            }
+            // Hachage : un gate en croches de plus en plus marqué sur le sortant pendant que le suivant monte.
+            "hachage" => {
+                self.set_deck_eq(to, 0, 0.0);
+                self.plan_start(to, b0, shared);
+                self.plan_blend(from, to, b0, bars, 0.0, 1.0);
+                let steps = (bars as usize).clamp(1, 16);
+                for k in 0..steps {
+                    let amt = 0.5 + 0.5 * (k + 1) as f32 / steps as f32;
+                    self.timed(b0 + 4.0 * k as f64, Timed::Deck(from, DeckOp::Fx { kind: 1, beats: 0.5, amt }));
+                }
+                self.plan_bass_swap(from, to, b0 + len / 2.0);
+                self.plan_release(from, to, b0 + len, vol);
+                b0 + len
+            }
+            // Pont de tempo : fondu avec basses échangées, pendant que le tempo glisse vers celui du suivant.
+            _ => {
+                let target = self.media[to].as_ref().map_or(shared.bpm(), |m| m.meta.bpm as f32);
+                for d in [from, to] {
+                    if !shared.deck(d).keylock {
+                        self.deck_cmd(d, DeckOp::Keylock(true));
+                    }
+                }
+                self.set_deck_eq(to, 0, 0.0);
+                self.plan_start(to, b0, shared);
+                self.plan_blend(from, to, b0, bars, 0.0, 1.0);
+                self.timed(b0, Timed::BpmRamp { bpm: target, bars: bars as f32 });
+                self.plan_bass_swap(from, to, b0 + len / 2.0);
+                self.plan_release(from, to, b0 + len, vol);
+                note = format!(", tempo {:.1} → {target:.1} bpm (keylock)", shared.bpm());
+                b0 + len
             }
         };
         self.mixing = Some((from, to, b0, end));
-        let label = match kind {
-            "echo" => "écho".to_string(),
-            "filtre" | "reverb" => format!("{kind} sur {bars} mesure{}", if bars > 1.0 { "s" } else { "" }),
-            k => k.to_string(),
-        };
-        say(format!("  ⇄ transition {label} {fl} → {tl} : à la mesure {}", (b0 / 4.0) as i64 + 1));
+        say(format!("  ⇄ transition {} {fl} → {tl} : à la mesure {}{note}", transition_label(kind, bars), (b0 / 4.0) as i64 + 1));
         true
     }
+
+
+    /// Tempo réglé depuis le chiffre de la fenêtre. Pour le maître (`None`) ou un deck synchronisé,
+    /// c'est le tempo de la soirée qui change (calé sur ce que joue ce deck) ; pour un deck libre,
+    /// son pitch. Rien n'est écrit au journal : on glisse, ça suit.
+    pub fn set_tempo(&mut self, d: Option<usize>, bpm: f32, shared: &Shared) {
+        if !bpm.is_finite() || bpm <= 0.0 {
+            return;
+        }
+        // Un deck meneur joué au pitch entraîne le tempo de la soirée : c'est lui qu'on règle.
+        if d.is_none()
+            && let Some(l) = (0..DECKS).find(|&k| { let v = shared.deck(k); v.leader && v.playing && !v.sync && v.player })
+        {
+            return self.set_tempo(Some(l), bpm, shared);
+        }
+        let master = shared.bpm();
+        let target = match d {
+            Some(d) if !shared.deck(d).sync => {
+                let Some(orig) = self.track(d).map(|t| t.meta.bpm).filter(|b| *b > 0.0) else { return };
+                let p = (bpm as f64 / orig - 1.0).clamp(-0.5, 0.5);
+                self.deck_cmd(d, DeckOp::Pitch(p));
+                return;
+            }
+            // Un morceau à 70 calé sur 140 joue à la moitié : on garde ce rapport.
+            Some(d) => {
+                let now = shared.deck(d).bpm;
+                if now > 0.0 { master * bpm / now } else { bpm }
+            }
+            None => bpm,
+        };
+        if self.external {
+            return;
+        }
+        let _ = self.tx.send(Cmd::Bpm { bpm: target.clamp(20.0, 400.0), bars: 0.0 });
+    }
+
 
     pub fn mix_cancel(&mut self) {
         let _ = self.tx.send(Cmd::AtClear);
         self.planned.clear();
-        if let Some((d, filter, (on, amt, beats))) = self.mix_fx.take() {
+        if let Some((d, filter, slot, (on, amt, beats))) = self.mix_fx.take() {
             self.set_deck_filter(d, filter);
-            self.mfx[1] = (on, amt, beats);
-            let _ = self.tx.send(Cmd::MasterFx { slot: 1, on, amt, beats });
+            self.mfx[slot] = (on, amt, beats);
+            let _ = self.tx.send(Cmd::MasterFx { slot, on, amt, beats });
+            // Boucle, roll, gate ou écho (réglage d'avant) laissés par la transition : le sortant repart normalement.
+            for op in [DeckOp::Loop(0.0), DeckOp::Roll(0.0), DeckOp::Fx { kind: 0, beats: 0.5, amt: 0.0 }] {
+                self.deck_cmd(d, op);
+            }
+            self.deck_cmd(d, DeckOp::Echo { send: self.echo[d], fb: 0.45, beats: self.echo_beats[d] });
         }
         if let Some((from, to, ..)) = self.mixing.take() {
             // On laisse les deux decks entendus, basses rétablies.
@@ -3312,6 +3642,72 @@ impl Control {
         }
         let _ = r.write_chapters();
         say(format!("  ■ enregistrement arrêté : {} ({}, {} chapitre(s))", r.file.display(), clock(r.started.elapsed().as_secs_f64()), r.marks.len()));
+        self.last_rec = Some(r.file.clone());
+        // Le mix publiable se prépare tout seul (le WAV d'origine reste intact).
+        if self.publish_auto && r.started.elapsed() > Duration::from_secs(20) {
+            let marks = r.marks.iter().map(|(at, name, _)| (*at, name.clone())).collect();
+            let wav = r.file.clone();
+            // Laisse le temps à l'enregistreur de finir d'écrire le WAV.
+            let me = self.me.clone();
+            thread::spawn(move || {
+                thread::sleep(Duration::from_millis(600));
+                if let Some(c) = me.upgrade() {
+                    c.lock().unwrap().publish_mix(wav, marks, crate::publier::TARGET_LUFS);
+                }
+            });
+        }
+    }
+
+    /// Prépare un mix à publier en arrière-plan (voir `publier`) : FLAC au bon niveau, tracklist, .cue.
+    pub fn publish_mix(&self, wav: PathBuf, chapters: Vec<(f64, String)>, target: f32) {
+        say(format!("  ⇪ mix à publier : préparation de {} (niveau, silences, limiteur, FLAC)…", wav.display()));
+        thread::spawn(move || {
+            let step = |s: String| {
+                if !s.ends_with(" %") || s == "50 %" {
+                    say(format!("    {s}"));
+                }
+            };
+            match crate::publier::publish(&wav, &chapters, target, &step) {
+                Ok(p) => {
+                    let mp3 = p.mp3.as_ref().map(|m| format!(" + {}", m.display())).unwrap_or_default();
+                    say(format!(
+                        "  ✓ mix prêt à publier : {}{mp3} ({}, {:.1} → {:.1} LUFS, {:.0} s de silence retirées, crêtes ≤ {:.0} dBFS{})",
+                        p.file.display(),
+                        clock(p.secs),
+                        p.lufs_in,
+                        p.lufs_out,
+                        p.cut.0 + p.cut.1,
+                        crate::publier::CEILING_DB,
+                        if p.limited_db > 0.5 { format!(", limiteur jusqu'à {:.1} dB", p.limited_db) } else { String::new() }
+                    ));
+                    say(format!(
+                        "    tracklist à coller (Mixcloud, SoundCloud, YouTube) : {} ({} morceau(x)) · .cue à côté",
+                        p.file.with_extension("txt").display(),
+                        p.chapters
+                    ));
+                }
+                Err(e) => say(format!("  ✗ mix à publier : {e}")),
+            }
+        });
+    }
+
+    /// `publier [FICHIER.wav] [lufs -14]` : le dernier enregistrement (ou celui donné), chapitres
+    /// relus dans son `.txt`.
+    pub fn publish_cmd(&self, file: Option<PathBuf>, target: f32) {
+        let Some(wav) = file.or_else(|| self.last_rec.clone()) else {
+            say("  rien à publier : enregistre d'abord (`rec on` … `rec off`), ou `publier FICHIER.wav`");
+            return;
+        };
+        if self.rec.as_ref().is_some_and(|r| r.file == wav) {
+            say("  l'enregistrement tourne encore : `rec off` d'abord (le mix se prépare alors tout seul)");
+            return;
+        }
+        if !wav.is_file() {
+            say(format!("  ✗ introuvable : {}", wav.display()));
+            return;
+        }
+        let chapters = std::fs::read_to_string(wav.with_extension("txt")).map(|t| crate::publier::parse_chapters(&t)).unwrap_or_default();
+        self.publish_mix(wav, chapters, target);
     }
 
     pub fn rec_status(&self) {
@@ -3636,6 +4032,56 @@ impl Control {
                 }
             }
             Err(e) => say(format!("  ✗ {e}")),
+        });
+    }
+
+    /// Analyse en arrière-plan les morceaux de la bibliothèque pas encore (ou pas entièrement)
+    /// analysés : tempo, tonalité, gain, énergie, ambiance. Un seul à la fois, pour laisser la main
+    /// au son ; `analyse stop` l'arrête. `force` : tout refaire.
+    pub fn analyse_library(&mut self, force: bool) {
+        if self.analysing.load(Ordering::Relaxed) {
+            say("  analyse déjà en cours (`analyse stop` pour l'arrêter)");
+            return;
+        }
+        let todo: Vec<PathBuf> = self.library.iter().filter(|e| force || !e.meta.as_ref().is_some_and(media::Meta::is_complete)).map(|e| e.path.clone()).collect();
+        if todo.is_empty() {
+            if force {
+                say("  bibliothèque vide");
+            }
+            return;
+        }
+        let Some(root) = self.music_root.clone() else { return };
+        say(format!("  ⟳ analyse de {} morceau(x) en arrière-plan (tempo, tonalité, énergie, ambiance) — `analyse stop` pour l'arrêter", todo.len()));
+        let (me, flag) = (self.me.clone(), self.analysing.clone());
+        flag.store(true, Ordering::Relaxed);
+        thread::spawn(move || {
+            let (mut done, mut failed) = (0usize, 0usize);
+            for (i, p) in todo.iter().enumerate() {
+                if !flag.load(Ordering::Relaxed) {
+                    say(format!("  analyse arrêtée : {done} morceau(x) faits, {} restant(s)", todo.len() - i));
+                    return;
+                }
+                match media::prepare(p, force) {
+                    Ok(_) => done += 1,
+                    Err(_) => failed += 1,
+                }
+                let Some(c) = me.upgrade() else { return };
+                let mut c = c.lock().unwrap();
+                if c.music_root.as_ref() != Some(&root) {
+                    return; // autre dossier choisi entre-temps
+                }
+                if let Some(e) = c.library.iter_mut().find(|e| e.path == *p) {
+                    let note = e.note;
+                    *e = crate::library::Entry::new(&root, p.clone());
+                    e.note = note;
+                }
+                if (i + 1) % 25 == 0 {
+                    say(format!("  ⟳ analyse : {} / {}", i + 1, todo.len()));
+                }
+            }
+            flag.store(false, Ordering::Relaxed);
+            let more = if failed > 0 { format!(" ({failed} illisible(s) ou sans tempo)") } else { String::new() };
+            say(format!("  ✓ analyse finie : {done} morceau(x){more} — énergie, ambiance et style estimés (survole les barres d'énergie ; `find hypnotique`, `find techno`…)"));
         });
     }
 
@@ -4668,7 +5114,8 @@ Morceaux
   pad 3 loop 4 boucle.wav  met une boucle de 4 mesures sur le pad 3, jouée calée sur le tempo
   mix a b [16] | mix b     transition de A vers B sur 16 mesures : B part calé, crossfader en fondu, basses échangées à mi-chemin, A s'arrête
   mix cancel | mixbars 8   arrête la transition | longueur par défaut
-  tr KIND [D] [D] [N]      transition en un geste : fondu filtre echo frein spinback coupure reverb (N mesures)
+  tr KIND [D] [D] [N]      transition en un geste (N mesures) : fondu basses filtre echo boucle roll drop hachage jet reverb pont frein spinback coupure
+  tr auto [D]              Platine choisit selon les deux morceaux (tempo, tonalités, énergie, intro / outro) et dit pourquoi
   automix [on|off|liste]   enchaîne seul (la file d'attente, sinon les suggestions, ou une liste) pendant que tu fais une pause
   file | file add [D|N]    file d'attente de la soirée | ajoute le morceau du deck D (ou le n° N de find / suggest)
   file ordre | suivant [D] ordonne (tempo, tonalité, énergie qui monte) | charge le suivant
@@ -4688,6 +5135,7 @@ Morceaux
   autogain on|off          gain automatique : tous les morceaux au même niveau sonore (actif)
   tracklist                morceaux passés ce soir (notés après 30 s dans la salle, fichier dans l'historique)
   bilan                    bilan de la soirée : transitions hors phase, tonalités qui se heurtent, sauts de niveau, limiteur
+  coach [on|off]           note sur 10 chaque transition (calage, basses superposées, creux ou bosse de niveau, tonalités) + conseil
   demandes on|off|qr       demandes du public : page sur le réseau local (QR code), les invités proposent et votent
   demandes [load D N|ok N|del N|clear]  la liste (plus demandées d'abord) | charge la #N | jouée | retirée | tout effacer
   suggest                  ce qui se mixe le mieux après le morceau qui joue (tempo, tonalité, pas encore joué)
@@ -4704,6 +5152,9 @@ Morceaux
   achats import [on|off|?]  import automatique : archives Bandcamp et fichiers Beatport téléchargés → rangés dans ta musique et analysés
   achats import CHEMIN      range tout de suite un fichier ou un dossier déjà téléchargé
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
+  publier [FICHIER] [lufs N]  mix prêt à publier : silences coupés, fondus, sonie -11 LUFS, crêtes -1 dB, FLAC (+ MP3 si ffmpeg)
+  publier auto on|off      publie seul à chaque `rec off` (activé par défaut)
+  analyse [tout|stop]      estime énergie, ambiance et style des morceaux de la bibliothèque (en fond ; `find hypnotique`)
   now on | now lan | now off  page « en ce moment » pour OBS ou un écran (lan : visible du réseau local), et en-cours.txt
   restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
   seek D 1:30              va à 1 min 30
@@ -5160,7 +5611,7 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             }
         }
         ["transition" | "tr"] => say(format!(
-            "  transitions : {} — `tr echo b` (vers B depuis ce qui joue), `tr filtre a b 8` (8 mesures), `mix cancel` pour annuler",
+            "  transitions : {} — `tr echo b` (vers B depuis ce qui joue), `tr filtre a b 8` (8 mesures), `tr auto` (Platine choisit), `mix cancel` pour annuler",
             TRANSITIONS.join(" ")
         )),
         ["transition" | "tr", kind, rest @ ..] => {
@@ -5393,6 +5844,42 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
         }
         ["spotify", "live", "?" | "status"] => c.spotify_live_status(),
         ["spotify", "sync"] => c.spotify_sync(),
+        ["publier" | "publish"] => c.publish_cmd(None, crate::publier::TARGET_LUFS),
+        ["publier" | "publish", "auto", on @ ("on" | "off")] => {
+            c.publish_auto = *on == "on";
+            say(if c.publish_auto { "  à chaque `rec off`, le mix à publier se prépare tout seul" } else { "  préparation automatique coupée (`publier` quand tu veux)" });
+        }
+        ["publier" | "publish", rest @ ..] => {
+            let mut target = crate::publier::TARGET_LUFS;
+            let mut words: Vec<&str> = rest.to_vec();
+            if let Some(i) = words.iter().position(|w| *w == "lufs") {
+                match words.get(i + 1).and_then(|v| v.replace(',', ".").parse::<f32>().ok()).filter(|v| (-30.0..=-5.0).contains(v)) {
+                    Some(v) => target = v,
+                    None => {
+                        say("  usage : publier [FICHIER.wav] [lufs -14] (entre -30 et -5)");
+                        return false;
+                    }
+                }
+                words.drain(i..(i + 2).min(words.len()));
+            }
+            let file = (!words.is_empty()).then(|| PathBuf::from(words.join(" ").trim_matches('"')));
+            c.publish_cmd(file, target);
+        }
+        ["coach"] => c.coach_show(),
+        ["coach", "on"] => {
+            c.coach = true;
+            say("  coach : chaque transition est notée dans la console");
+        }
+        ["coach", "off"] => {
+            c.coach = false;
+            say("  coach discret : les notes restent dans le bilan (`bilan`) et sous le crossfader");
+        }
+        ["analyse" | "analyze"] => c.analyse_library(false),
+        ["analyse" | "analyze", "tout" | "all" | "force"] => c.analyse_library(true),
+        ["analyse" | "analyze", "stop" | "off"] => {
+            c.analysing.store(false, Ordering::Relaxed);
+            say("  analyse : arrêt demandé (le morceau en cours se termine)");
+        }
         ["achats"] => c.achats_show(),
         ["achats", "page" | "ouvrir" | "html"] => c.achats_page(),
         ["achats", "retire" | "ignore", n] if n.parse::<usize>().is_ok() => c.achats_ignore(n.parse().unwrap_or(0)),
@@ -5621,10 +6108,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 99] = [
+            const CMDS: [&str; 102] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -7120,6 +7607,99 @@ mod tests {
         drop(c);
         exec("tr nimporte", &ctl, &tx, &sh);
         assert!(ctl.lock().unwrap().mixing.is_none());
+    }
+
+    #[test]
+    fn transitions_riches_et_annulees() {
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let track = |n: &str, bpm: f64| Some(TrackDeck { path: format!("{n}.mp3").into(), name: n.into(), meta: media::Meta { bpm, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
+        let at = |rx: &mpsc::Receiver<Cmd>| -> Vec<(f64, Timed)> { rx.try_iter().filter_map(|c| if let Cmd::At { beat, what } = c { Some((beat, what)) } else { None }).collect() };
+        let mut c = ctl.lock().unwrap();
+        c.media[0] = track("a", 124.0);
+        c.media[1] = track("b", 124.0);
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        sh.test_pos(2.9);
+        let _ = rx.try_iter().count();
+        // Départ à la mesure 5 (temps 16) pour toutes.
+        let run = |c: &mut Control, kind: &str, bars: Option<f32>| -> Vec<(f64, Timed)> {
+            assert!(c.transition(kind, (None, None), bars, &sh), "{kind}");
+            let v = at(&rx);
+            assert!(v.len() <= 256, "{kind} : {} actions, plus que le moteur n'en garde", v.len());
+            c.mix_cancel();
+            let rest: Vec<_> = rx.try_iter().collect();
+            assert!(rest.iter().any(|x| matches!(x, Cmd::AtClear)), "{kind} : annulée, les actions datées partent");
+            assert!(c.mixing.is_none());
+            v
+        };
+
+        // Basses (8 mesures) : mi-volume, échange franc sur le « 1 » de la mesure 4 de la transition.
+        let v = run(&mut c, "basses", None);
+        assert!(v.contains(&(32.0, Timed::Deck(0, DeckOp::Eq(0, 0.0)))) && v.contains(&(32.0, Timed::Deck(1, DeckOp::Eq(0, 1.0)))));
+        assert!(v.contains(&(48.0, Timed::Deck(0, DeckOp::Pause))));
+        // Boucle (4 mesures) : 4 temps figés, puis 2.
+        let v = run(&mut c, "boucle", None);
+        assert!(v.contains(&(16.0, Timed::Deck(0, DeckOp::Loop(4.0)))) && v.contains(&(24.0, Timed::Deck(0, DeckOp::LoopScale(0.5)))));
+        assert!(v.contains(&(33.0, Timed::Deck(0, DeckOp::Loop(0.0)))), "la boucle est rendue après");
+        // Roll : 1, ½, ¼, ⅛ de temps sur une mesure, puis le suivant sur le « 1 ».
+        let v = run(&mut c, "roll", None);
+        let rolls: Vec<_> = v.iter().filter_map(|(b, w)| if let Timed::Deck(0, DeckOp::Roll(r)) = w { Some((*b, *r)) } else { None }).collect();
+        assert_eq!(&rolls[..5], &[(16.0, 1.0), (17.0, 0.5), (18.0, 0.25), (19.0, 0.125), (20.0, 0.0)]);
+        assert!(v.contains(&(19.5, Timed::Deck(1, DeckOp::Toggle))));
+        // Hachage : gate en croches qui se renforce ; annulé en route, le gate est coupé.
+        let v = run(&mut c, "hachage", None);
+        assert!(v.contains(&(16.0, Timed::Deck(0, DeckOp::Fx { kind: 1, beats: 0.5, amt: 0.75 }))));
+        assert!(v.contains(&(20.0, Timed::Deck(0, DeckOp::Fx { kind: 1, beats: 0.5, amt: 1.0 }))));
+        // Jet : le flanger du master (emplacement 3) monte, puis revient comme avant à l'annulation.
+        let before = c.mfx[3];
+        let v = run(&mut c, "jet", None);
+        assert!(v.iter().any(|(_, w)| matches!(w, Timed::Mfx { slot: 3, on: true, .. })));
+        assert_eq!(c.mfx[3], before);
+        // Pont sur 32 mesures, vers un morceau à 128 : keylock, le tempo glisse, sans dépasser le moteur.
+        c.media[1] = track("b", 128.0);
+        let v = run(&mut c, "pont", Some(32.0));
+        assert!(v.contains(&(16.0, Timed::BpmRamp { bpm: 128.0, bars: 32.0 })));
+        // Drop sans structure connue : il entre où il est, après une mesure de montée.
+        let v = run(&mut c, "drop", None);
+        assert!(v.contains(&(19.5, Timed::Deck(1, DeckOp::Toggle))) && v.contains(&(20.0, Timed::Deck(0, DeckOp::Pause))));
+        // Auto : 124 → 128, c'est un pont.
+        assert!(c.transition("auto", (None, None), None, &sh));
+        assert!(at(&rx).iter().any(|(_, w)| matches!(w, Timed::BpmRamp { .. })));
+        c.mix_cancel();
+        assert!(transition_kind("hache").is_some() && transition_kind("bass").is_some(), "alias");
+    }
+
+    #[test]
+    fn tempo_regle_depuis_le_chiffre() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx.clone(), false, Vec::new());
+        let sh = Shared::new();
+        let track = |n: &str, bpm: f64| Some(TrackDeck { path: format!("{n}.mp3").into(), name: n.into(), meta: media::Meta { bpm, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
+        c.media[0] = track("a", 120.0);
+        c.media[1] = track("b", 60.0);
+        let _ = rx.try_iter().count();
+        // Le chiffre du haut : le tempo de la soirée (120 au départ).
+        c.set_tempo(None, 126.5, &sh);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Bpm { bpm, bars }) if bpm == 126.5 && bars == 0.0));
+        // Deck libre : son pitch (+5 % sur un morceau à 120).
+        sh.test_deck(0, 120.0, false, false);
+        c.set_tempo(Some(0), 126.0, &sh);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Deck { deck: 0, op: DeckOp::Pitch(p) }) if (p - 0.05).abs() < 1e-6));
+        // Deck synchronisé qui joue à moitié (60 sur 120) : 61 → la soirée passe à 122.
+        sh.test_deck(1, 60.0, true, false);
+        c.set_tempo(Some(1), 61.0, &sh);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Bpm { bpm, .. }) if (bpm - 122.0).abs() < 1e-3));
+        // Un deck meneur au pitch entraîne la soirée : le chiffre du haut règle son pitch.
+        sh.test_deck(0, 120.0, false, true);
+        c.set_tempo(None, 108.0, &sh);
+        assert!(matches!(rx.try_recv(), Ok(Cmd::Deck { deck: 0, op: DeckOp::Pitch(p) }) if (p + 0.1).abs() < 1e-6));
+        // Horloge MIDI externe : le tempo n'est pas à nous.
+        sh.test_deck(0, 120.0, true, false);
+        c.external = true;
+        c.set_tempo(None, 130.0, &sh);
+        assert!(rx.try_recv().is_err());
     }
 
     #[test]

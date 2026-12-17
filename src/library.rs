@@ -30,8 +30,10 @@ impl Entry {
     pub fn new(root: &Path, path: PathBuf) -> Entry {
         let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
         let folder = path.parent().and_then(|p| p.strip_prefix(root).ok()).map(|p| p.to_string_lossy().replace('\\', "/")).unwrap_or_default();
-        let hay = fold(&format!("{folder} {name}"));
         let meta = media::load_meta(&path);
+        // L'ambiance et le style estimés se cherchent aussi (« find hypnotique », « find techno »).
+        let vibe = meta.as_ref().map(|m| format!("{} {}", m.mood.as_deref().unwrap_or(""), m.style.as_deref().unwrap_or(""))).unwrap_or_default();
+        let hay = fold(&format!("{folder} {name} {vibe}"));
         Entry { path, name, folder, meta, note: Note::default(), hay }
     }
     pub fn bpm(&self) -> Option<f64> {
@@ -39,6 +41,14 @@ impl Entry {
     }
     pub fn key(&self) -> Option<&str> {
         self.meta.as_ref().and_then(|m| m.key.as_deref())
+    }
+    /// Énergie 1 … 5 : la note donnée à la main, sinon celle estimée d'après le son.
+    pub fn energy(&self) -> Option<f32> {
+        if self.note.energy > 0 { Some(self.note.energy as f32) } else { self.meta.as_ref().and_then(|m| m.energy) }
+    }
+    /// Énergie arrondie pour les tris et l'affichage (0 : inconnue).
+    pub fn energy_level(&self) -> u8 {
+        self.energy().map_or(0, |e| e.round().clamp(1.0, 5.0) as u8)
     }
 }
 
@@ -201,8 +211,8 @@ pub fn search(entries: &[Entry], f: &Filter) -> Vec<usize> {
         (Sort::Bpm, _) => v.sort_by(|&a, &b| entries[a].bpm().unwrap_or(f64::MAX).total_cmp(&entries[b].bpm().unwrap_or(f64::MAX))),
         (Sort::Key, _) => v.sort_by_key(|&i| camelot(entries[i].key())),
         // Tri stable : à note égale, l'ordre des noms reste ; les morceaux pas notés (0) à la fin.
-        (Sort::Stars, _) => v.sort_by_key(|&i| std::cmp::Reverse((entries[i].note.stars, entries[i].note.energy))),
-        (Sort::Energy, _) => v.sort_by_key(|&i| std::cmp::Reverse((entries[i].note.energy, entries[i].note.stars))),
+        (Sort::Stars, _) => v.sort_by_key(|&i| std::cmp::Reverse((entries[i].note.stars, entries[i].energy_level()))),
+        (Sort::Energy, _) => v.sort_by_key(|&i| std::cmp::Reverse((entries[i].energy_level(), entries[i].note.stars))),
         (Sort::Suggest, Some(t)) => {
             let rank = |i: usize| {
                 let s = score(&entries[i], &t).unwrap_or(-1.0);

@@ -79,10 +79,10 @@ pub fn play_len(secs: Option<f64>) -> f64 {
     secs.map_or(240.0, |s| (s * 0.75).clamp(150.0, 330.0))
 }
 
-/// Énergie d'un morceau : sa note si elle existe, sinon estimée d'après son tempo dans la plage des candidats.
+/// Énergie d'un morceau : sa note, sinon celle estimée d'après le son, sinon d'après son tempo dans la plage des candidats.
 pub fn energy_of(e: &Entry, bpm_range: (f64, f64)) -> f32 {
-    if e.note.energy > 0 {
-        return e.note.energy as f32;
+    if let Some(en) = e.energy() {
+        return en;
     }
     let bpm = e.bpm().unwrap_or(bpm_range.0);
     let (lo, hi) = bpm_range;
