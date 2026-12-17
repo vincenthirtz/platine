@@ -222,7 +222,8 @@ platine live set.dj --music "D:\Musique"    # retenu pour les fois suivantes ; s
 - `↑` / `↓` choisit un morceau (`Ctrl` : par 10) ;
 - `Entrée` le charge sur un deck libre ;
 - `Ctrl+←` / `Ctrl+→` le charge sur A / B ;
-- `F4` trie par nom, tempo ou tonalité ;
+- `F4` trie par nom, tempo, tonalité ou **suggestions** ;
+- `Inser` ajoute le morceau à la liste en cours, `Suppr` le retire de la liste affichée ;
 - `Échap` efface la recherche, puis ferme.
 
 Chaque ligne montre le tempo, la tonalité, la durée et le nom :
@@ -231,6 +232,25 @@ Chaque ligne montre le tempo, la tonalité, la durée et le nom :
 - **nom** en orange s'il est déjà sur un deck ; grisé avec `✓` s'il est déjà passé ce soir.
 
 En console : `find acid` liste les 20 premiers résultats numérotés, puis `load b 3` charge le numéro 3. `music D:\Autre` change de dossier.
+
+**Quoi jouer ensuite ?** Le tri *suggestions* (ou `suggest` en console) classe la bibliothèque d'après le morceau qui mène :
+- le tempo compte pour un peu plus de la moitié : proche à ±6 %, ou au double / à la moitié avec une petite pénalité ;
+- la tonalité compte pour le reste : même clé, puis ±1 ou relatif, puis +2 (montée d'énergie) ;
+- les morceaux déjà passés ou déjà chargés passent en dernier.
+
+Une jauge `●●○` montre la note de chaque morceau : verte à partir de 0,8, jaune à partir de 0,55.
+
+**Listes (crates)** : prépare tes enchaînements avant la soirée.
+
+| | |
+|---|---|
+| `list` | les listes, avec leur nombre de morceaux |
+| `list NOM` | les morceaux d'une liste, numérotés (puis `load b 3`) |
+| `list add NOM` / `list add NOM b` / `list add NOM 3` | ajoute le morceau qui joue / celui du deck B / le n° 3 de `find` ou `suggest` (crée la liste) |
+| `list del NOM 3` | retire le n° 3 de la liste |
+| `@NOM mots` | dans la bibliothèque (`Tab`), n'affiche que la liste, dans son ordre |
+
+Les listes sont des fichiers `.m3u8` dans `%LOCALAPPDATA%\platine\listes\`, lisibles par les autres logiciels. Les `.m3u` / `.m3u8` posés à la racine du dossier de musique (exports de Rekordbox, VLC…) apparaissent aussi, en lecture seule.
 
 ### Préparer avant la soirée
 
@@ -257,6 +277,19 @@ Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck 
 | `Maj+F1` … `Maj+F8` | hot cues 1 à 8 |
 | `Alt+H` | pré-écoute au casque |
 | `Alt+E` / `Alt+O` / `Alt+B` | écho / echo out / frein (voir ci-dessous) |
+| `Alt+R` (maintenu) | **roll** : boucle de ¼ de temps tant que la touche est tenue, puis le morceau repart là où il en serait |
+| `Alt+G` | mode **slip** |
+| `Alt+F` / `Alt+W` | effet rythmique (gate → flanger → rien) / spinback |
+| `Ctrl+F1` … `Ctrl+F8` | pads 1 à 8 |
+| `Alt+M` | transition **vers le deck actif** depuis celui qui joue (voir [Transitions automatiques](#transitions-automatiques)) |
+
+**Calage à l'œil** : à côté de chaque morceau qui joue sans mener, un indicateur de phase montre son décalage avec le maître, sur ±¼ de temps, avec l'écart en millisecondes. Il est vert sous 8 ms, jaune sous 25 ms, rouge au-delà. Synchronisé, il reste au centre ; au pitch (`sync D off`), tu le vois dériver et tu le recales au jog ou au `nudge`.
+
+**Quantize** (actif par défaut, `quantize off` pour le couper) : les hot cues et le point de cue se posent sur le temps le plus proche de la grille, même si tu appuies un peu à côté.
+
+**Slip** (`slip D`, `Alt+G`) : pendant une boucle ou un roll, le morceau continue d'avancer en silence. Quand tu relâches, il reprend là où il en serait, toujours calé sur la phrase. `ROLL` et `SLIP` s'affichent sur le deck.
+
+**Roll** (`roll D 1/8`, `roll D off`) : boucle courte calée sur le temps (1/32 à 4 temps), toujours en slip. Au contrôleur, `map note 40 roll a 1/8` boucle tant que le pad est enfoncé. Le clavier ne signale pas toujours qu'une touche est relâchée : le roll d'`Alt+R` s'arrête alors 0,6 s après la dernière répétition.
 
 ### Effets de transition
 
@@ -269,6 +302,40 @@ Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck 
 | `brake D` / `brake D 4` | **freinage vinyle** sur 2 (ou 4) temps : vitesse et hauteur descendent jusqu'à l'arrêt |
 
 L'echo out est la sortie classique d'un morceau sans transition mixée : appuie sur un temps fort, la musique s'arrête et l'écho remplit le vide pendant que tu lances le suivant. Pendant le freinage, le keylock est contourné : la hauteur doit descendre, comme sur un vrai disque.
+
+### Effets rythmiques et pads
+
+| | |
+|---|---|
+| `fx D gate 1/8` | **gate** : coupe le son en rythme, une demi-case sur deux (de 1/32 à 32 temps) |
+| `fx D flanger 8` | **flanger** : balayage sur 8 temps (par défaut) |
+| `fx D 0.6` / `fx D off` | dosage (0 … 1) / plus d'effet |
+| `spinback D` / `spinback D 2` | **spinback** : le disque repart en arrière en ralentissant (1 ou 2 temps), puis s'arrête |
+| `pads` | les 8 pads et ce qu'ils jouent |
+| `pad 3` | joue le pad 3 (`Ctrl+F3`) ; à nouveau : repart du début |
+| `pad 3 D:\Sons\cri.wav` / `pad 3 airhorn` / `pad 3 off` | affecte un fichier, un son fabriqué (`airhorn` ou `corne`, `siren` ou `sirène`), ou vide le pad |
+| `padvol 0.6` | volume des pads |
+
+Les effets passent après l'EQ de la tranche ; leur nom s'affiche sur la tranche. Les pads sortent directement au master, hors crossfader. Par défaut, le pad 1 est une corne de brume et le pad 2 une sirène, fabriquées par Platine. Les affectations sont gardées dans `%LOCALAPPDATA%\platine\pads.txt`. L'en-tête affiche `PAD n` pendant qu'un pad joue.
+
+### Transitions automatiques
+
+| | |
+|---|---|
+| `mix a b 16` | transition de A vers B sur 16 mesures (`mix b` : depuis le deck qui joue ; `Alt+M` : vers le deck actif) |
+| `mix cancel` | arrête la transition en cours, les deux decks restent ouverts |
+| `mixbars 8` | longueur par défaut des transitions (16 mesures) |
+| `automix` / `automix soiree` / `automix off` | enchaîne tout seul, d'après les suggestions ou dans l'ordre d'une liste |
+
+Une transition part **sur la prochaine mesure**, calée sur le tempo :
+1. B est synchronisé, ses basses sont coupées et il est lancé sur son « un » ;
+2. le fondu se fait au crossfader si A et B sont de part et d'autre, sinon aux volumes, un pas par temps ;
+3. à mi-chemin, sur une mesure, les basses passent de A à B ;
+4. à la fin, A s'arrête, puis ses basses et son volume reviennent, prêts pour le morceau suivant.
+
+L'en-tête montre `⇄ A→B 5/16`. Tu peux toucher à tout pendant ce temps (filtre, écho, EQ des aigus…). `mix cancel` rend la main.
+
+**Automix** : pour une pause, ou en fin de soirée. Platine charge sur l'autre deck le meilleur morceau suggéré, ou le suivant de la liste qui n'est pas encore passé. Il lance la transition pour qu'elle finisse 8 temps avant la fin du morceau en cours, en raccourcissant si le morceau est court. Un morceau qui boucle n'est jamais quitté. L'en-tête affiche `AUTO`. Écoute quand même le résultat : l'automix ne connaît pas la structure des morceaux (breaks, outros).
 
 ### Console : une tranche par deck
 
@@ -322,6 +389,10 @@ map note 12 ch 1 cuepoint a
 map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, loop a 4, jump a -16
 map note 20 ch 1 loop a /2      // boucle ÷2 ; loop a x2 la double
 map note 21 ch 1 echo a         // écho ; aussi : echoout a, brake a
+map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : slip a, spinback a
+map note 23 ch 1 fx a gate      // effet rythmique (gate ou flanger ; le même bouton le coupe)
+map cc 34 ch 1 fxamt a          // dosage de l'effet
+map note 24 ch 10 pad 1         // pads 1 à 8 (la LED s'allume pendant le son)
 map cc 19 ch 1 vol a
 map cc 7 ch 1 eq a high         // eq D low|mid|high, filter D
 map bend ch 1 pitch a 8         // fader de pitch 14 bits, ±8 % (une plage négative l'inverse)
@@ -334,7 +405,8 @@ map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à 
 |---|---|
 | play | allumée en lecture ; clignote en rythme si le morceau est prêt ou attend son départ |
 | CUE | allumée à l'arrêt sur le point de cue ; clignote à l'arrêt ailleurs |
-| sync, keylock, boucle, écho, kill, solo, scène, casque | allumée quand c'est actif |
+| sync, keylock, boucle, roll, slip, effet, écho, kill, solo, scène, casque | allumée quand c'est actif |
+| pad | allumée pendant que le pad joue |
 | hot cue | allumée si le hot cue est posé |
 | mute | allumée quand la piste est coupée |
 | tap | flashe sur chaque temps |
@@ -545,7 +617,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.5.0.vsix --force
+code --install-extension platine-dj-0.6.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -556,19 +628,20 @@ src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
   live.rs     sortie et entrée audio (cpal, reconnexion), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
   tui.rs      interface plein écran (ratatui), bibliothèque, raccourcis du deck actif
-  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris
+  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8
   key.rs      détection de tonalité (chroma, profils de Krumhansl), roue de Camelot
   session.rs  heure locale, historique de la soirée (tracklist)
+  pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt)
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
-  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, bus d'effets, isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock (WSOLA), frein, Hermite
+  engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, isolateur, limiteur, PLL
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock (WSOLA), frein, spinback, slip, roll, Hermite
   media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)
   voice.rs    batterie synthétisée, synthés (PolyBLEP, Karplus-Strong, FM), samples (tranches, fit, stretch), crush
   lang.rs     analyse des fichiers .dj, suggestions, remarques, affectations MIDI
   pattern.rs  mini-notation des motifs (+ tests)
-  dsp.rs      filtres SVF, isolateur Linkwitz-Riley, limiteur, chorus, phaser, delay, reverb Freeverb
+  dsp.rs      filtres SVF, isolateur Linkwitz-Riley, limiteur, chorus, phaser, flanger, delay, reverb Freeverb
 sets/         sets d'exemple, aussi utilisés par `platine new --style` ; sets/samples : samples de démo
 tuto/         les 8 leçons de `platine tuto`
 editors/vscode/  extension VS Code pour les .dj

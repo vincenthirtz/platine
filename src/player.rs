@@ -72,6 +72,13 @@ pub struct Player {
     /// Freinage vinyle en cours : vitesse relative (1 → 0) et ce qu'elle perd par échantillon.
     brake_speed: f64,
     brake_step: f64,
+    /// Sens et force du freinage : 1 = frein, -3 = spinback (le disque lancé en arrière).
+    brake_dir: f64,
+    /// Mode slip : pendant une boucle ou un roll, la position où le morceau en serait sans elle.
+    pub slip: bool,
+    shadow: Option<f64>,
+    /// Roll en cours (boucle courte qui revient toujours à la position fantôme en sortant).
+    rolling: bool,
 }
 
 impl Player {
@@ -102,6 +109,10 @@ impl Player {
             gain_cur: 1.0,
             brake_speed: 0.0,
             brake_step: 0.0,
+            brake_dir: 1.0,
+            slip: false,
+            shadow: None,
+            rolling: false,
         }
     }
 
@@ -176,12 +187,49 @@ impl Player {
     pub fn set_loop(&mut self, beats: f64) {
         if beats <= 0.0 {
             self.looping = None;
+            self.rolling = false;
+            // Slip : on repart là où le morceau en serait sans la boucle.
+            if let Some(s) = self.shadow.take() {
+                self.jump_to(s);
+            }
             return;
         }
         let b = self.beat();
         // Départ sur le temps commencé (un peu de tolérance si on appuie juste avant).
         let start = if b - b.floor() > 0.95 { b.ceil() } else { b.floor() };
         self.looping = Some((self.frame_of_beat(start), self.frame_of_beat(start + beats)));
+        if self.slip && self.shadow.is_none() {
+            self.shadow = Some(self.pos);
+        }
+    }
+
+    /// Roll : boucle de `beats` (1/16 … 1 temps) sur la subdivision en cours, tant qu'on la
+    /// tient ; au relâchement (0), retour là où le morceau en serait (toujours en slip).
+    pub fn roll(&mut self, beats: f64) {
+        if beats <= 0.0 {
+            if self.rolling {
+                self.set_loop(0.0);
+            }
+            return;
+        }
+        if self.shadow.is_none() {
+            self.shadow = Some(self.pos);
+        }
+        let start = (self.beat() / beats).floor() * beats;
+        self.looping = Some((self.frame_of_beat(start), self.frame_of_beat(start + beats)));
+        self.rolling = true;
+    }
+
+    pub fn rolling(&self) -> bool {
+        self.rolling
+    }
+
+    /// Mode slip : coupé pendant une boucle, la boucle continue mais n'y revient plus en sortant.
+    pub fn set_slip(&mut self, on: bool) {
+        self.slip = on;
+        if !on && !self.rolling {
+            self.shadow = None;
+        }
     }
 
     /// Trames par temps du morceau (au tempo d'origine).
@@ -232,6 +280,16 @@ impl Player {
         }
         self.brake_speed = 1.0;
         self.brake_step = 1.0 / samples.max(1.0);
+        self.brake_dir = 1.0;
+    }
+
+    /// Spinback : le disque part en arrière, vite, et ralentit jusqu'à l'arrêt en `samples`.
+    pub fn spinback(&mut self, samples: f64) {
+        let was = self.brake_speed > 0.0;
+        self.brake(samples);
+        if !was && self.brake_speed > 0.0 {
+            self.brake_dir = -3.0;
+        }
     }
 
     pub fn nudge(&mut self, amount: f64) {
@@ -307,7 +365,7 @@ impl Player {
                 self.kl_live = false;
                 return (0.0, 0.0);
             }
-            speed = self.brake_speed;
+            speed = self.brake_speed * self.brake_dir;
         }
         let rate = self.step * tempo * (1.0 + self.corr + self.bend) * speed;
         // Pendant le freinage, pas de keylock : la hauteur descend avec la vitesse, comme un disque.
@@ -320,8 +378,14 @@ impl Player {
             self.old += rate.max(0.0);
             self.old_left -= 1;
         }
-        if self.playing || self.env > 0.0 {
+        if braking {
+            // Frein ou spinback : la tête peut reculer (pas avant le début).
+            self.pos = (self.pos + rate * self.env.min(1.0) as f64).max(0.0);
+        } else if self.playing || self.env > 0.0 {
             self.pos += rate.max(0.0) * self.env.min(1.0) as f64;
+            if let Some(s) = self.shadow.as_mut() {
+                *s += rate.max(0.0) * self.env.min(1.0) as f64;
+            }
         }
         if let Some((a, b)) = self.looping
             && self.pos >= b
@@ -336,7 +400,7 @@ impl Player {
         }
         self.gain_cur += (self.gain - self.gain_cur) * 0.001; // ≈ 20 ms : pas de saut
         // Freinage : le niveau baisse avec la vitesse (comme la sortie d'une cellule de platine).
-        let g = self.env * self.gain_cur * if braking { speed.sqrt() as f32 } else { 1.0 };
+        let g = self.env * self.gain_cur * if braking { self.brake_speed.sqrt() as f32 } else { 1.0 };
         (l * g, r * g)
     }
 
@@ -548,6 +612,75 @@ mod tests {
         p.set_loop(0.0);
         p.scale_loop(2.0);
         assert_eq!(p.looping, None);
+    }
+
+    #[test]
+    fn slip_et_roll() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        let run = |p: &mut Player, secs: f64| {
+            for _ in 0..(secs * sr) as usize {
+                p.render(120.0, None, sr);
+            }
+        };
+        // Sans slip : en sortant de la boucle, on est encore dedans.
+        let mut p = Player::new(clicks(120.0, 0.0, 30.0, 48000.0), 120.0, 0.0, 2.0);
+        p.sync = false;
+        p.play();
+        run(&mut p, 0.1);
+        p.set_loop(1.0); // temps 4 à 5 = 2 s à 2,5 s
+        run(&mut p, 2.0);
+        p.set_loop(0.0);
+        assert!((2.0..2.5).contains(&p.secs()), "{}", p.secs());
+        // Avec slip : on repart là où le morceau en serait (≈ 2,1 + 2 s).
+        let mut p = Player::new(clicks(120.0, 0.0, 30.0, 48000.0), 120.0, 0.0, 2.0);
+        p.sync = false;
+        p.set_slip(true);
+        p.play();
+        run(&mut p, 0.1);
+        let t0 = p.secs();
+        p.set_loop(1.0);
+        run(&mut p, 2.0);
+        assert!((2.0..2.5).contains(&p.secs()), "boucle tenue");
+        p.set_loop(0.0);
+        assert!((p.secs() - (t0 + 2.0)).abs() < 0.01, "slip : {} au lieu de {}", p.secs(), t0 + 2.0);
+        // Roll (toujours en slip, même sans le mode) : 1/4 de temps répété, puis retour en place.
+        let mut p = Player::new(clicks(120.0, 0.0, 30.0, 48000.0), 120.0, 0.0, 4.0);
+        p.sync = false;
+        p.play();
+        run(&mut p, 0.2);
+        let t0 = p.secs();
+        p.roll(0.25);
+        assert!(p.rolling());
+        let start = p.looping.unwrap().0 / sr;
+        assert!((start * 8.0 - (start * 8.0).round()).abs() < 1e-6 && start <= t0, "sur la subdivision : {start}");
+        run(&mut p, 1.0);
+        assert!(p.secs() >= start && p.secs() < start + 0.125 + 1e-3, "reste dans le 1/4 de temps");
+        p.roll(0.0);
+        assert!(!p.rolling() && p.looping.is_none());
+        assert!((p.secs() - (t0 + 1.0)).abs() < 0.01, "retour en place : {}", p.secs());
+    }
+
+    #[test]
+    fn spinback_en_arriere() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        let mut p = Player::new(sine(440.0, 10.0, sr as f32), 120.0, 0.0, 5.0);
+        p.sync = false;
+        p.play();
+        for _ in 0..4800 {
+            p.render(120.0, None, sr);
+        }
+        let start = p.secs();
+        p.spinback(sr * 0.5);
+        let mut back = f64::MAX;
+        for _ in 0..(sr as usize) {
+            p.render(120.0, None, sr);
+            back = back.min(p.secs());
+        }
+        assert!(!p.playing, "arrêté");
+        // Vitesse -3 → 0 sur 0,5 s : 0,75 s de musique en arrière.
+        assert!((start - back - 0.75).abs() < 0.02, "{}", start - back);
     }
 
     #[test]

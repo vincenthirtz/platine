@@ -15,7 +15,7 @@ use cpal::traits::{DeviceTrait, HostTrait, StreamTrait};
 use cpal::{Device, FromSample, SampleFormat, SizedSample, Stream, StreamConfig};
 use notify::Watcher;
 
-use crate::engine::{Cmd, CueTarget, DECKS, DeckOp, Engine, Garbage, Notice, SIDE_A, SIDE_B, Shared, TAP_DECIM, THRU};
+use crate::engine::{Cmd, CueTarget, DECKS, DeckOp, Engine, Garbage, Notice, SIDE_A, SIDE_B, Shared, TAP_DECIM, THRU, Timed};
 use crate::lang::MAX_TRACKS;
 use crate::lang::{self, TrackKind, deck_of, name_hash};
 use crate::media;
@@ -202,6 +202,14 @@ pub struct TrackDeck {
     pub wave: Option<Arc<media::Wave>>,
 }
 
+/// Changement de console prévu par une transition (l'affichage suit le moteur).
+#[derive(Clone, Copy, Debug)]
+enum Planned {
+    Eq(usize, usize, f32),
+    Vol(usize, f32),
+    Xf(f32),
+}
+
 /// Une tranche de la console.
 #[derive(Clone, Copy, Debug)]
 pub struct Strip {
@@ -261,7 +269,7 @@ fn wants_button(a: &lang::MapAction) -> bool {
     use lang::MapAction as A;
     matches!(
         a,
-        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_)
+        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Slip(_) | A::Pad(_) | A::Spinback(_) | A::Fx(..)
     )
 }
 
@@ -282,6 +290,28 @@ pub fn beats_label(b: f32) -> String {
         format!("{} temps", b.round() as u32)
     } else {
         format!("{b:.2} temps")
+    }
+}
+
+/// Le morceau visé par `list add` : deck (`b`), n° de résultat (`3`), sinon celui qui joue.
+fn list_target(c: &Control, what: &[&str], shared: &Shared) -> Option<PathBuf> {
+    match what {
+        [] => c.mix_target(shared).and_then(|(d, _)| c.media[d].as_ref()).map(|m| m.path.clone()),
+        [w] => match (deck_of(w), w.parse::<usize>()) {
+            (Some(d), _) => c.media[d].as_ref().map(|m| m.path.clone()),
+            (None, Ok(n)) => c.found.get(n.wrapping_sub(1)).cloned(),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// « gate 1/8 (80%) », « flanger 8 temps (80%) », « effet coupé ».
+pub fn fx_label((kind, beats, amt): (u8, f32, f32)) -> String {
+    match kind {
+        1 => format!("gate {} ({:.0}%)", beats_label(beats).trim_end_matches(" temps"), amt * 100.0),
+        2 => format!("flanger {} ({:.0}%)", beats_label(beats), amt * 100.0),
+        _ => "effet coupé".into(),
     }
 }
 
@@ -319,6 +349,29 @@ pub struct Control {
     pub link_peers: usize,
     /// Bibliothèque : morceaux du dossier de musique (parcouru en arrière-plan).
     pub library: Vec<crate::library::Entry>,
+    /// Listes de morceaux (« crates ») et celle où `Inser` ajoute dans la bibliothèque.
+    pub crates: Vec<crate::library::Crate>,
+    pub crate_cur: String,
+    /// Cues et hot cues posés sur le temps le plus proche de la grille.
+    pub quantize: bool,
+    /// Mode slip par deck : après une boucle ou un roll, on repart où le morceau en serait.
+    pub slip: [bool; DECKS],
+    /// Taille du roll d'Alt+R (en temps).
+    pub roll_size: f32,
+    /// Pads : ce qu'il y a sur chacun, et leur volume.
+    pub pads: [Option<crate::pads::Source>; crate::pads::PADS],
+    pub pad_vol: f32,
+    /// Fréquence de la sortie (pour fabriquer les sons des pads).
+    pub sr: f32,
+    /// Effet rythmique par deck : genre (0 aucun, 1 gate, 2 flanger), période en temps, dosage.
+    pub fx: [(u8, f32, f32); DECKS],
+    /// Transition en cours (de, vers, premier et dernier temps du maître).
+    pub mixing: Option<(usize, usize, f64, f64)>,
+    /// Ce que la transition va changer sur la console, et quand (pour l'affichage).
+    planned: Vec<(f64, Planned)>,
+    /// Automix : actif (avec une liste ou les suggestions), longueur des transitions en mesures.
+    pub automix: Option<Option<String>>,
+    pub mix_bars: f32,
     pub music_root: Option<PathBuf>,
     pub scanning: bool,
     /// Derniers résultats de `find` (pour `load b 3`).
@@ -414,6 +467,19 @@ impl Control {
             restorable: None,
             pending_seek: [None; DECKS],
             library: Vec::new(),
+            crates: Vec::new(),
+            crate_cur: "favoris".into(),
+            quantize: true,
+            slip: [false; DECKS],
+            roll_size: 0.25,
+            pads: Default::default(),
+            pad_vol: 1.0,
+            sr: 48000.0,
+            fx: [(0, 0.125, 0.8); DECKS],
+            mixing: None,
+            planned: Vec::new(),
+            automix: None,
+            mix_bars: 16.0,
             music_root: None,
             scanning: false,
             found: Vec::new(),
@@ -527,6 +593,8 @@ impl Control {
 
     /// Appelé régulièrement : note dans l'historique un morceau qui a joué 30 s dans la salle.
     pub fn tick(&mut self, shared: &Shared, dt: f32) {
+        self.mix_tick(shared);
+        self.automix_tick(shared);
         const HEARD: f32 = 30.0;
         for d in 0..DECKS {
             let Some(m) = self.media[d].as_ref().filter(|m| !m.loading) else { continue };
@@ -989,6 +1057,7 @@ impl Control {
                     root.display().to_string().trim_start_matches(r"\\?\")
                 ));
                 c.library = lib;
+                c.reload_crates();
                 c.scanning = false;
             }
         });
@@ -1008,27 +1077,169 @@ impl Control {
     }
 
     /// `find texte` : liste les morceaux trouvés, numérotés pour `load b 3`.
-    pub fn find(&mut self, query: &str) {
+    pub fn find(&mut self, query: &str, shared: &Shared) {
+        self.list_hits(query, crate::library::Sort::Name, shared, "");
+    }
+
+    /// `suggest` : ce qui se mixe le mieux après le morceau qui joue.
+    pub fn suggest(&mut self, shared: &Shared) {
+        match self.mix_target(shared) {
+            Some((d, t)) => {
+                let key = t.key.map(|k| format!(", {}", k.camelot())).unwrap_or_default();
+                let head = format!("  après {} ({:.1} bpm{key}) :", deck_letter(d), t.bpm);
+                self.list_hits("", crate::library::Sort::Suggest, shared, &head);
+            }
+            None => say("  rien ne joue : lance un morceau, les suggestions se calent sur lui"),
+        }
+    }
+
+    /// Affiche les 20 premiers résultats, numérotés pour `load b 3`.
+    fn list_hits(&mut self, query: &str, sort: crate::library::Sort, shared: &Shared, head: &str) {
         if self.library.is_empty() {
             say(if self.scanning { "  bibliothèque en cours de lecture…" } else { "  bibliothèque vide : `music <dossier>` (ou --music)" });
             return;
         }
-        let hits = crate::library::search(&self.library, query, crate::library::Sort::Name);
+        let hits = self.browse(query, sort, shared);
         self.found = hits.iter().take(20).map(|&i| self.library[i].path.clone()).collect();
         if hits.is_empty() {
             say(format!("  rien ne correspond à « {query} »"));
             return;
         }
+        if !head.is_empty() {
+            say(head);
+        }
         for (n, &i) in hits.iter().take(20).enumerate() {
             let e = &self.library[i];
             let bpm = e.bpm().map(|b| format!("{b:6.2} bpm")).unwrap_or_else(|| "   ? bpm".into());
             let key = e.key().map(|k| format!(" {k:>3}")).unwrap_or_default();
-            say(format!("  {:>2}. {bpm}{key}  {}  ({})", n + 1, e.name, e.folder));
+            let done = if self.tracklist.contains(&e.path) { "  ✓ joué" } else { "" };
+            say(format!("  {:>2}. {bpm}{key}  {}  ({}){done}", n + 1, e.name, e.folder));
         }
         if hits.len() > 20 {
             say(format!("  … et {} autre(s) : précise la recherche", hits.len() - 20));
         }
         say("  `load b 3` charge le 3e");
+    }
+
+    /// Le morceau auquel comparer les suggestions : celui qui mène le tempo s'il joue,
+    /// sinon le premier qu'on entend dans la salle, sinon le premier qui joue.
+    pub fn mix_target(&self, shared: &Shared) -> Option<(usize, crate::library::Target)> {
+        let playing: Vec<usize> = (0..DECKS).filter(|&d| self.track(d).is_some() && shared.deck(d).playing).collect();
+        let d = playing
+            .iter()
+            .copied()
+            .find(|&d| shared.deck(d).leader)
+            .or_else(|| playing.iter().copied().find(|&d| self.audible(d, shared)))
+            .or_else(|| playing.first().copied())?;
+        let m = self.track(d)?;
+        Some((d, crate::library::Target { bpm: shared.deck(d).bpm as f64, key: m.meta.tonality() }))
+    }
+
+    /// Recherche dans la bibliothèque. `@liste mots` : dans une liste seulement.
+    pub fn browse(&self, query: &str, sort: crate::library::Sort, shared: &Shared) -> Vec<usize> {
+        let (list, words) = match query.strip_prefix('@') {
+            Some(q) => {
+                let (name, rest) = q.split_once(' ').unwrap_or((q, ""));
+                (self.find_crate(name), rest)
+            }
+            None => (None, query),
+        };
+        if query.starts_with('@') && list.is_none() {
+            return Vec::new();
+        }
+        let skip = |p: &Path| self.tracklist.contains(p) || self.media.iter().flatten().any(|m| m.path == p);
+        let f = crate::library::Filter {
+            target: self.mix_target(shared).map(|(_, t)| t),
+            only: list.map(|c| c.paths.as_slice()),
+            skip: &skip,
+            ..crate::library::Filter::new(words, sort)
+        };
+        let hits = crate::library::search(&self.library, &f);
+        // Une liste garde son ordre (celui où on l'a remplie).
+        match (list, sort) {
+            (Some(c), crate::library::Sort::Name) => {
+                let mut v = hits;
+                v.sort_by_key(|&i| c.paths.iter().position(|p| *p == self.library[i].path));
+                v
+            }
+            _ => hits,
+        }
+    }
+
+    /// Une liste par son nom (sans accents ni majuscules ; le début suffit s'il n'y a pas d'ambiguïté).
+    pub fn find_crate(&self, name: &str) -> Option<&crate::library::Crate> {
+        let n = crate::library::fold(name);
+        self.crates.iter().find(|c| crate::library::fold(&c.name) == n).or_else(|| {
+            let v: Vec<&crate::library::Crate> = self.crates.iter().filter(|c| crate::library::fold(&c.name).starts_with(&n)).collect();
+            (v.len() == 1).then(|| v[0])
+        })
+    }
+
+    /// Relit les listes (celles de Platine et celles du dossier de musique).
+    pub fn reload_crates(&mut self) {
+        self.crates = crate::library::load_crates(&crate::library::Crate::dir(), self.music_root.as_deref());
+    }
+
+    /// Ajoute un morceau à une liste de Platine (créée au besoin).
+    pub fn crate_add(&mut self, name: &str, path: &Path) {
+        let name = self.find_crate(name).map(|c| c.name.clone()).unwrap_or_else(|| name.to_string());
+        let i = match self.crates.iter().position(|c| c.name == name) {
+            Some(i) => i,
+            None => {
+                self.crates.insert(0, crate::library::Crate::new(&name));
+                0
+            }
+        };
+        let c = &mut self.crates[i];
+        let title = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        if c.paths.iter().any(|p| p == path) {
+            say(format!("  « {title} » est déjà dans « {name} »"));
+            return;
+        }
+        c.paths.push(path.to_path_buf());
+        match c.save() {
+            Ok(()) => say(format!("  + « {title} » → liste « {name} » ({} morceaux)", c.paths.len())),
+            Err(e) => {
+                c.paths.pop();
+                say(format!("  ✗ {e}"));
+            }
+        }
+        self.crate_cur = name;
+    }
+
+    pub fn crate_remove(&mut self, name: &str, path: &Path) {
+        let Some(i) = self.find_crate(name).and_then(|c| self.crates.iter().position(|x| x.name == c.name)) else {
+            say(format!("  liste « {name} » introuvable (`list` les montre)"));
+            return;
+        };
+        let c = &mut self.crates[i];
+        let Some(k) = c.paths.iter().position(|p| p == path) else { return };
+        let old = c.paths.remove(k);
+        match c.save() {
+            Ok(()) => say(format!("  − « {} » retiré de « {} »", old.file_stem().map(|s| s.to_string_lossy()).unwrap_or_default(), c.name)),
+            Err(e) => {
+                c.paths.insert(k, old);
+                say(format!("  ✗ {e}"));
+            }
+        }
+    }
+
+    /// `list` : les listes ; `list nom` : son contenu, numéroté pour `load b 3`.
+    pub fn show_crates(&mut self, name: Option<&str>, shared: &Shared) {
+        match name {
+            None if self.crates.is_empty() => say("  aucune liste : `list add soiree b` met le morceau du deck B dans la liste « soiree »"),
+            None => {
+                let v: Vec<String> = self.crates.iter().map(|c| format!("{} ({}{})", c.name, c.paths.len(), if c.foreign { ", importée" } else { "" })).collect();
+                say(format!("  listes : {}   — `list nom` pour la voir, `@nom` dans la bibliothèque (Tab)", v.join(" · ")));
+            }
+            Some(n) => match self.find_crate(n).map(|c| c.name.clone()) {
+                Some(name) => {
+                    self.crate_cur = name.clone();
+                    self.list_hits(&format!("@{name}"), crate::library::Sort::Name, shared, &format!("  liste « {name} » :"));
+                }
+                None => say(format!("  liste « {n} » introuvable (`list` les montre)")),
+            },
+        }
     }
 
     /// Met à jour l'entrée de la bibliothèque d'un morceau qu'on vient d'analyser.
@@ -1140,7 +1351,7 @@ impl Control {
             let secs = m.meta.cue;
             self.deck_cmd(d, DeckOp::Cue { secs, play: false });
         } else {
-            let secs = m.meta.snap(v.secs);
+            let secs = if self.quantize { m.meta.snap(v.secs) } else { v.secs };
             let path = m.path.clone();
             if let Some(m) = self.media[d].as_mut() {
                 m.meta.cue = secs;
@@ -1159,7 +1370,7 @@ impl Control {
         match m.meta.hot[i] {
             Some(secs) => self.deck_cmd(d, DeckOp::Cue { secs, play: true }),
             None => {
-                let secs = m.meta.snap(v.secs);
+                let secs = if self.quantize { m.meta.snap(v.secs) } else { v.secs };
                 let path = m.path.clone();
                 if let Some(m) = self.media[d].as_mut() {
                     m.meta.hot[i] = Some(secs);
@@ -1263,6 +1474,310 @@ impl Control {
         if self.track(d).is_some() && shared.deck(d).playing {
             self.deck_cmd(d, DeckOp::Brake(beats));
             say(format!("  {} : freinage ({})", deck_letter(d), beats_label(beats)));
+        }
+    }
+
+    /// Mode slip : après une boucle ou un roll, le morceau repart où il en serait.
+    pub fn set_slip(&mut self, d: usize, on: Option<bool>) {
+        let on = on.unwrap_or(!self.slip[d]);
+        self.slip[d] = on;
+        self.deck_cmd(d, DeckOp::Slip(on));
+        say(format!(
+            "  {} : slip {}",
+            deck_letter(d),
+            if on { "actif (en sortant d'une boucle, le morceau reprend où il en serait)" } else { "coupé" }
+        ));
+    }
+
+    /// Roll de `beats` temps (0 = relâché) : boucle courte, puis retour où le morceau en serait.
+    pub fn roll(&mut self, d: usize, beats: f32, shared: &Shared) {
+        if self.track(d).is_none() || (beats > 0.0 && !shared.deck(d).playing) {
+            return;
+        }
+        self.deck_cmd(d, DeckOp::Roll(beats as f64));
+    }
+
+    // ─── Transitions automatiques ───────────────────────────────────────────
+
+    fn timed(&self, beat: f64, what: Timed) {
+        let _ = self.tx.send(Cmd::At { beat, what });
+    }
+
+    /// `mix a b 16` : transition de `from` vers `to` sur `bars` mesures, à partir de la
+    /// prochaine mesure. `to` part synchronisé, basses coupées ; crossfader (ou volumes) en
+    /// fondu ; à mi-chemin les basses passent de l'un à l'autre ; à la fin, `from` s'arrête.
+    pub fn mix(&mut self, from: usize, to: usize, bars: f32, shared: &Shared) -> bool {
+        let (fl, tl) = (deck_letter(from), deck_letter(to));
+        if from == to {
+            say("  mix : deux decks différents (`mix a b 16`)");
+            return false;
+        }
+        if self.track(to).is_none() {
+            say(format!("  mix : pas de morceau prêt sur {tl}"));
+            return false;
+        }
+        if !shared.running.load(Ordering::Relaxed) {
+            say("  mix : rien ne joue — lance d'abord un morceau");
+            return false;
+        }
+        if self.mixing.is_some() {
+            say("  mix : une transition est déjà en cours (`mix cancel` pour l'arrêter)");
+            return false;
+        }
+        let bars = bars.clamp(1.0, 64.0) as f64;
+        let mb = shared.pos_now() * 4.0;
+        let mut b0 = (mb / 4.0).ceil() * 4.0;
+        if b0 - mb < 1.0 {
+            b0 += 4.0;
+        }
+        let len = bars * 4.0;
+        let end = b0 + len;
+        // Celui qui entre : synchronisé, sans basses, lancé (il part sur son « un »).
+        if !shared.deck(to).sync {
+            self.deck_cmd(to, DeckOp::Sync(true));
+        }
+        self.set_deck_eq(to, 0, 0.0);
+        if !shared.deck(to).playing && !shared.deck(to).waiting {
+            self.deck_cmd(to, DeckOp::Toggle);
+        }
+        // Le fondu : au crossfader si les deux decks sont de part et d'autre, sinon aux volumes.
+        let (sa, sb) = (self.strips[from].assign, self.strips[to].assign);
+        if (sa == SIDE_A && sb == SIDE_B) || (sa == SIDE_B && sb == SIDE_A) {
+            let target = if sb == SIDE_B { 1.0 } else { 0.0 };
+            self.timed(b0, Timed::Xfade { to: target, bars: bars as f32 });
+            self.planned.push((end, Planned::Xf(target)));
+        } else {
+            let (vf, vt) = (self.strips[from].vol, self.strips[to].vol.max(0.5));
+            self.set_vol(to, 0.0);
+            let steps = (bars * 4.0) as usize;
+            for k in 1..=steps {
+                let t = k as f32 / steps as f32;
+                let at = b0 + len * t as f64;
+                self.timed(at, Timed::Deck(to, DeckOp::Vol(vt * t)));
+                self.timed(at, Timed::Deck(from, DeckOp::Vol(vf * (1.0 - t))));
+            }
+            self.planned.push((end, Planned::Vol(to, vt)));
+            self.planned.push((end, Planned::Vol(from, 0.0)));
+            // Le volume de `from` revient une fois arrêté (pour le prochain morceau).
+            self.timed(end + 1.0, Timed::Deck(from, DeckOp::Vol(vf)));
+            self.planned.push((end + 1.0, Planned::Vol(from, vf)));
+        }
+        // Échange des basses, sur une mesure, à mi-chemin.
+        let mid = b0 + ((len / 2.0) / 4.0).round() * 4.0;
+        self.timed(mid, Timed::Deck(from, DeckOp::Eq(0, 0.0)));
+        self.timed(mid, Timed::Deck(to, DeckOp::Eq(0, 1.0)));
+        self.planned.push((mid, Planned::Eq(from, 0, 0.0)));
+        self.planned.push((mid, Planned::Eq(to, 0, 1.0)));
+        // Fin : `from` s'arrête, puis ses basses reviennent (prêt pour le morceau suivant).
+        self.timed(end, Timed::Deck(from, DeckOp::Pause));
+        self.timed(end + 1.0, Timed::Deck(from, DeckOp::Eq(0, 1.0)));
+        self.planned.push((end + 1.0, Planned::Eq(from, 0, 1.0)));
+        self.mixing = Some((from, to, b0, end));
+        say(format!("  ⇄ mix {fl} → {tl} sur {bars} mesures : départ à la mesure {}, basses échangées à mi-chemin", (b0 / 4.0) as i64 + 1));
+        true
+    }
+
+    pub fn mix_cancel(&mut self) {
+        let _ = self.tx.send(Cmd::AtClear);
+        self.planned.clear();
+        if let Some((from, to, ..)) = self.mixing.take() {
+            // On laisse les deux decks entendus, basses rétablies.
+            self.set_deck_eq(from, 0, 1.0);
+            self.set_deck_eq(to, 0, 1.0);
+            say(format!("  mix annulé : {} et {} jouent tous les deux (crossfader et volumes à reprendre à la main)", deck_letter(from), deck_letter(to)));
+        }
+    }
+
+    /// Fait suivre à la console affichée ce que le moteur a fait (et la fin des transitions).
+    fn mix_tick(&mut self, shared: &Shared) {
+        let now = shared.pos_now() * 4.0;
+        let mut due = Vec::new();
+        self.planned.retain(|(at, p)| {
+            if now >= *at {
+                due.push(*p);
+                false
+            } else {
+                true
+            }
+        });
+        for p in due {
+            match p {
+                Planned::Eq(d, b, g) => self.strips[d].eq[b] = g,
+                Planned::Vol(d, v) => self.strips[d].vol = v,
+                Planned::Xf(x) => self.xf = x,
+            }
+        }
+        if let Some((_, to, _, end)) = self.mixing
+            && now >= end + 1.0
+        {
+            self.mixing = None;
+            say(format!("  ✓ transition finie : {} joue", deck_letter(to)));
+        }
+    }
+
+    /// Automix : prépare le morceau suivant sur l'autre deck, et lance la transition à temps.
+    fn automix_tick(&mut self, shared: &Shared) {
+        let Some(list) = self.automix.clone() else { return };
+        if self.mixing.is_some() {
+            return;
+        }
+        let Some((cur, _)) = self.mix_target(shared) else { return };
+        let next = if cur == 0 { 1 } else { 0 };
+        let ready = match &self.media[next] {
+            None => false,
+            Some(m) if m.loading => return,
+            // Un morceau déjà passé ce soir sur l'autre deck : on le remplace.
+            Some(m) => !(self.tracklist.contains(&m.path) && !shared.deck(next).playing),
+        };
+        if !ready {
+            let skip = |p: &Path| self.tracklist.contains(p) || self.media.iter().flatten().any(|m| m.path == p);
+            let pick = match &list {
+                Some(name) => self.find_crate(name).and_then(|c| c.paths.iter().find(|p| !skip(p) && p.is_file()).cloned()),
+                None => self.browse("", crate::library::Sort::Suggest, shared).into_iter().map(|i| self.library[i].path.clone()).find(|p| !skip(p)),
+            };
+            match pick {
+                Some(p) => {
+                    if let Err(e) = self.load(next, &p) {
+                        say(format!("  ✗ automix : {e}"));
+                        self.automix = None;
+                    }
+                }
+                None => {
+                    say("  automix : plus rien à jouer (tout est passé) — automix coupé");
+                    self.automix = None;
+                }
+            }
+            return;
+        }
+        if shared.deck(next).playing {
+            return;
+        }
+        let (Some(m), v) = (self.track(cur), shared.deck(cur)) else { return };
+        if v.looping {
+            return;
+        }
+        let bpm = (shared.bpm() as f64).max(1.0);
+        let beat = 60.0 / bpm;
+        // Que la transition finisse 8 temps avant la fin (plus une mesure pour l'attendre).
+        let need = (self.mix_bars as f64 * 4.0 + 8.0 + 4.0) * beat;
+        if m.secs - v.secs <= need {
+            let bars = self.mix_bars.min(((m.secs - v.secs) / beat / 4.0 - 3.0).max(1.0) as f32);
+            self.mix(cur, next, bars, shared);
+        }
+    }
+
+    pub fn set_automix(&mut self, on: Option<Option<String>>, shared: &Shared) {
+        if let Some(Some(name)) = &on
+            && self.find_crate(name).is_none()
+        {
+            say(format!("  liste « {name} » introuvable (`list` les montre)"));
+            return;
+        }
+        self.automix = on;
+        match &self.automix {
+            None => say("  automix coupé"),
+            Some(l) => {
+                let from = l.as_ref().map(|n| format!("la liste « {n} »")).unwrap_or_else(|| "les suggestions".into());
+                say(format!(
+                    "  automix : je prépare le suivant ({from}) sur l'autre deck et j'enchaîne sur {} mesures — `automix off` pour reprendre la main",
+                    self.mix_bars
+                ));
+                if self.mix_target(shared).is_none() {
+                    say("  (lance un morceau : l'automix part de lui)");
+                }
+            }
+        }
+    }
+
+    // ─── Pads et effets rythmiques ──────────────────────────────────────────
+
+    /// Charge les sons de tous les pads (en arrière-plan) et les envoie au moteur.
+    pub fn load_pads(&mut self) {
+        self.pads = crate::pads::load();
+        self.render_pads((0..crate::pads::PADS).collect());
+    }
+
+    fn render_pads(&self, which: Vec<usize>) {
+        let (tx, sr) = (self.tx.clone(), self.sr);
+        let list: Vec<(usize, Option<crate::pads::Source>)> = which.into_iter().map(|n| (n, self.pads[n].clone())).collect();
+        thread::spawn(move || {
+            for (n, src) in list {
+                let audio = match src.map(|s| (s.label(), s.render(sr))) {
+                    Some((_, Ok(a))) => Some(Arc::new(a)),
+                    Some((label, Err(e))) => {
+                        say(format!("  ✗ pad {} (« {label} ») : {e}", n + 1));
+                        None
+                    }
+                    None => None,
+                };
+                let _ = tx.send(Cmd::PadLoad { n, audio });
+            }
+        });
+    }
+
+    /// Déclenche le pad `n` (1 … 8).
+    pub fn pad(&self, n: usize) {
+        match self.pads.get(n.wrapping_sub(1)) {
+            Some(Some(_)) => {
+                let _ = self.tx.send(Cmd::Pad(n - 1));
+            }
+            _ => say(format!("  pad {n} vide : `pad {n} fichier.wav` (ou airhorn, sirene)")),
+        }
+    }
+
+    /// Met un son sur le pad `n` (None : le vide) et garde l'affectation.
+    pub fn set_pad(&mut self, n: usize, src: Option<crate::pads::Source>) {
+        let Some(slot) = self.pads.get_mut(n.wrapping_sub(1)) else { return };
+        let src = match src {
+            Some(crate::pads::Source::File(p)) => match std::fs::canonicalize(&p) {
+                Ok(p) if media::is_media(&p) => Some(crate::pads::Source::File(p)),
+                _ => {
+                    say(format!("  ✗ fichier audio introuvable : {}", p.display()));
+                    return;
+                }
+            },
+            s => s,
+        };
+        say(match &src {
+            Some(s) => format!("  pad {n} : {}", s.label()),
+            None => format!("  pad {n} vidé"),
+        });
+        *slot = src;
+        crate::pads::save(&self.pads);
+        self.render_pads(vec![n - 1]);
+    }
+
+    pub fn show_pads(&self) {
+        let v: Vec<String> = self.pads.iter().enumerate().map(|(i, s)| format!("{}:{}", i + 1, s.as_ref().map_or("—".into(), |s| s.label()))).collect();
+        say(format!("  pads (Ctrl+F1…F8, `pad N`) : {}   · volume {:.0}%", v.join("  "), self.pad_vol * 100.0));
+    }
+
+    pub fn set_pad_vol(&mut self, v: f32) {
+        self.pad_vol = v.clamp(0.0, 2.0);
+        let _ = self.tx.send(Cmd::PadVol(self.pad_vol));
+    }
+
+    /// Effet rythmique du deck : 0 aucun, 1 gate, 2 flanger ; `beats` période ; `amt` dosage.
+    pub fn set_fx(&mut self, d: usize, kind: u8, beats: Option<f32>, amt: Option<f32>) {
+        let (_, b, a) = self.fx[d];
+        let beats = beats.unwrap_or(if kind == self.fx[d].0 { b } else if kind == 2 { 8.0 } else { 0.125 });
+        self.fx[d] = (kind, beats, amt.unwrap_or(a).clamp(0.0, 1.0));
+        let (kind, beats, amt) = self.fx[d];
+        self.deck_cmd(d, DeckOp::Fx { kind, beats, amt });
+    }
+
+    /// Alt+F : gate → flanger → rien.
+    pub fn cycle_fx(&mut self, d: usize) {
+        let next = (self.fx[d].0 + 1) % 3;
+        self.set_fx(d, next, None, None);
+        say(format!("  {} : {}", deck_letter(d), fx_label(self.fx[d])));
+    }
+
+    /// Spinback sur N temps (le morceau s'arrête).
+    pub fn spinback(&mut self, d: usize, beats: f32, shared: &Shared) {
+        if self.track(d).is_some() && shared.deck(d).playing {
+            self.deck_cmd(d, DeckOp::Spinback(beats));
+            say(format!("  {} : spinback", deck_letter(d)));
         }
     }
 
@@ -1581,6 +2096,21 @@ impl Control {
         use lang::{MapAction as A, MidiSrc};
         let Some(&status) = msg.first() else { return };
         let ch = (status & 0x0F) + 1;
+        // Relâchement d'un bouton : seul le roll s'en sert (on le tient, puis on lâche).
+        if let [s, n, v] = *msg
+            && (s & 0xF0 == 0x80 || (s & 0xF0 == 0x90 && v == 0))
+        {
+            let rolls: Vec<usize> = self
+                .maps
+                .iter()
+                .filter(|m| m.src == MidiSrc::Note(n) && m.ch.is_none_or(|c| c == ch))
+                .filter_map(|m| if let A::Roll(d, _) = m.action { Some(d) } else { None })
+                .collect();
+            for d in rolls {
+                self.roll(d, 0.0, shared);
+            }
+            return;
+        }
         // v : valeur 7 bits ; x : position 0..1 (14 bits pour le pitch bend).
         let (src, v, x) = match *msg {
             [s, n, v] if s & 0xF0 == 0xB0 => (MidiSrc::Cc(n), v, v as f32 / 127.0),
@@ -1663,6 +2193,18 @@ impl Control {
                 A::Echo(d) => self.toggle_echo(d),
                 A::EchoOut(d) => self.echo_out(d, shared),
                 A::Brake(d) => self.brake(d, 2.0, shared),
+                A::Roll(d, b) => self.roll(d, b, shared),
+                A::Slip(d) => self.set_slip(d, None),
+                A::Pad(n) => self.pad(n as usize),
+                A::Spinback(d) => self.spinback(d, 1.0, shared),
+                A::Fx(d, k) => {
+                    let k = if self.fx[d].0 == k { 0 } else { k };
+                    self.set_fx(d, k, None, None);
+                }
+                A::FxAmt(d) => {
+                    let k = self.fx[d].0;
+                    self.set_fx(d, k, None, Some(x));
+                }
                 A::Jump(d, b) => self.jump(d, b, shared),
             }
         }
@@ -1693,6 +2235,10 @@ impl Control {
                 A::Hot(d, k) => self.media[*d].as_ref().is_some_and(|t| t.meta.hot[(*k as usize).clamp(1, 8) - 1].is_some()),
                 A::Loop(d, _) | A::LoopScale(d, _) => shared.deck(*d).looping,
                 A::Echo(d) => self.echo[*d] > 0.0,
+                A::Roll(d, _) => shared.deck(*d).rolling,
+                A::Slip(d) => self.slip[*d],
+                A::Fx(d, k) => self.fx[*d].0 == *k,
+                A::Pad(n) => shared.pads_on.load(Ordering::Relaxed) & (1 << (n.saturating_sub(1))) != 0,
                 A::Mute(t) => self.mutes.contains(t),
                 A::Solo(t) => self.solo.as_ref() == Some(t),
                 A::Kill(b) => self.eq[*b] < 0.01,
@@ -1802,12 +2348,26 @@ Morceaux
   echo D time 3/4          retard de l'écho en temps (1/4, 1/2, 3/4, 1…)
   echo D out               echo out : écho à fond, le morceau s'arrête sur le temps suivant
   brake D [2]              freinage vinyle sur 2 temps (le morceau s'arrête)
+  fx D gate 1/8 | fx D off effet rythmique calé sur le tempo : gate (coupe le son en rythme) ou flanger 8 (balayage sur 8 temps)
+  fx D 0.6                 dosage de l'effet (Alt+F : gate → flanger → rien)
+  spinback D [1]           le disque lancé en arrière jusqu'à l'arrêt (Alt+W)
+  pad 1 | pads | padvol 0.8  déclenche un pad (Ctrl+F1…F8) | liste | volume
+  pad 3 jingle.wav         met un son sur le pad 3 (airhorn, sirene : sons fournis) | pad 3 off
+  mix a b [16] | mix b     transition de A vers B sur 16 mesures : B part calé, crossfader en fondu, basses échangées à mi-chemin, A s'arrête
+  mix cancel | mixbars 8   arrête la transition | longueur par défaut
+  automix [on|off|liste]   enchaîne seul (suggestions, ou une liste) pendant que tu fais une pause
+  slip D [on|off]          mode slip : après une boucle ou un roll, le morceau reprend où il en serait
+  roll D 1/4 | roll D off  roll : boucle courte tenue, puis retour en place (Alt+R, ou un pad : map note N roll a 1/4)
+  quantize on|off          cues et hot cues posés sur le temps le plus proche (actif)
   sync D [on|off]          calé sur le tempo et la phase du maître (ou joue au pitch)
   pitch D 2.5              pitch en % (sync coupée)
   key D [on|off]           keylock : le tempo change sans changer la hauteur (actif par défaut)
   gain D +2 | gain D 0      gain du morceau en dB, en plus du gain automatique
   autogain on|off          gain automatique : tous les morceaux au même niveau sonore (actif)
   tracklist                morceaux passés ce soir (notés après 30 s dans la salle, fichier dans l'historique)
+  suggest                  ce qui se mixe le mieux après le morceau qui joue (tempo, tonalité, pas encore joué)
+  list | list NOM          listes de morceaux | contenu d'une liste (numéroté pour `load b 3`)
+  list add NOM [D|N]       ajoute le morceau du deck D (ou le n° N de find / suggest) | list del NOM N
   restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
   seek D 1:30              va à 1 min 30
   grid D bpm 127.5         corrige la grille | grid D here (1er temps ici) | grid D +10 (ms) | x2 | /2
@@ -1967,6 +2527,46 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
             Some(x) => c.set_echo(d, x),
             None => usage("echo D [on|off|0.5|out] | echo D time 3/4"),
         },
+        ["fx", _, "off"] => {
+            c.set_fx(d, 0, None, None);
+            say(format!("  {} : effet coupé", deck_letter(d)));
+        }
+        ["fx", _, kind @ ("gate" | "flanger"), rest @ ..] => {
+            let k = if *kind == "gate" { 1 } else { 2 };
+            match rest {
+                [] => c.set_fx(d, k, None, None),
+                [b] => match beats_arg(b) {
+                    Some(b) => c.set_fx(d, k, Some(b), None),
+                    None => return { usage("fx D gate 1/8 | fx D flanger 8 | fx D 0.6 | fx D off"); true },
+                },
+                _ => return { usage("fx D gate 1/8 | fx D flanger 8 | fx D 0.6 | fx D off"); true },
+            }
+            say(format!("  {} : {}", deck_letter(d), fx_label(c.fx[d])));
+        }
+        ["fx", _, v] => match num(v) {
+            Some(a) => {
+                let k = c.fx[d].0;
+                c.set_fx(d, k, None, Some(a));
+                say(format!("  {} : {}", deck_letter(d), fx_label(c.fx[d])));
+            }
+            None => usage("fx D gate 1/8 | fx D flanger 8 | fx D 0.6 | fx D off"),
+        },
+        ["spinback" | "spin", _] => c.spinback(d, 1.0, shared),
+        ["spinback" | "spin", _, n] => match beats_arg(n) {
+            Some(b) => c.spinback(d, b, shared),
+            None => usage("spinback D [1] (en temps)"),
+        },
+        ["slip", _] => c.set_slip(d, None),
+        ["slip", _, "on"] => c.set_slip(d, Some(true)),
+        ["slip", _, "off"] => c.set_slip(d, Some(false)),
+        ["roll", _, "off"] => c.roll(d, 0.0, shared),
+        ["roll", _, n] => match beats_arg(n).filter(|b| *b <= 4.0) {
+            Some(b) => {
+                c.roll_size = b;
+                c.roll(d, b, shared);
+            }
+            None => usage("roll D 1/4 | roll D off (de 1/32 à 4 temps ; Alt+R au clavier, tant qu'on tient)"),
+        },
         ["brake" | "frein", _] => c.brake(d, 2.0, shared),
         ["brake" | "frein", _, n] => match beats_arg(n) {
             Some(b) => c.brake(d, b, shared),
@@ -2104,7 +2704,7 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             None => say("  pas de dossier de musique : `music <dossier>`"),
         },
         ["music" | "musique", dir @ ..] => c.set_music(Path::new(dir.join(" ").trim_matches('"')), true),
-        ["find" | "cherche", q @ ..] if !q.is_empty() => c.find(&q.join(" ")),
+        ["find" | "cherche", q @ ..] if !q.is_empty() => c.find(&q.join(" "), shared),
         ["loopsize", n] => match beats_arg(n) {
             Some(b) => {
                 c.loop_size = b;
@@ -2130,6 +2730,77 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             Err(_) => say("  usage : cuevol 0.8 (0 … 1.5)"),
         },
         ["tracklist" | "setlist" | "joues"] => c.show_tracklist(),
+        ["mix", "cancel" | "stop" | "annule"] => c.mix_cancel(),
+        ["mix", a, rest @ ..] if deck_of(a).is_some() => {
+            let a = deck_of(a).unwrap_or(0);
+            // `mix b [16]` : depuis le morceau qu'on entend ; `mix a b [16]`.
+            let (from, to, rest) = match rest.first().and_then(|w| deck_of(w)) {
+                Some(b) => (Some(a), b, &rest[1..]),
+                None => (c.mix_target(shared).map(|(d, _)| d).filter(|d| *d != a), a, rest),
+            };
+            let bars = match rest {
+                [] => Some(c.mix_bars),
+                [n] => n.parse::<f32>().ok().filter(|b| (1.0..=64.0).contains(b)),
+                _ => None,
+            };
+            match (from, bars) {
+                (Some(from), Some(bars)) => {
+                    c.mix(from, to, bars, shared);
+                }
+                (None, _) => say("  mix : depuis quel deck ? `mix a b 16`"),
+                (_, None) => say("  usage : mix a b 16 | mix b (depuis ce qui joue) | mix cancel"),
+            }
+        }
+        ["automix" | "auto"] => {
+            let on = if c.automix.is_some() { None } else { Some(None) };
+            c.set_automix(on, shared);
+        }
+        ["automix" | "auto", "off"] => c.set_automix(None, shared),
+        ["automix" | "auto", "on"] => c.set_automix(Some(None), shared),
+        ["automix" | "auto", name] => c.set_automix(Some(Some(name.trim_start_matches('@').to_string())), shared),
+        ["mixbars", n] => match n.parse::<f32>() {
+            Ok(b) if (1.0..=64.0).contains(&b) => {
+                c.mix_bars = b;
+                say(format!("  transitions sur {b} mesures"));
+            }
+            _ => say("  usage : mixbars 16 (de 1 à 64)"),
+        },
+        ["pads"] => c.show_pads(),
+        ["pad", n] => match n.parse::<usize>() {
+            Ok(n @ 1..=8) => c.pad(n),
+            _ => say("  usage : pad 1 … 8"),
+        },
+        ["pad", n, "off" | "del"] => match n.parse::<usize>() {
+            Ok(n @ 1..=8) => c.set_pad(n, None),
+            _ => say("  usage : pad N off"),
+        },
+        ["pad", n, src @ ..] => match n.parse::<usize>() {
+            Ok(n @ 1..=8) => c.set_pad(n, Some(crate::pads::Source::parse(&src.join(" ")))),
+            _ => say("  usage : pad N fichier.wav | airhorn | sirene"),
+        },
+        ["padvol", v] => match v.replace(',', ".").parse::<f32>() {
+            Ok(x) => {
+                c.set_pad_vol(x);
+                say(format!("  volume des pads : {:.0}%", c.pad_vol * 100.0));
+            }
+            Err(_) => say("  usage : padvol 0.8"),
+        },
+        ["quantize" | "quantise"] => say(format!("  quantize {} (`quantize on|off`)", if c.quantize { "actif : cues posés sur le temps" } else { "coupé" })),
+        ["quantize" | "quantise", v @ ("on" | "off")] => {
+            c.quantize = *v == "on";
+            say(if c.quantize { "  quantize actif : cues et hot cues posés sur le temps le plus proche" } else { "  quantize coupé : cues posés à l'endroit exact" });
+        }
+        ["suggest" | "propose"] => c.suggest(shared),
+        ["list" | "liste"] => c.show_crates(None, shared),
+        ["list" | "liste", "add" | "ajoute", name, what @ ..] => match list_target(&c, what, shared) {
+            Some(p) => c.crate_add(name, &p),
+            None => say("  usage : list add NOM [D | N] (morceau du deck D, ou n° de `find` / `suggest` ; par défaut celui qui joue)"),
+        },
+        ["list" | "liste", "del" | "retire", name, n] => match n.parse::<usize>().ok().and_then(|n| c.found.get(n.wrapping_sub(1)).cloned()) {
+            Some(p) => c.crate_remove(name, &p),
+            None => say("  usage : list del NOM N (n° affiché par `list NOM`)"),
+        },
+        ["list" | "liste", name] => c.show_crates(Some(name), shared),
         ["restore" | "reprendre"] => match c.restorable.take() {
             Some(t) => c.restore_session(&t),
             None => say("  pas de session interrompue à reprendre"),
@@ -2331,10 +3002,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 65] = [
+            const CMDS: [&str; 78] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -2568,6 +3239,9 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
             c.enable_link(&shared);
         }
         c.default_music(opts.music.as_deref());
+        c.sr = sr;
+        c.load_pads();
+        c.reload_crates();
         // Session : la précédente ne s'est pas fermée normalement (plantage, coupure de courant) ?
         let file = media::data_dir().join("session.txt");
         if let Ok(text) = std::fs::read_to_string(&file)
@@ -3447,11 +4121,95 @@ mod tests {
     }
 
     #[test]
+    fn transition_programmee() {
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        let sh = Shared::new();
+        let track = || Some(TrackDeck { path: "b.mp3".into(), name: "b".into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 200.0, loading: false, wave: None });
+        assert!(!c.mix(0, 1, 8.0, &sh), "pas de morceau sur B");
+        c.media[1] = track();
+        assert!(!c.mix(0, 1, 8.0, &sh), "rien ne joue");
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        // Mesure 3, à moins d'un temps de la suivante : on part à la mesure 5 (temps 16).
+        sh.test_pos(2.9);
+        assert!(c.mix(0, 1, 8.0, &sh));
+        assert!(!c.mix(0, 1, 8.0, &sh), "une seule à la fois");
+        let cmds: Vec<Cmd> = rx.try_iter().collect();
+        let at: Vec<(f64, Timed)> = cmds.iter().filter_map(|c| if let Cmd::At { beat, what } = c { Some((*beat, *what)) } else { None }).collect();
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::Deck { deck: 1, op: DeckOp::Sync(true) })));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::Deck { deck: 1, op: DeckOp::Toggle })));
+        assert!(cmds.iter().any(|c| matches!(c, Cmd::Deck { deck: 1, op: DeckOp::Eq(0, g) } if *g == 0.0)), "B entre sans basses");
+        // A à gauche, B à droite : le crossfader fait le fondu.
+        assert_eq!(
+            at,
+            [
+                (16.0, Timed::Xfade { to: 1.0, bars: 8.0 }),
+                (32.0, Timed::Deck(0, DeckOp::Eq(0, 0.0))),
+                (32.0, Timed::Deck(1, DeckOp::Eq(0, 1.0))),
+                (48.0, Timed::Deck(0, DeckOp::Pause)),
+                (49.0, Timed::Deck(0, DeckOp::Eq(0, 1.0))),
+            ]
+        );
+        assert_eq!(c.strips[1].eq[0], 0.0);
+        // La console affichée suit le moteur.
+        sh.test_pos(8.01);
+        c.mix_tick(&sh);
+        assert_eq!((c.strips[0].eq[0], c.strips[1].eq[0]), (0.0, 1.0), "basses échangées à mi-chemin");
+        assert!(c.mixing.is_some());
+        sh.test_pos(12.3);
+        c.mix_tick(&sh);
+        assert!(c.mixing.is_none(), "finie");
+        assert_eq!((c.xf, c.strips[0].eq[0]), (1.0, 1.0));
+
+        // Deux decks du même côté : fondu aux volumes, un pas par temps ; et `mix cancel`.
+        c.strips[0].assign = SIDE_B;
+        c.media[0] = track();
+        sh.test_pos(20.0);
+        assert!(c.mix(1, 0, 2.0, &sh));
+        let at: Vec<(f64, Timed)> = rx.try_iter().filter_map(|c| if let Cmd::At { beat, what } = c { Some((beat, what)) } else { None }).collect();
+        let vols = at.iter().filter(|(_, w)| matches!(w, Timed::Deck(_, DeckOp::Vol(_)))).count();
+        assert_eq!(vols, 2 * 8 + 1, "8 pas pour chacun, puis le volume de B revient");
+        assert_eq!(at.iter().find(|(_, w)| matches!(w, Timed::Deck(1, DeckOp::Pause))).unwrap().0, 84.0 + 8.0);
+        c.mix_cancel();
+        assert!(c.mixing.is_none() && c.planned.is_empty());
+        assert!(rx.try_iter().any(|c| matches!(c, Cmd::AtClear)));
+        assert_eq!((c.strips[0].eq[0], c.strips[1].eq[0]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn listes_dans_la_bibliotheque() {
+        let dir = std::env::temp_dir().join(format!("platine-crates-{}", std::process::id()));
+        let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+        let sh = Shared::new();
+        let root = Path::new("C:/musique");
+        c.library = ["Techno/Acid Rain.mp3", "House/Acid House.mp3", "House/Deep.mp3"].iter().map(|f| crate::library::Entry::new(root, root.join(f))).collect();
+        let soiree = crate::library::Crate { file: dir.join("Soirée.m3u8"), ..crate::library::Crate::new("Soirée") };
+        c.crates.push(soiree);
+        let (deep, rain) = (c.library[2].path.clone(), c.library[0].path.clone());
+        c.crate_add("soiree", &deep);
+        c.crate_add("soi", &rain);
+        c.crate_add("soiree", &rain);
+        assert_eq!(c.crates[0].paths, [deep.clone(), rain.clone()], "sans doublon, nom sans accent ou début");
+        assert_eq!(c.crate_cur, "Soirée");
+        // @liste : seulement ses morceaux, dans l'ordre de la liste ; et la recherche dedans.
+        let names = |v: Vec<usize>, c: &Control| v.into_iter().map(|i| c.library[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(c.browse("@soiree", crate::library::Sort::Name, &sh), &c), ["Deep", "Acid Rain"]);
+        assert_eq!(names(c.browse("@soiree acid", crate::library::Sort::Name, &sh), &c), ["Acid Rain"]);
+        assert!(c.browse("@inconnue", crate::library::Sort::Name, &sh).is_empty());
+        assert_eq!(c.browse("acid", crate::library::Sort::Name, &sh).len(), 2);
+        c.crate_remove("Soirée", &deep);
+        assert_eq!(c.crates[0].paths, [rain]);
+        assert!(std::fs::read_to_string(dir.join("Soirée.m3u8")).unwrap().contains("Acid Rain.mp3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn recherche_numerotee() {
         let mut c = Control::new(mpsc::channel().0, false, Vec::new());
         let root = Path::new("C:/musique");
         c.library = ["Techno/Acid Rain.mp3", "House/Acid House.mp3", "House/Deep.mp3"].iter().map(|f| crate::library::Entry::new(root, root.join(f))).collect();
-        c.find("acid");
+        c.find("acid", &Shared::new());
         assert_eq!(c.found.len(), 2);
         assert!(c.found[0].ends_with("Acid Rain.mp3"));
     }

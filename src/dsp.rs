@@ -144,6 +144,42 @@ impl Echo {
     }
 }
 
+/// Flanger stéréo d'un deck : un retard très court (0,5 … 5 ms) qui balaie, réinjecté.
+pub struct Flanger {
+    l: [f32; 1024],
+    r: [f32; 1024],
+    w: usize,
+}
+
+impl Default for Flanger {
+    fn default() -> Self {
+        Flanger { l: [0.0; 1024], r: [0.0; 1024], w: 0 }
+    }
+}
+
+impl Flanger {
+    /// `delay` : retard en échantillons (1 … 1000) ; `amt` : dosage (0 … 1).
+    pub fn process(&mut self, x: f32, y: f32, delay: f32, amt: f32) -> (f32, f32) {
+        let n = self.l.len();
+        let d = delay.clamp(1.0, (n - 2) as f32);
+        let mut rp = self.w as f32 - d;
+        if rp < 0.0 {
+            rp += n as f32;
+        }
+        let i = rp as usize % n;
+        let j = (i + 1) % n;
+        let fr = rp - rp.floor();
+        let dl = self.l[i] + (self.l[j] - self.l[i]) * fr;
+        let dr = self.r[i] + (self.r[j] - self.r[i]) * fr;
+        // Réinjection : creux et bosses du filtre en peigne bien marqués (le « jet »).
+        self.l[self.w] = x + dl * 0.6 * amt + ANTI_DENORMAL;
+        self.r[self.w] = y + dr * 0.6 * amt + ANTI_DENORMAL;
+        self.w = (self.w + 1) % n;
+        let k = 0.5 * amt;
+        (x * (1.0 - k) + dl * k, y * (1.0 - k) + dr * k)
+    }
+}
+
 pub struct Delay {
     l: Vec<f32>,
     r: Vec<f32>,
@@ -446,6 +482,26 @@ pub fn soft_clip(x: f32) -> f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn flanger_dose() {
+        let mut f = Flanger::default();
+        let sig = |i: usize| (i as f32 * 0.07).sin() * 0.5;
+        // Dosage nul : transparent.
+        for i in 0..2000 {
+            let (l, r) = f.process(sig(i), sig(i), 200.0, 0.0);
+            assert!((l - sig(i)).abs() < 1e-3 && (r - sig(i)).abs() < 1e-3);
+        }
+        // À fond : le filtre en peigne change le signal, sans s'emballer.
+        let mut diff = 0f32;
+        let mut peak = 0f32;
+        for i in 2000..10000 {
+            let (l, _) = f.process(sig(i), sig(i), 45.0, 1.0);
+            diff = diff.max((l - sig(i)).abs());
+            peak = peak.max(l.abs());
+        }
+        assert!(diff > 0.05 && peak < 1.5, "{diff} {peak}");
+    }
 
     #[test]
     fn echo_repetitions_au_bon_retard() {

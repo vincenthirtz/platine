@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
-use crate::dsp::{ANTI_DENORMAL, Chorus, DcBlock, Delay, Echo, Isolator, Limiter, Phaser, Reverb, Svf, midi_to_hz, soft_clip};
+use crate::dsp::{ANTI_DENORMAL, Chorus, DcBlock, Delay, Echo, Flanger, Isolator, Limiter, Phaser, Reverb, Svf, midi_to_hz, soft_clip};
 use crate::lang::{MAX_TRACKS, Set, TrackKind, Value};
 use crate::pattern::Event;
 use crate::player::Player;
@@ -36,6 +36,10 @@ pub enum Cmd {
     Eject(usize),
     /// Crossfader : 0 = côté A, 1 = côté B ; instantané (`bars` = 0) ou fondu sur N mesures.
     Xfade { to: f32, bars: f32 },
+    /// Action datée : jouée quand le maître atteint le temps `beat` (transitions automatiques).
+    At { beat: f64, what: Timed },
+    /// Oublie les actions datées pas encore jouées.
+    AtClear,
     /// Change le tempo, instantanément (`bars` = 0) ou en rampe sur N mesures.
     Bpm { bpm: f32, bars: f32 },
     Mute { hash: u64, on: bool },
@@ -68,6 +72,11 @@ pub enum Cmd {
     /// Casque : dosage pré-écoute / master (0 = pré-écoute seule, 1 = master seul),
     /// volume, et mode split (pré-écoute à gauche, master à droite, en mono).
     CueMix { mix: f32, vol: f32, split: bool },
+    /// Son d'un pad (None : vide le pad).
+    PadLoad { n: usize, audio: Option<Arc<crate::media::Audio>> },
+    /// Déclenche un pad (le relance s'il joue déjà).
+    Pad(usize),
+    PadVol(f32),
     /// Réglage de console ou transport d'un deck.
     Deck { deck: usize, op: DeckOp },
     /// Deck qui reçoit l'entrée audio (None : entrée coupée).
@@ -80,6 +89,16 @@ pub enum Cmd {
     /// Le tempo du maître suit ce morceau (joué sans sync, au pitch), comme un vinyle qu'on suit.
     Leader(Option<usize>),
 }
+
+/// Ce qu'une action datée fait.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Timed {
+    Deck(usize, DeckOp),
+    Xfade { to: f32, bars: f32 },
+}
+
+/// Actions datées en attente (tableau fixe : pas d'allocation dans le thread audio).
+const AT_MAX: usize = 64;
 
 /// Ce qu'on fait sur un deck.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -126,6 +145,14 @@ pub enum DeckOp {
     EchoOut,
     /// Freinage vinyle sur N temps.
     Brake(f32),
+    /// Mode slip (voir `Player::slip`).
+    Slip(bool),
+    /// Roll de N temps tant qu'on tient (0 = relâché).
+    Roll(f64),
+    /// Effet rythmique de la tranche : 0 = aucun, 1 = gate, 2 = flanger ; période en temps, dosage.
+    Fx { kind: u8, beats: f32, amt: f32 },
+    /// Spinback sur N temps.
+    Spinback(f32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -139,6 +166,7 @@ pub enum CueTarget {
 pub enum Garbage {
     Set(#[allow(dead_code)] Box<Set>),
     Player(#[allow(dead_code)] Box<Player>),
+    Audio(#[allow(dead_code)] Arc<crate::media::Audio>),
 }
 
 /// Mutes en attente de la prochaine mesure (tableau fixe : pas d'allocation dans le thread audio).
@@ -166,6 +194,10 @@ pub struct DeckView {
     pub keylock: bool,
     /// Longueur de la boucle en temps (0 = pas de boucle).
     pub loop_beats: f32,
+    pub slip: bool,
+    pub rolling: bool,
+    /// Décalage des temps du morceau sur ceux du maître, en temps (-0.5 … 0.5) ; NaN s'il ne joue pas.
+    pub phase: f32,
 }
 
 const F_PLAYING: u32 = 1;
@@ -176,6 +208,8 @@ const F_LEADER: u32 = 16;
 const F_PLAYER: u32 = 32;
 const F_INPUT: u32 = 64;
 const F_KEYLOCK: u32 = 128;
+const F_SLIP: u32 = 256;
+const F_ROLL: u32 = 512;
 
 /// État lisible depuis les autres threads (interface, horloge MIDI, Link).
 pub struct Shared {
@@ -206,10 +240,13 @@ pub struct Shared {
     gr: AtomicU32,
     /// Voix actives.
     pub voices: AtomicU32,
+    /// Pads en train de jouer (un bit par pad).
+    pub pads_on: AtomicU32,
     deck_secs: [AtomicU64; DECKS],
     deck_bpm: [AtomicU32; DECKS],
     deck_flags: [AtomicU32; DECKS],
     deck_loop: [AtomicU32; DECKS],
+    deck_phase: [AtomicU32; DECKS],
     /// Écoute de l'entrée (pour `follow`) : échantillons poussés, et position du maître au dernier.
     tap_count: AtomicU64,
     tap_pos: AtomicU64,
@@ -243,10 +280,12 @@ impl Shared {
             cpu: AtomicU32::new(0),
             gr: AtomicU32::new(0),
             voices: AtomicU32::new(0),
+            pads_on: AtomicU32::new(0),
             deck_secs: std::array::from_fn(|_| AtomicU64::new(0)),
             deck_bpm: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_flags: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_loop: std::array::from_fn(|_| AtomicU32::new(0)),
+            deck_phase: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             tap_count: AtomicU64::new(0),
             tap_pos: AtomicU64::new(0),
         }
@@ -340,12 +379,20 @@ impl Shared {
             input: f & F_INPUT != 0,
             keylock: f & F_KEYLOCK != 0,
             loop_beats: f32::from_bits(self.deck_loop[d].load(SeqCst)),
+            slip: f & F_SLIP != 0,
+            rolling: f & F_ROLL != 0,
+            phase: f32::from_bits(self.deck_phase[d].load(SeqCst)),
         }
     }
     /// Tests : fait croire qu'un morceau joue sur le deck `d`.
     #[cfg(test)]
     pub fn test_playing(&self, d: usize, on: bool) {
         self.deck_flags[d].store(if on { F_PLAYER | F_PLAYING } else { F_PLAYER }, SeqCst);
+    }
+    /// Tests : place le maître à `pos` mesures.
+    #[cfg(test)]
+    pub fn test_pos(&self, pos: f64) {
+        self.publish_pos(pos);
     }
     /// Écoute de l'entrée : (échantillons poussés au total, position du maître au dernier).
     pub fn tap_state(&self) -> (u64, f64) {
@@ -435,6 +482,20 @@ pub struct Engine {
     echo_tail: [u32; DECKS],
     /// Echo out : temps du maître où arrêter le morceau.
     echo_cut: [Option<f64>; DECKS],
+    // Effet rythmique par tranche.
+    fx_kind: [u8; DECKS],
+    fx_beats: [f32; DECKS],
+    bfx_amt: [f32; DECKS],
+    fx_cur: [f32; DECKS],
+    gate_g: [f32; DECKS],
+    flanger: Vec<Flanger>,
+    // Pads : sons, position de lecture (négative = à l'arrêt), volume.
+    pads: [Option<Arc<crate::media::Audio>>; crate::pads::PADS],
+    pad_pos: [f64; crate::pads::PADS],
+    pad_vol: f32,
+    pads_on: u32,
+    at: [Option<(f64, Timed)>; AT_MAX],
+    at_n: usize,
     // Entrée audio (platine vinyle, autre table…).
     input: Option<rtrb::Consumer<f32>>,
     input_deck: Option<usize>,
@@ -538,6 +599,18 @@ impl Engine {
             echo_beats: [0.75; DECKS],
             echo_tail: [0; DECKS],
             echo_cut: [None; DECKS],
+            fx_kind: [0; DECKS],
+            fx_beats: [0.25; DECKS],
+            bfx_amt: [0.0; DECKS],
+            fx_cur: [0.0; DECKS],
+            gate_g: [1.0; DECKS],
+            flanger: (0..DECKS).map(|_| Flanger::default()).collect(),
+            pads: Default::default(),
+            pad_pos: [-1.0; crate::pads::PADS],
+            pad_vol: 1.0,
+            pads_on: 0,
+            at: [None; AT_MAX],
+            at_n: 0,
             input: None,
             input_deck: None,
             tap: None,
@@ -720,6 +793,16 @@ impl Engine {
                 self.players[deck] = Some(player);
             }
             Cmd::Eject(deck) => self.clear_deck(deck.min(DECKS - 1)),
+            Cmd::At { beat, what } => {
+                if let Some(slot) = self.at.iter_mut().find(|s| s.is_none()) {
+                    *slot = Some((beat, what));
+                    self.at_n += 1;
+                }
+            }
+            Cmd::AtClear => {
+                self.at = [None; AT_MAX];
+                self.at_n = 0;
+            }
             Cmd::Xfade { to, bars } => {
                 self.xf_goal = to.clamp(0.0, 1.0);
                 self.xf_rate = if bars > 0.0 { (self.xf_goal - self.xf) / (bars * self.samples_per_cycle()) } else { 0.0 };
@@ -813,6 +896,16 @@ impl Engine {
                 self.cue = t;
                 self.update_cue();
             }
+            Cmd::PadLoad { n, audio } if n < crate::pads::PADS => {
+                self.pad_pos[n] = -1.0;
+                if let Some(old) = std::mem::replace(&mut self.pads[n], audio) {
+                    self.dispose(Garbage::Audio(old));
+                }
+            }
+            Cmd::PadLoad { .. } => {}
+            Cmd::Pad(n) if n < crate::pads::PADS && self.pads[n].is_some() => self.pad_pos[n] = 0.0,
+            Cmd::Pad(_) => {}
+            Cmd::PadVol(v) => self.pad_vol = v.clamp(0.0, 2.0),
             Cmd::CueMix { mix, vol, split } => {
                 self.cue_mix = mix.clamp(0.0, 1.0);
                 self.cue_vol = vol.clamp(0.0, 1.5);
@@ -838,6 +931,24 @@ impl Engine {
         self.shared.playing.store(self.playing, SeqCst);
     }
 
+    /// Joue les actions datées arrivées à échéance.
+    fn run_due(&mut self) {
+        let now = self.pos * 4.0;
+        for i in 0..AT_MAX {
+            if let Some((beat, what)) = self.at[i]
+                && now >= beat
+            {
+                self.at[i] = None;
+                self.at_n -= 1;
+                match what {
+                    Timed::Deck(d, op) if d < DECKS => self.deck_op(d, op),
+                    Timed::Deck(..) => {}
+                    Timed::Xfade { to, bars } => self.handle(Cmd::Xfade { to, bars }),
+                }
+            }
+        }
+    }
+
     fn deck_op(&mut self, d: usize, op: DeckOp) {
         match op {
             DeckOp::Vol(v) => self.vol[d] = v.clamp(0.0, 1.0),
@@ -850,6 +961,11 @@ impl Engine {
                 self.echo_fb[d] = fb.clamp(0.0, 0.9);
                 self.echo_beats[d] = beats.clamp(0.125, 2.0);
                 self.echo_cut[d] = None;
+            }
+            DeckOp::Fx { kind, beats, amt } => {
+                self.fx_kind[d] = kind.min(2);
+                self.fx_beats[d] = beats.clamp(1.0 / 32.0, 32.0);
+                self.bfx_amt[d] = if kind == 0 { 0.0 } else { amt.clamp(0.0, 1.0) };
             }
             DeckOp::EchoOut => {
                 self.echo_send[d] = 1.0;
@@ -917,6 +1033,9 @@ impl Engine {
                     }
                     DeckOp::Keylock(on) => p.set_keylock(on),
                     DeckOp::Gain(g) => p.gain = g.clamp(0.0, 8.0),
+                    DeckOp::Slip(on) => p.set_slip(on),
+                    DeckOp::Spinback(beats) => p.spinback(beats.clamp(0.25, 8.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
+                    DeckOp::Roll(b) => p.roll(b.clamp(0.0, 4.0)),
                     DeckOp::Brake(beats) => p.brake(beats.clamp(0.25, 16.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
                     _ => {}
                 }
@@ -970,6 +1089,9 @@ impl Engine {
         }
         let (mut pl, mut pr, mut gmin) = (0f32, 0f32, 1f32);
         for fr in out.as_chunks_mut::<2>().0 {
+            if running && self.at_n > 0 {
+                self.run_due();
+            }
             if running {
                 self.tick();
             }
@@ -989,6 +1111,7 @@ impl Engine {
         }
         Shared::hold_max(&self.shared.gr, 1.0 - gmin);
         self.shared.voices.store(self.voices.iter().filter(|v| v.active).count() as u32, SeqCst);
+        self.shared.pads_on.store(self.pads_on, SeqCst);
         Shared::hold_max(&self.shared.peak_l, pl);
         Shared::hold_max(&self.shared.peak_r, pr);
         for (i, p) in self.track_peak.iter_mut().enumerate() {
@@ -1010,9 +1133,15 @@ impl Engine {
                 f |= if p.looping.is_some() { F_LOOP } else { 0 };
                 f |= if p.start_at.is_some() { F_WAIT } else { 0 };
                 f |= if p.keylock { F_KEYLOCK } else { 0 };
+                f |= if p.slip { F_SLIP } else { 0 };
+                f |= if p.rolling() { F_ROLL } else { 0 };
+                let phase = if self.playing && p.playing { ((p.beat() - self.pos * 4.0 + 0.5).rem_euclid(1.0) - 0.5) as f32 } else { f32::NAN };
+                self.shared.deck_phase[d].store(phase.to_bits(), SeqCst);
                 self.shared.deck_secs[d].store(p.secs().to_bits(), SeqCst);
                 self.shared.deck_bpm[d].store((p.tempo(self.bpm as f64) as f32).to_bits(), SeqCst);
                 self.shared.deck_loop[d].store((p.loop_beats() as f32).to_bits(), SeqCst);
+            } else {
+                self.shared.deck_phase[d].store(f32::NAN.to_bits(), SeqCst);
             }
             if self.leader == Some(d) {
                 f |= F_LEADER;
@@ -1410,6 +1539,27 @@ impl Engine {
             }
             x = self.diso[d][0].process(x, self.deq_cur[d], self.sr);
             y = self.diso[d][1].process(y, self.deq_cur[d], self.sr);
+            // Effet rythmique (calé sur les temps du maître), dosage lissé.
+            self.fx_cur[d] += (self.bfx_amt[d] - self.fx_cur[d]) * 0.002;
+            if self.fx_cur[d] > 1e-3 {
+                let ph = ((self.pos * 4.0) as f32 / self.fx_beats[d]).rem_euclid(1.0);
+                match self.fx_kind[d] {
+                    1 => {
+                        // Gate : la 2e moitié de chaque pas coupée ; 2 ms d'attaque et de relâche.
+                        let target = if ph < 0.5 { 1.0 } else { 1.0 - self.fx_cur[d] };
+                        self.gate_g[d] += (target - self.gate_g[d]) * 0.01;
+                        x *= self.gate_g[d];
+                        y *= self.gate_g[d];
+                    }
+                    _ => {
+                        // Flanger : le retard balaie de 0,5 à 5 ms sur la période.
+                        let ms = 0.5 + 4.5 * (0.5 - 0.5 * (std::f32::consts::TAU * ph).cos());
+                        (x, y) = self.flanger[d].process(x, y, ms * 0.001 * self.sr, self.fx_cur[d]);
+                    }
+                }
+            } else {
+                self.gate_g[d] = 1.0;
+            }
             if self.set[d].is_none() {
                 // Morceau ou entrée : casque après l'EQ, avant le volume.
                 if self.cue == CueTarget::Deck(d) {
@@ -1465,6 +1615,27 @@ impl Engine {
         // Toujours actif (somme plate en amplitude) : aucun saut de phase quand on coupe une bande.
         l = self.iso[0].process(l, self.eq, self.sr);
         r = self.iso[1].process(r, self.eq, self.sr);
+        // Pads : par-dessus tout, après les filtres du master.
+        let mut pads_on = 0u32;
+        for n in 0..crate::pads::PADS {
+            if self.pad_pos[n] < 0.0 {
+                continue;
+            }
+            let Some(a) = self.pads[n].as_deref() else { continue };
+            let frames = a.data.len() / 2;
+            let p = self.pad_pos[n];
+            let i = p as usize;
+            if i + 1 >= frames {
+                self.pad_pos[n] = -1.0;
+                continue;
+            }
+            let fr = (p - i as f64) as f32;
+            l += (a.data[i * 2] + (a.data[i * 2 + 2] - a.data[i * 2]) * fr) * self.pad_vol;
+            r += (a.data[i * 2 + 1] + (a.data[i * 2 + 3] - a.data[i * 2 + 1]) * fr) * self.pad_vol;
+            self.pad_pos[n] += a.sr as f64 / self.sr as f64;
+            pads_on |= 1 << n;
+        }
+        self.pads_on = pads_on;
         // 0.7 : marge de mixage ; le limiteur tient les crêtes, la saturation douce
         // n'est plus qu'un filet de sécurité.
         let g = master * 0.7;
@@ -1814,6 +1985,14 @@ mod tests {
         // Même place dans la mesure : le « 1 » du morceau tombe sur le « 1 » du set.
         assert!(((e.pos * 4.0 - p.beat()).rem_euclid(4.0) - 0.0).abs() < 0.02 || ((e.pos * 4.0 - p.beat()).rem_euclid(4.0) - 4.0).abs() < 0.02);
         assert!((p.tempo(e.bpm as f64) - 128.0).abs() < 1e-6);
+        // L'indicateur de phase le voit calé ; sans sync et 2 % plus vite, il dérive.
+        assert!(e.shared.deck(1).phase.abs() < 0.02, "phase : {}", e.shared.deck(1).phase);
+        e.handle(Cmd::Deck { deck: 1, op: DeckOp::Sync(false) });
+        e.handle(Cmd::Deck { deck: 1, op: DeckOp::Pitch(128.0 / 124.0 * 1.02 - 1.0) });
+        run(&mut e, 2.0);
+        // 2,56 bpm d'écart pendant 2 s : 0,085 temps d'avance.
+        assert!((e.shared.deck(1).phase - 0.085).abs() < 0.01, "en avance : {}", e.shared.deck(1).phase);
+        assert!(e.shared.deck(2).phase.is_nan(), "deck vide");
     }
 
     #[test]
@@ -1853,6 +2032,67 @@ mod tests {
         e.handle(Cmd::Xfade { to: 0.0, bars: 0.0 });
         run(&mut e, 0.2);
         assert!(energy(&mut e, 1.0) < 1e-3, "côté B coupé par le crossfader");
+    }
+
+    #[test]
+    fn actions_datees_sur_les_temps() {
+        let _cpu = crate::heavy_test();
+        let (mut e, _) = engine("bpm 120\nkick \"bd*4\"");
+        run(&mut e, 0.1);
+        let now = e.pos * 4.0;
+        e.handle(Cmd::At { beat: now + 4.0, what: Timed::Deck(1, DeckOp::Vol(0.25)) });
+        e.handle(Cmd::At { beat: now + 8.0, what: Timed::Xfade { to: 1.0, bars: 0.0 } });
+        e.handle(Cmd::At { beat: now + 400.0, what: Timed::Deck(1, DeckOp::Vol(0.0)) });
+        assert_eq!(e.at_n, 3);
+        // 120 bpm : un temps = 0,5 s.
+        run(&mut e, 1.9);
+        assert_eq!(e.vol[1], 1.0, "pas encore");
+        run(&mut e, 0.2);
+        assert_eq!(e.vol[1], 0.25, "au 4e temps");
+        assert!(e.xf < 0.99);
+        run(&mut e, 2.0);
+        assert!(e.xf > 0.99, "au 8e temps : {}", e.xf);
+        assert_eq!(e.at_n, 1);
+        e.handle(Cmd::AtClear);
+        assert_eq!(e.at_n, 0);
+        assert!(e.at.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn gate_et_pads() {
+        let _cpu = crate::heavy_test();
+        let shared = Arc::new(Shared::new());
+        let mut e = Engine::new(48000.0, shared.clone(), None, None);
+        // Un son continu : le gate en coupe la moitié.
+        let n = 48000 * 20;
+        let data: Vec<f32> = (0..n).flat_map(|i| {
+            let v = (i as f32 * 0.05).sin() * 0.3;
+            [v, v]
+        }).collect();
+        let audio = Arc::new(crate::media::Audio { data, sr: 48000.0 });
+        e.handle(Cmd::LoadPlayer { deck: 0, player: Box::new(Player::new(audio, 120.0, 0.0, 0.0)) });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Toggle });
+        run(&mut e, 0.5);
+        let open = energy(&mut e, 2.0);
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Fx { kind: 1, beats: 0.25, amt: 1.0 } });
+        run(&mut e, 0.5);
+        let gated = energy(&mut e, 2.0);
+        assert!((gated / open - 0.5).abs() < 0.08, "gate : {gated} / {open}");
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Fx { kind: 0, beats: 0.25, amt: 0.0 } });
+        e.handle(Cmd::Deck { deck: 0, op: DeckOp::Pause });
+        run(&mut e, 1.0);
+        // Pad : la corne de brume s'entend, se signale, puis s'arrête seule.
+        e.handle(Cmd::PadLoad { n: 0, audio: Some(Arc::new(crate::pads::airhorn(48000.0))) });
+        e.handle(Cmd::Pad(0));
+        let mut buf = vec![0f32; 1024];
+        e.process(&mut buf);
+        assert_eq!(shared.pads_on.load(SeqCst), 1);
+        assert!(energy(&mut e, 1.0) > 1.0);
+        run(&mut e, 1.0);
+        assert_eq!(shared.pads_on.load(SeqCst), 0, "fini");
+        assert!(energy(&mut e, 0.5) < 1e-3);
+        e.handle(Cmd::Pad(5));
+        assert_eq!(e.pad_pos[5], -1.0, "pad vide : rien");
     }
 
     #[test]

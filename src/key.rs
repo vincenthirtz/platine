@@ -78,6 +78,19 @@ impl Key {
         let (a, b) = (self.number(), other.number());
         if self.minor == other.minor { matches!((a + 12 - b) % 12, 0 | 1 | 11) } else { a == b }
     }
+
+    /// Note de mix vers `next` (0 … 1) : même tonalité 1, voisine ou relative 0.85,
+    /// « energy boost » (+2 sur la roue) 0.5, le reste 0.1.
+    pub fn mix_score(&self, next: &Key) -> f32 {
+        let (a, b) = (self.number(), next.number());
+        let d = (b + 12 - a) % 12;
+        match (self.minor == next.minor, d) {
+            (true, 0) => 1.0,
+            (true, 1 | 11) | (false, 0) => 0.85,
+            (true, 2) => 0.5,
+            _ => 0.1,
+        }
+    }
 }
 
 /// Fréquence d'échantillonnage visée après sous-échantillonnage (Hz).

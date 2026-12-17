@@ -11,6 +11,7 @@ mod live;
 mod media;
 mod midi;
 mod pattern;
+mod pads;
 mod player;
 mod session;
 mod samples;
