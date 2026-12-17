@@ -1,6 +1,6 @@
 [package]
 name = "platine"
-version = "0.16.0"
+version = "0.17.0"
 edition = "2024"
 
 [dependencies]
@@ -21,3 +21,4 @@ sha2 = "0.10"
 socket2 = { version = "0.6.7", features = ["all"] }
 symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "wav", "pcm", "aac", "isomp4", "alac", "aiff"] }
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
+zip = { version = "9.9.0", default-features = false, features = ["deflate"] }

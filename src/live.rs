@@ -661,6 +661,12 @@ pub struct Control {
     jump_tempo: Option<f32>,
     /// Pilote automatique (None : coupé).
     pub pilot: Option<Pilot>,
+    /// Liste d'achats (morceaux Spotify absents de la bibliothèque).
+    pub achats: crate::achats::Achats,
+    /// Import automatique : surveillance de Téléchargements (None : coupé), son dossier, derniers rangés.
+    inbox: Option<notify::RecommendedWatcher>,
+    pub inbox_dir: Option<PathBuf>,
+    pub imported: std::collections::VecDeque<String>,
     /// Automix : actif (avec une liste ou les suggestions), longueur des transitions en mesures.
     pub automix: Option<Option<String>>,
     pub mix_bars: f32,
@@ -807,6 +813,10 @@ impl Control {
             jump_tempo: None,
             pilot: None,
             planned: Vec::new(),
+            achats: Default::default(),
+            inbox: None,
+            inbox_dir: None,
+            imported: std::collections::VecDeque::new(),
             automix: None,
             mix_bars: 16.0,
             rec_tx: None,
@@ -1559,6 +1569,7 @@ impl Control {
                 c.apply_notes();
                 c.reload_crates();
                 c.scanning = false;
+                c.achats_refresh();
             }
         });
     }
@@ -3529,7 +3540,9 @@ impl Control {
                         say(format!("  {l}"));
                     }
                     if let Some(c) = me.upgrade() {
-                        c.lock().unwrap().reload_crates();
+                        let mut c = c.lock().unwrap();
+                        c.reload_crates();
+                        c.achats_refresh();
                     }
                 }
                 Err(e) => say(format!("  ✗ {e}")),
@@ -3617,11 +3630,197 @@ impl Control {
                     say(format!("  {l}"));
                 }
                 if let Some(c) = me.upgrade() {
-                    c.lock().unwrap().reload_crates();
+                    let mut c = c.lock().unwrap();
+                    c.reload_crates();
+                    c.achats_refresh();
                 }
             }
             Err(e) => say(format!("  ✗ {e}")),
         });
+    }
+
+    // ─── Liste d'achats et import des achats ────────────────────────────────
+
+    /// Relit la liste d'achats (un import Spotify l'a peut-être changée), en sort ce que la
+    /// bibliothèque contient maintenant, et réécrit la page du dossier de musique.
+    pub fn achats_refresh(&mut self) {
+        self.achats = crate::achats::Achats::load(&crate::library::Crate::dir());
+        if !self.library.is_empty() && !self.scanning {
+            for got in self.achats.settle(&self.library) {
+                say(format!("  ✓ arrivé dans ta bibliothèque : {got} — sorti de la liste d'achats"));
+            }
+        }
+        self.achats_publish();
+    }
+
+    /// Garde la liste et écrit « liste-achats.html » dans le dossier de musique ; rend la page.
+    fn achats_publish(&self) -> Option<PathBuf> {
+        let _ = self.achats.save(&crate::library::Crate::dir());
+        let root = PathBuf::from(self.music_root.as_ref()?.to_string_lossy().trim_start_matches(r"\\?\"));
+        let page = root.join("liste-achats.html");
+        // Pas de page tant qu'il n'y a jamais rien eu à acheter.
+        if self.achats.items.is_empty() && !page.exists() {
+            return None;
+        }
+        let inbox = self.inbox_dir.clone();
+        match std::fs::write(&page, self.achats.html(inbox.as_deref(), Some(&root))) {
+            Ok(()) => Some(page),
+            Err(e) => {
+                say(format!("  ✗ liste d'achats : {} : {e}", page.display()));
+                None
+            }
+        }
+    }
+
+    /// `achats` : la liste, numérotée pour `achats retire N`.
+    pub fn achats_show(&self) {
+        let wanted = self.achats.wanted();
+        if wanted.is_empty() {
+            say("  liste d'achats vide : importe une playlist Spotify (`spotify import N`) — ses morceaux absents de ta bibliothèque y arrivent");
+            return;
+        }
+        say(format!("  liste d'achats : {} morceau(x) — `achats page` ouvre les liens Bandcamp / Beatport", wanted.len()));
+        for (i, w) in wanted.iter().enumerate().take(30) {
+            say(format!("  {:>3}. {}   ({})", i + 1, w.label(), w.sources.join(", ")));
+        }
+        if wanted.len() > 30 {
+            say(format!("       … et {} autre(s) sur la page", wanted.len() - 30));
+        }
+        let auto = match &self.inbox_dir {
+            Some(d) => format!("import automatique : ce qui arrive dans {} est rangé dans ta musique", d.display()),
+            None => "import automatique coupé (`achats import on`)".into(),
+        };
+        say(format!("  {auto}"));
+    }
+
+    pub fn achats_page(&self) {
+        match self.achats_publish() {
+            Some(p) => {
+                say(format!("  liste d'achats : {}", p.display()));
+                crate::spotify::open_browser(&p.to_string_lossy());
+            }
+            None if self.music_root.is_none() => say("  pas de dossier de musique : choisis-le d'abord (`music D:\\mix`)"),
+            None => say("  liste d'achats vide : rien à ouvrir"),
+        }
+    }
+
+    pub fn achats_ignore(&mut self, n: usize) {
+        match self.achats.ignore(n) {
+            Some(name) => {
+                say(format!("  « {name} » retiré de la liste d'achats (il ne reviendra pas aux prochaines synchros)"));
+                self.achats_publish();
+            }
+            None => say(format!("  pas de n° {n} dans la liste d'achats (`achats` pour la voir)")),
+        }
+    }
+
+    /// Import automatique au démarrage, sauf s'il a été coupé (`achats import off`).
+    pub fn import_auto(&mut self) {
+        let off = std::fs::read_to_string(media::data_dir().join("import-auto.txt")).is_ok_and(|s| s.trim() == "off");
+        if !off && self.music_root.is_some() {
+            self.import_on(false);
+        }
+    }
+
+    fn import_remember(on: bool) {
+        let _ = std::fs::create_dir_all(media::data_dir());
+        let _ = std::fs::write(media::data_dir().join("import-auto.txt"), if on { "on" } else { "off" });
+    }
+
+    pub fn import_on(&mut self, remember: bool) {
+        if remember {
+            Control::import_remember(true);
+        }
+        if self.inbox.is_some() {
+            self.import_status();
+            return;
+        }
+        let Some(root) = self.music_root.clone() else {
+            say("  import automatique : choisis d'abord ton dossier de musique (`music D:\\mix`)");
+            return;
+        };
+        let Some(dir) = crate::achats::downloads_dir() else {
+            say("  ✗ import automatique : dossier Téléchargements introuvable (`achats import CHEMIN` reste possible)");
+            return;
+        };
+        let me = self.me.clone();
+        match crate::achats::watch(&dir, move |p| import_paths(&me, vec![p], false)) {
+            Ok(w) => {
+                self.inbox = Some(w);
+                say(format!(
+                    "  ⬇ import automatique : archives Bandcamp et morceaux Beatport téléchargés dans {} → rangés dans {} (copiés, l'original reste)",
+                    dir.display(),
+                    root.to_string_lossy().trim_start_matches(r"\\?\")
+                ));
+                self.inbox_dir = Some(dir);
+                self.achats_publish();
+            }
+            Err(e) => say(format!("  ✗ import automatique : {e}")),
+        }
+    }
+
+    pub fn import_off(&mut self) {
+        Control::import_remember(false);
+        self.inbox = None;
+        self.inbox_dir = None;
+        say("  import automatique coupé (`achats import on` pour le remettre)");
+        self.achats_publish();
+    }
+
+    pub fn import_status(&self) {
+        match &self.inbox_dir {
+            Some(d) => say(format!("  import automatique : surveille {} · {} rangement(s) cette session", d.display(), self.imported.len())),
+            None => say("  import automatique coupé (`achats import on`)"),
+        }
+        for l in self.imported.iter().rev().take(5) {
+            say(format!("    {l}"));
+        }
+    }
+
+    /// `achats import CHEMIN` : un fichier, ou les archives et morceaux d'un dossier (sans sous-dossiers).
+    pub fn import_now(&self, path: &Path) {
+        if self.music_root.is_none() {
+            say("  choisis d'abord ton dossier de musique (`music D:\\mix`)");
+            return;
+        }
+        let paths: Vec<PathBuf> = if path.is_dir() {
+            std::fs::read_dir(path)
+                .map(|rd| rd.flatten().map(|e| e.path()).filter(|p| p.is_file() && crate::achats::classify(p) != crate::achats::Arrival::Skip).collect())
+                .unwrap_or_default()
+        } else if path.is_file() {
+            vec![path.to_path_buf()]
+        } else {
+            say(format!("  ✗ introuvable : {}", path.display()));
+            return;
+        };
+        if paths.is_empty() {
+            say(format!("  rien à ranger dans {} (archives .zip ou morceaux)", path.display()));
+            return;
+        }
+        say(format!("  ⬇ rangement de {} fichier(s)…", paths.len()));
+        let me = self.me.clone();
+        thread::spawn(move || import_paths(&me, paths, true));
+    }
+
+    /// Des morceaux viennent d'être rangés (et analysés) : ils entrent dans la bibliothèque,
+    /// la liste d'achats se met à jour, les listes Spotify aussi (si connecté).
+    fn imported_add(&mut self, root: &Path, files: &[PathBuf], from: &str) {
+        if self.music_root.as_deref() == Some(root) {
+            for f in files {
+                if !self.library.iter().any(|e| e.path == *f) {
+                    self.library.push(crate::library::Entry::new(root, f.clone()));
+                }
+            }
+            self.library.sort_by_key(|e| crate::library::fold(&e.path.to_string_lossy()));
+        }
+        if self.imported.len() >= 20 {
+            self.imported.pop_front();
+        }
+        self.imported.push_back(format!("{from} → {} morceau(x)", files.len()));
+        self.achats_refresh();
+        if crate::spotify::connected() {
+            self.spotify_sync();
+        }
     }
 
     // ─── Pads et effets rythmiques ──────────────────────────────────────────
@@ -4388,6 +4587,36 @@ impl Control {
     }
 }
 
+/// Range des téléchargements dans le dossier de musique, les analyse (tempo, tonalité) sans
+/// tenir la console, puis les fait entrer dans la bibliothèque. `manual` : dire aussi les refus.
+fn import_paths(me: &Weak<Mutex<Control>>, paths: Vec<PathBuf>, manual: bool) {
+    let Some(root) = me.upgrade().and_then(|c| c.lock().unwrap().music_root.clone()) else { return };
+    let shown = |p: &Path| p.to_string_lossy().trim_start_matches(r"\\?\").to_string();
+    for p in paths {
+        let name = p.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        match crate::achats::import(&p, &root) {
+            Ok(files) if files.is_empty() => {
+                if manual {
+                    say(format!("  · {name} : rien de nouveau (déjà rangé, pas un morceau, ou moins de 1,5 Mo)"));
+                }
+            }
+            Ok(files) => {
+                let dir = files[0].parent().map(shown).unwrap_or_default();
+                say(format!("  ⬇ « {name} » : {} morceau(x) rangé(s) dans {dir} — analyse du tempo et de la tonalité…", files.len()));
+                for f in &files {
+                    if let Err(e) = media::prepare(f, false) {
+                        say(format!("  ✗ {} : {e}", shown(f)));
+                    }
+                }
+                let Some(c) = me.upgrade() else { return };
+                c.lock().unwrap().imported_add(&root, &files, &name);
+                say(format!("  ✓ « {name} » : prêt à mixer ({} morceau(x))", files.len()));
+            }
+            Err(e) => say(format!("  ✗ {name} : {e}")),
+        }
+    }
+}
+
 pub const HELP: &str = "\
 Commandes (le fichier reste la source de vérité : ce sont des « boutons » de live)
   bpm 130 | bpm 130 8      tempo immédiat | rampe sur 8 mesures
@@ -4470,6 +4699,10 @@ Morceaux
   spotify sync             réimporte les playlists modifiées sur Spotify, et celles qui avaient des manquants
   spotify export           la tracklist de ce soir → playlist Spotify privée
   spotify live [prive|off] playlist de la soirée remplie en direct à chaque morceau noté (publique par défaut, QR code) | `spotify live ?`
+  achats                   liste d'achats : les morceaux de tes playlists Spotify absents de ta bibliothèque | `achats page` : la page Bandcamp / Beatport
+  achats retire N | maj     ne plus proposer le n° N | relire la bibliothèque (et Spotify) pour sortir ce qui est arrivé
+  achats import [on|off|?]  import automatique : archives Bandcamp et fichiers Beatport téléchargés → rangés dans ta musique et analysés
+  achats import CHEMIN      range tout de suite un fichier ou un dossier déjà téléchargé
   rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
   now on | now lan | now off  page « en ce moment » pour OBS ou un écran (lan : visible du réseau local), et en-cours.txt
   restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
@@ -5160,6 +5393,21 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
         }
         ["spotify", "live", "?" | "status"] => c.spotify_live_status(),
         ["spotify", "sync"] => c.spotify_sync(),
+        ["achats"] => c.achats_show(),
+        ["achats", "page" | "ouvrir" | "html"] => c.achats_page(),
+        ["achats", "retire" | "ignore", n] if n.parse::<usize>().is_ok() => c.achats_ignore(n.parse().unwrap_or(0)),
+        ["achats", "maj" | "sync"] => {
+            c.achats_refresh();
+            if crate::spotify::connected() {
+                c.spotify_sync();
+            }
+            c.achats_show();
+        }
+        ["achats", "import"] | ["achats", "import", "?" | "status"] => c.import_status(),
+        ["achats", "import", "on"] => c.import_on(true),
+        ["achats", "import", "off"] => c.import_off(),
+        ["achats", "import", path @ ..] if !path.is_empty() => c.import_now(Path::new(&path.join(" ").trim_matches('"'))),
+        ["achats", ..] => say("  usage : achats | achats page | achats retire N | achats maj | achats import [on|off|?|CHEMIN]"),
         ["spotify", ..] => say("  usage : spotify | spotify import N|likes | spotify sync | spotify export | spotify live [prive|off] (connexion : `platine spotify login <client-id>` dans un terminal)"),
         ["list" | "liste"] => c.show_crates(None, shared),
         ["list" | "liste", "add" | "ajoute", name, what @ ..] => match list_target(&c, what, shared) {
@@ -5373,10 +5621,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 98] = [
+            const CMDS: [&str; 99] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -5630,6 +5878,8 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
             c.enable_link(&shared);
         }
         c.default_music(opts.music.as_deref());
+        c.achats = crate::achats::Achats::load(&crate::library::Crate::dir());
+        c.import_auto();
     c.queue_load();
     c.plan_load();
         c.sr = sr;

@@ -334,9 +334,33 @@ Un morceau introuvable dans le catalogue (edit perso, bootleg, promo) n'est pas 
 
 **Recherche pour le public** : si Spotify est connecté, la page des demandes (`demandes on`) propose des suggestions du catalogue pendant la frappe, avec la pochette. Une demande choisie dans la liste arrive avec son titre exact, et Platine la retrouve dans ta bibliothèque avec la même correspondance que pour les imports. Les recherches passent par ton compte : 20 par minute et par téléphone, 60 par minute en tout, résultats gardés en mémoire. Si Spotify annonce un quota épuisé, la recherche s'arrête 10 minutes et la page revient au texte libre. Seuls les morceaux que la page a proposés sont acceptés comme choix Spotify : un invité ne peut pas en inventer un.
 
-**Correspondance** : un morceau Spotify est rapproché d'un fichier par son titre et son artiste. L'artiste peut être dans le nom du fichier ou dans son dossier. La comparaison ignore les accents et les mentions « Extended Mix », « Radio Edit », « feat. », « 2011 Remaster ». Elle ne confond pas les versions : un remix, un dub ou une version live n'est pas l'original. Les correspondances peu sûres sont signalées `? à vérifier`. Les morceaux introuvables sont listés dans `NOM — manquants.txt`, à côté de la liste : c'est ta liste d'achats. Réimporter une playlist remplace la liste du même nom.
+**Correspondance** : un morceau Spotify est rapproché d'un fichier par son titre et son artiste. L'artiste peut être dans le nom du fichier ou dans son dossier. La comparaison ignore les accents et les mentions « Extended Mix », « Radio Edit », « feat. », « 2011 Remaster ». Elle ne confond pas les versions : un remix, un dub ou une version live n'est pas l'original. Les correspondances peu sûres sont signalées `? à vérifier`. Les morceaux introuvables sont listés dans `NOM — manquants.txt`, à côté de la liste, et rejoignent la liste d'achats (voir plus bas). Réimporter une playlist remplace la liste du même nom.
 
 **Ce qui est gardé** : seulement l'identifiant de l'appli et un jeton de renouvellement, dans `%LOCALAPPDATA%\platine\spotify.txt`. Garde ce fichier pour toi. `platine spotify logout` l'efface, et tu peux aussi retirer l'accès dans ton compte Spotify (*Gérer les applis*). Les applis en accès « Personal » sont limitées à 5 utilisateurs et à un quota de requêtes ; si le quota est épuisé, Platine le dit et n'insiste pas.
+
+### Liste d'achats et import automatique
+
+Les morceaux de tes playlists Spotify importées qui manquent dans ta bibliothèque forment ta **liste d'achats**. Elle se met à jour à chaque `spotify import` ou `spotify sync`. Chaque morceau a deux liens de recherche, **Bandcamp** et **Beatport**, avec l'artiste et le titre principal (sans « feat. » ni « Remaster »). Platine ne télécharge rien lui-même : tu achètes sur la boutique avec ton compte.
+
+La liste est dans l'onglet **ACHATS** de la fenêtre. Elle est aussi écrite en page web dans ton dossier de musique, `liste-achats.html` (par exemple `D:\mix\liste-achats.html`), à ouvrir dans n'importe quel navigateur.
+
+**Import automatique** : tant que Platine est ouverte, elle surveille ton dossier **Téléchargements**. Quand un téléchargement est terminé (taille stable), Platine :
+- **range une archive Bandcamp** `Artiste - Album.zip` en décompressant ses morceaux dans `D:\mix\Artiste\Album\`. Seuls les fichiers audio sortent de l'archive, et jamais en dehors de ce dossier ;
+- **range un morceau seul** (Beatport, ou un titre Bandcamp) en le copiant dans `D:\mix\Artiste\` si son nom commence par « Artiste - », sinon dans `D:\mix\Achats\`. Les fichiers audio de moins de 1,5 Mo (messages vocaux, extraits) sont ignorés ;
+- **analyse** le tempo et la tonalité, ajoute le morceau à la bibliothèque et le **sort de la liste d'achats**. Si Spotify est connecté, il resynchronise aussi tes listes.
+
+Rien n'est effacé de Téléchargements : les morceaux sont **copiés**, l'original reste à sa place. Un fichier déjà rangé n'est pas copié une seconde fois.
+
+| | |
+|---|---|
+| `achats` | la liste, numérotée, et l'état de l'import |
+| `achats page` | écrit et ouvre `liste-achats.html` |
+| `achats retire 3` | ne plus proposer le n° 3 (il ne revient pas aux synchros suivantes) |
+| `achats maj` | sort de la liste ce qui est arrivé dans ta bibliothèque (et relit Spotify si connecté) |
+| `achats import on` / `off` / `?` | import automatique (actif par défaut ; le choix est retenu) |
+| `achats import D:\Downloads\x.zip` | range tout de suite un fichier, ou toutes les archives et morceaux d'un dossier, déjà téléchargés |
+
+La liste est gardée dans `%LOCALAPPDATA%\platine\listes\achats.txt`.
 
 ### Préparer avant la soirée
 
@@ -908,7 +932,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.16.0.vsix --force
+code --install-extension platine-dj-0.17.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 

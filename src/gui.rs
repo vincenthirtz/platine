@@ -231,6 +231,10 @@ struct Snap {
     next_up: Option<String>,
     /// Pilote automatique : style, animations, le suivant prévu, la transition (genre, mesures, attente), le journal.
     pilot: Option<PilotSnap>,
+    /// Liste d'achats (à acheter seulement), dossier surveillé par l'import automatique, derniers rangements.
+    achats: Vec<crate::achats::Wanted>,
+    inbox: Option<PathBuf>,
+    imported: Vec<String>,
     set: Settings,
 }
 
@@ -331,6 +335,7 @@ enum Tab {
     Pilot,
     Queue,
     Spotify,
+    Achats,
     Requests,
     Sampler,
     Fx,
@@ -380,6 +385,7 @@ impl Tab {
             Tab::Pilot => "pilote",
             Tab::Queue => "file",
             Tab::Spotify => "spotify",
+            Tab::Achats => "achats",
             Tab::Requests => "demandes",
             Tab::Sampler => "sampler",
             Tab::Fx => "effets",
@@ -390,6 +396,7 @@ impl Tab {
             "file" => Tab::Queue,
             "pilote" => Tab::Pilot,
             "spotify" => Tab::Spotify,
+            "achats" => Tab::Achats,
             "demandes" => Tab::Requests,
             "sampler" => Tab::Sampler,
             "effets" => Tab::Fx,
@@ -752,6 +759,9 @@ impl Gui {
                 }),
                 log: p.log.iter().cloned().collect(),
             }),
+            achats: c.achats.wanted().into_iter().cloned().collect(),
+            inbox: c.inbox_dir.clone(),
+            imported: c.imported.iter().rev().cloned().collect(),
             screen: c.screen,
             now_playing: c.mix_target(&shared).map(|(d, _)| {
                 let name = match (&c.media[d], &c.decks[d]) {
@@ -2628,6 +2638,7 @@ impl Gui {
             Tab::Queue => self.queue_tab(ui, s, acts),
             Tab::Pilot => self.pilot_tab(ui, s, acts),
             Tab::Spotify => self.spotify_tab(ui, s, acts),
+            Tab::Achats => self.achats_tab(ui, s, acts),
             Tab::Requests => self.requests_tab(ui, s, acts),
             Tab::Sampler => self.sampler_tab(ui, s, acts),
             Tab::Fx => self.fx_tab(ui, s, acts),
@@ -2642,7 +2653,8 @@ impl Gui {
         let on = s.mfx.iter().filter(|u| u.0).count();
         let fx = if on > 0 { format!("EFFETS ({on})") } else { "EFFETS".into() };
         let queue = if s.queue_len > 0 { format!("FILE ({})", s.queue_len) } else { "FILE".into() };
-        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
+        let achats = if s.achats.is_empty() { "ACHATS".to_string() } else { format!("ACHATS ({})", s.achats.len()) };
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Achats, achats, GOLD), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
             let r = ui.add(pill(&label, self.tab == tab, color));
             if r.clicked() {
                 self.tab = tab;
@@ -3709,6 +3721,80 @@ impl Gui {
         });
     }
 
+    /// Liste d'achats : les morceaux de tes playlists Spotify absents de ta bibliothèque, à chercher
+    /// sur Bandcamp ou Beatport ; à droite, l'import automatique de ce que tu télécharges.
+    fn achats_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        ui.horizontal(|ui| {
+            self.tabs(ui, s, acts);
+            if ui.button("Ouvrir la page").on_hover_text("liste-achats.html dans ton dossier de musique : tous les liens, dans le navigateur").clicked() {
+                acts.cmd("achats page");
+            }
+            if ui.button("⟲ Mettre à jour").on_hover_text("Sort de la liste ce qui est arrivé dans ta bibliothèque (et relit tes playlists Spotify)").clicked() {
+                acts.cmd("achats maj");
+            }
+        });
+        let h = ui.available_height().max(0.0);
+        ui.horizontal_top(|ui| {
+            let w = (ui.available_width() - 300.0).max(300.0);
+            ui.allocate_ui_with_layout(Vec2::new(w, h), egui::Layout::top_down(egui::Align::Min), |ui| {
+                if s.achats.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label("Rien à acheter pour l'instant.");
+                    ui.label(
+                        RichText::new("Importe une playlist dans l'onglet SPOTIFY : les morceaux qui ne sont pas dans ta bibliothèque arrivent ici, avec un lien Bandcamp et un lien Beatport.")
+                            .small()
+                            .color(DIM),
+                    );
+                    return;
+                }
+                egui::ScrollArea::vertical().id_salt("achats").auto_shrink([false; 2]).show(ui, |ui| {
+                    for (i, it) in s.achats.iter().enumerate() {
+                        ui.horizontal(|ui| {
+                            cell(ui, 34.0, 20.0, true, RichText::new(format!("{}.", i + 1)).monospace().color(DIM));
+                            let who = format!("{}  ·  {}", it.artists.join(", "), it.sources.join(", "));
+                            let text = (w - 330.0).max(140.0);
+                            cell(ui, text * 0.62, 20.0, false, RichText::new(&it.title).color(TEXT));
+                            cell(ui, text * 0.38, 20.0, false, RichText::new(who).small().color(DIM));
+                            ui.hyperlink_to(RichText::new("Bandcamp").small().color(GREEN), it.bandcamp()).on_hover_text(format!("Chercher « {} » sur Bandcamp", it.query()));
+                            ui.hyperlink_to(RichText::new("Beatport").small().color(DECK[1]), it.beatport()).on_hover_text(format!("Chercher « {} » sur Beatport", it.query()));
+                            if ui.small_button("✕").on_hover_text("Ne plus le proposer (il ne reviendra pas aux prochaines synchros)").clicked() {
+                                acts.cmd(format!("achats retire {}", i + 1));
+                            }
+                        });
+                    }
+                });
+            });
+            ui.separator();
+            ui.vertical(|ui| {
+                ui.label(RichText::new("IMPORT AUTOMATIQUE").small().strong().color(GOLD));
+                match &s.inbox {
+                    Some(d) => {
+                        ui.label(format!("● surveille {}", d.display()));
+                        ui.label(RichText::new("Archives Bandcamp (.zip) et morceaux Beatport : copiés dans ta musique (Artiste/Album), analysés, puis sortis de la liste. L'original reste dans Téléchargements.").small().color(DIM));
+                        if ui.small_button("Couper").clicked() {
+                            acts.cmd("achats import off");
+                        }
+                    }
+                    None => {
+                        ui.label(RichText::new("coupé").color(DIM));
+                        if ui.button("Activer").on_hover_text("Surveille Téléchargements tant que Platine est ouverte").clicked() {
+                            acts.cmd("achats import on");
+                        }
+                    }
+                }
+                if !s.imported.is_empty() {
+                    ui.add_space(6.0);
+                    ui.label(RichText::new("RANGÉS CETTE SESSION").small().strong().color(DIM));
+                    for l in s.imported.iter().take(8) {
+                        ui.label(RichText::new(l).small());
+                    }
+                }
+                ui.add_space(6.0);
+                ui.label(RichText::new("Déjà téléchargés ? En console : achats import CHEMIN (un fichier ou un dossier).").small().color(DIM));
+            });
+        });
+    }
+
     fn fetch_playlists(&mut self) {
         let spot = self.spot.clone();
         spot.lock().unwrap().busy = true;
@@ -4681,7 +4767,7 @@ mod tests {
 
     #[test]
     fn onglets_et_modes_de_pads_aller_retour() {
-        for t in [Tab::Tracks, Tab::Spotify, Tab::Requests, Tab::Sampler] {
+        for t in [Tab::Tracks, Tab::Spotify, Tab::Achats, Tab::Requests, Tab::Sampler] {
             assert!(Tab::from_key(t.key()) == t);
         }
         for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx] {

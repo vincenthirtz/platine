@@ -221,7 +221,7 @@ fn random(n: usize) -> Result<Vec<u8>, String> {
     Ok(b)
 }
 
-fn enc(s: &str) -> String {
+pub(crate) fn enc(s: &str) -> String {
     let mut out = String::new();
     for b in s.bytes() {
         if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
@@ -270,7 +270,7 @@ fn agent() -> ureq::Agent {
         .into()
 }
 
-fn open_browser(url: &str) {
+pub(crate) fn open_browser(url: &str) {
     #[cfg(windows)]
     let r = std::process::Command::new("rundll32").args(["url.dll,FileProtocolHandler", url]).spawn();
     #[cfg(target_os = "macos")]
@@ -709,6 +709,10 @@ pub fn import_tracks(title: &str, tracks: &[Track], lib: &[Entry], dir: &Path) -
         std::fs::write(&missing_file, out).map_err(|e| e.to_string())?;
         Some(missing_file)
     };
+    // La liste d'achats suit : manquants à acheter, ce qui est arrivé en sort.
+    let mut achats = crate::achats::Achats::load(dir);
+    achats.merge(&p.name, &missing, &found.iter().map(|(t, _, _)| t.clone()).collect::<Vec<_>>());
+    achats.save(dir)?;
     let found = found.into_iter().map(|(t, i, sc)| (t, lib[i].path.clone(), sc)).collect();
     Ok(Imported { name, total: tracks.len(), found, missing, missing_file })
 }
