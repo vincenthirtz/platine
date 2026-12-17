@@ -200,6 +200,59 @@ pub struct TrackDeck {
     pub loading: bool,
     /// Forme d'onde pour l'interface (calculée au chargement).
     pub wave: Option<Arc<media::Wave>>,
+    /// Intro, breaks, drops, outro (calculés avec la forme d'onde, sur la grille).
+    pub parts: Option<Arc<crate::structure::Structure>>,
+}
+
+type Wav = hound::WavWriter<std::io::BufWriter<std::fs::File>>;
+
+/// Ordres pour le thread qui écrit l'enregistrement.
+pub enum RecMsg {
+    Start(Wav),
+    Stop,
+}
+
+/// Un enregistrement en cours, et ses chapitres (un par morceau entendu dans la salle).
+pub struct Recording {
+    pub file: PathBuf,
+    pub started: Instant,
+    /// (secondes depuis le début, nom du morceau, chemin).
+    pub marks: Vec<(f64, String, PathBuf)>,
+}
+
+impl Recording {
+    /// Chapitres à côté du WAV : `.cue` (standard) et `.txt` (« 0:00 Artiste - Titre », Mixcloud / YouTube).
+    fn write_chapters(&self) -> Result<(), String> {
+        let wav = self.file.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let title = self.file.file_stem().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
+        let q = |s: &str| s.replace('"', "'");
+        let mut cue = format!("PERFORMER \"Platine\"\nTITLE \"{}\"\nFILE \"{}\" WAVE\n", q(&title), q(&wav));
+        let mut txt = String::new();
+        for (i, (at, name, _)) in self.marks.iter().enumerate() {
+            let (artist, t) = crate::now::split_artist(name);
+            let frames = (at * 75.0).round() as u64; // le .cue compte en 1/75 s
+            cue.push_str(&format!("  TRACK {:02} AUDIO\n    TITLE \"{}\"\n", i + 1, q(t)));
+            if let Some(a) = artist {
+                cue.push_str(&format!("    PERFORMER \"{}\"\n", q(a)));
+            }
+            cue.push_str(&format!("    INDEX 01 {:02}:{:02}:{:02}\n", frames / 75 / 60, frames / 75 % 60, frames % 75));
+            let s = *at as u64;
+            let stamp = if s >= 3600 { format!("{}:{:02}:{:02}", s / 3600, s / 60 % 60, s % 60) } else { format!("{}:{:02}", s / 60, s % 60) };
+            txt.push_str(&format!("{stamp} {name}\n"));
+        }
+        std::fs::write(self.file.with_extension("cue"), cue).map_err(|e| e.to_string())?;
+        std::fs::write(self.file.with_extension("txt"), txt).map_err(|e| e.to_string())
+    }
+}
+
+/// Dossier par défaut des enregistrements : « Musique\Platine », sinon le dossier de Platine.
+fn rec_dir() -> PathBuf {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(|h| PathBuf::from(h).join("Music"))
+        .filter(|m| m.is_dir())
+        .map(|m| m.join("Platine"))
+        .unwrap_or_else(|| media::data_dir().join("enregistrements"))
 }
 
 /// Changement de console prévu par une transition (l'affichage suit le moteur).
@@ -269,7 +322,7 @@ fn wants_button(a: &lang::MapAction) -> bool {
     use lang::MapAction as A;
     matches!(
         a,
-        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Slip(_) | A::Pad(_) | A::Spinback(_) | A::Fx(..)
+        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Slip(_) | A::Pad(_) | A::Sample(..) | A::Spinback(_) | A::Fx(..)
     )
 }
 
@@ -278,6 +331,17 @@ fn describe_action(a: &lang::MapAction) -> String {
     let act = line.trim_start_matches("map cc 0 ").to_string();
     let kind = if wants_button(a) { "bouton" } else if matches!(a, lang::MapAction::Jog(_)) { "jog (tourne-le)" } else { "potard / fader" };
     format!("{act}  [{kind}]")
+}
+
+/// « 4 mesures », « 1 mesure », ou en temps sous la mesure.
+pub fn bars_label(bars: f32) -> String {
+    if bars < 0.99 {
+        beats_label(bars * 4.0)
+    } else if (bars - 1.0).abs() < 0.01 {
+        "1 mesure".into()
+    } else {
+        format!("{} mesures", bars.round() as u32)
+    }
 }
 
 /// Longueur en temps lisible : « 1/4 », « 1 temps », « 8 temps ».
@@ -322,6 +386,29 @@ fn beats_arg(s: &str) -> Option<f32> {
         None => s.replace(',', ".").parse().ok()?,
     };
     (1.0 / 32.0..=64.0).contains(&v).then_some(v)
+}
+
+/// Automix : faut-il lancer la transition maintenant, et sur combien de mesures ?
+/// Avec une outro repérée (8 mesures ou plus) : à son début. Sinon : pour finir 8 temps avant la fin.
+/// La transition ne dure pas plus que l'intro du suivant, quand il en a une d'au moins 8 mesures.
+fn automix_plan(m: &TrackDeck, secs: f64, mix_bars: f32, next: Option<&crate::structure::Structure>) -> Option<(f32, String)> {
+    let beat_now = m.meta.beat_at(secs);
+    let left = (m.secs - secs) * m.meta.bpm / 60.0; // temps qu'il reste au morceau
+    let mut bars = mix_bars;
+    let mut why = String::new();
+    if let Some(n) = next.map(|s| s.intro_bars()).filter(|b| *b >= 8 && (*b as f32) < mix_bars) {
+        bars = n as f32;
+        why = format!(", calée sur l'intro de {n} mesures du suivant");
+    }
+    let outro = m.parts.as_ref().and_then(|s| s.outro()).filter(|o| o.bars >= 8);
+    let at_outro = outro.is_some_and(|o| (-8.0..=6.0).contains(&(o.bar as f64 * 4.0 - beat_now)));
+    let at_end = left <= bars as f64 * 4.0 + 12.0;
+    if !at_outro && !at_end {
+        return None;
+    }
+    let bars = bars.min(((left - 12.0) / 4.0).floor().max(1.0) as f32);
+    let when = if at_outro { "début de l'outro" } else { "fin du morceau" };
+    Some((bars, format!("{when} → transition sur {bars} mesures{why}")))
 }
 
 /// Temps « m:ss ».
@@ -372,6 +459,12 @@ pub struct Control {
     /// Automix : actif (avec une liste ou les suggestions), longueur des transitions en mesures.
     pub automix: Option<Option<String>>,
     pub mix_bars: f32,
+    /// Enregistreur (thread qui écrit le WAV) et enregistrement en cours.
+    rec_tx: Option<Sender<RecMsg>>,
+    pub rec: Option<Recording>,
+    /// Page « en ce moment » (OBS, écran) et ce qu'elle affiche.
+    pub now: Option<crate::now::Server>,
+    now_state: crate::now::State,
     pub music_root: Option<PathBuf>,
     pub scanning: bool,
     /// Derniers résultats de `find` (pour `load b 3`).
@@ -480,6 +573,10 @@ impl Control {
             planned: Vec::new(),
             automix: None,
             mix_bars: 16.0,
+            rec_tx: None,
+            rec: None,
+            now: None,
+            now_state: Default::default(),
             music_root: None,
             scanning: false,
             found: Vec::new(),
@@ -595,7 +692,9 @@ impl Control {
     pub fn tick(&mut self, shared: &Shared, dt: f32) {
         self.mix_tick(shared);
         self.automix_tick(shared);
+        self.now_tick(shared);
         const HEARD: f32 = 30.0;
+        let mut logged = Vec::new();
         for d in 0..DECKS {
             let Some(m) = self.media[d].as_ref().filter(|m| !m.loading) else { continue };
             if self.logged[d] || !shared.deck(d).playing || !self.audible(d, shared) {
@@ -604,11 +703,15 @@ impl Control {
             self.heard[d] += dt;
             if self.heard[d] >= HEARD {
                 self.logged[d] = true;
+                logged.push(d);
                 let p = crate::session::Played { at: crate::session::clock_now(), deck: d, path: m.path.clone(), name: m.name.clone(), bpm: m.meta.bpm, key: m.meta.key.clone() };
                 if let Err(e) = self.tracklist.push(p) {
                     say(format!("  ! historique : {e}"));
                 }
             }
+        }
+        for d in logged {
+            self.rec_mark(d, self.heard[d]);
         }
     }
 
@@ -952,7 +1055,7 @@ impl Control {
         self.heard[deck] = 0.0;
         self.logged[deck] = false;
         let placeholder = media::Meta { bpm: 120.0, ..Default::default() };
-        self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true, wave: None });
+        self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true, wave: None, parts: None });
         let dl = deck_letter(deck);
         say(format!("  ⏳ {dl} : chargement de « {name} » (décodage et analyse du tempo)…"));
         let me = self.me.clone();
@@ -961,7 +1064,8 @@ impl Control {
             let t0 = Instant::now();
             let res = media::open(&path).map(|(audio, meta, fresh)| {
                 let wave = media::wave(&audio);
-                (audio, meta, fresh, wave)
+                let parts = crate::structure::analyse(&wave, &meta, audio.secs());
+                (audio, meta, fresh, wave, parts)
             });
             let Some(ctl) = me.upgrade() else { return };
             let mut c = ctl.lock().unwrap();
@@ -970,7 +1074,7 @@ impl Control {
                 return;
             }
             match res {
-                Ok((audio, meta, fresh, wave)) => {
+                Ok((audio, meta, fresh, wave, parts)) => {
                     let secs = audio.secs();
                     let mut p = Player::new(Arc::new(audio), meta.bpm, meta.first_beat, meta.cue);
                     p.keylock = c.keylock[deck];
@@ -996,6 +1100,7 @@ impl Control {
                         m.secs = secs;
                         m.loading = false;
                         m.wave = Some(Arc::new(wave));
+                        m.parts = Some(Arc::new(parts));
                     }
                     c.last_deck = deck;
                 }
@@ -1069,9 +1174,7 @@ impl Control {
             self.set_music(p, true);
             return;
         }
-        let remembered = std::fs::read_to_string(media::data_dir().join("musique.txt")).ok().map(|s| PathBuf::from(s.trim()));
-        let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join("Music"));
-        if let Some(p) = remembered.into_iter().chain(home).find(|p| p.is_dir()) {
+        if let Some(p) = crate::library::default_root() {
             self.set_music(&p, false);
         }
     }
@@ -1416,6 +1519,43 @@ impl Control {
         }
     }
 
+    /// `struct D` : intro, breaks, drops, outro, et où en est la lecture.
+    pub fn show_structure(&self, d: usize, shared: &Shared) {
+        let Some(m) = self.track(d) else { return };
+        let Some(s) = &m.parts else {
+            say(format!("  {} : structure pas encore calculée", deck_letter(d)));
+            return;
+        };
+        let now = crate::structure::bar_at(&m.meta, shared.deck(d).secs);
+        let here = s.at(now).map(|(x, left)| format!(" — ici : {} (encore {} mes.)", x.part.label(), left.ceil())).unwrap_or_default();
+        say(format!("  {} : {}{here}", deck_letter(d), s.summary()));
+    }
+
+    /// `jump D drop` : saute au début de la prochaine section de ce type, à la même place dans la mesure.
+    pub fn jump_to(&mut self, d: usize, what: &str, shared: &Shared) {
+        use crate::structure::Part;
+        let Some(m) = self.track(d) else { return };
+        let Some(s) = m.parts.clone() else {
+            say(format!("  {} : structure pas encore calculée", deck_letter(d)));
+            return;
+        };
+        let now = crate::structure::bar_at(&m.meta, shared.deck(d).secs);
+        let want: &[Part] = match what {
+            "break" => &[Part::Break],
+            "outro" => &[Part::Outro],
+            // Un morceau sans break n'a pas de « drop » : le corps en tient lieu.
+            _ => &[Part::Drop, Part::Main],
+        };
+        match s.sections.iter().find(|x| want.contains(&x.part) && x.bar as f64 > now.floor()) {
+            Some(x) => {
+                let beats = (x.bar as f64 - now.floor()) * 4.0;
+                say(format!("  {} : → {} (mesure {}, {} mesures plus loin)", deck_letter(d), x.part.label(), x.bar + 1, x.bar as f64 - now.floor()));
+                self.jump(d, beats as f32, shared);
+            }
+            None => say(format!("  {} : pas de {what} plus loin ({})", deck_letter(d), s.summary())),
+        }
+    }
+
     /// Boucle active ÷2 (k = 0.5) ou ×2 (k = 2) ; sans boucle, en pose une de `loop_size`.
     pub fn scale_loop(&mut self, d: usize, k: f32, shared: &Shared) {
         if self.track(d).is_none() {
@@ -1656,13 +1796,10 @@ impl Control {
         if v.looping {
             return;
         }
-        let bpm = (shared.bpm() as f64).max(1.0);
-        let beat = 60.0 / bpm;
-        // Que la transition finisse 8 temps avant la fin (plus une mesure pour l'attendre).
-        let need = (self.mix_bars as f64 * 4.0 + 8.0 + 4.0) * beat;
-        if m.secs - v.secs <= need {
-            let bars = self.mix_bars.min(((m.secs - v.secs) / beat / 4.0 - 3.0).max(1.0) as f32);
-            self.mix(cur, next, bars, shared);
+        if let Some((bars, why)) = automix_plan(m, v.secs, self.mix_bars, self.media[next].as_ref().and_then(|n| n.parts.as_deref()))
+            && self.mix(cur, next, bars, shared)
+        {
+            say(format!("  automix : {why}"));
         }
     }
 
@@ -1689,6 +1826,167 @@ impl Control {
         }
     }
 
+    // ─── Enregistrer et diffuser ────────────────────────────────────────────
+
+    /// `rec on [fichier.wav]` : enregistre ce qui sort, avec les chapitres (.cue, .txt) à côté.
+    pub fn rec_start(&mut self, file: Option<PathBuf>, shared: &Shared) -> Result<(), String> {
+        if let Some(r) = &self.rec {
+            return Err(format!("déjà en train d'enregistrer : {}", r.file.display()));
+        }
+        let Some(tx) = self.rec_tx.clone() else { return Err("enregistreur indisponible".into()) };
+        let file = file.unwrap_or_else(|| {
+            let (y, mo, d, h, mi, _) = crate::session::local_now();
+            rec_dir().join(format!("Set {y:04}-{mo:02}-{d:02} {h:02}h{mi:02}.wav"))
+        });
+        if let Some(dir) = file.parent().filter(|d| !d.as_os_str().is_empty()) {
+            std::fs::create_dir_all(dir).map_err(|e| format!("dossier {} : {e}", dir.display()))?;
+        }
+        let sr = shared.sr.load(Ordering::Relaxed).max(8000);
+        let spec = hound::WavSpec { channels: 2, sample_rate: sr, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let w = hound::WavWriter::create(&file, spec).map_err(|e| format!("enregistrement impossible : {e}"))?;
+        let _ = tx.send(RecMsg::Start(w));
+        shared.recording.store(true, Ordering::Relaxed);
+        // Le morceau qui joue déjà ouvre le premier chapitre.
+        let marks = self.mix_target(shared).and_then(|(d, _)| self.media[d].as_ref()).map(|m| (0.0, m.name.clone(), m.path.clone())).into_iter().collect();
+        let r = Recording { file, started: Instant::now(), marks };
+        let _ = r.write_chapters();
+        say(format!("  ● enregistrement : {} (chapitres .cue et .txt à côté) — `rec off` pour arrêter", r.file.display()));
+        self.rec = Some(r);
+        Ok(())
+    }
+
+    pub fn rec_stop(&mut self, shared: &Shared) {
+        let Some(r) = self.rec.take() else {
+            say("  pas d'enregistrement en cours (`rec on`)");
+            return;
+        };
+        shared.recording.store(false, Ordering::Relaxed);
+        if let Some(tx) = &self.rec_tx {
+            let _ = tx.send(RecMsg::Stop);
+        }
+        let _ = r.write_chapters();
+        say(format!("  ■ enregistrement arrêté : {} ({}, {} chapitre(s))", r.file.display(), clock(r.started.elapsed().as_secs_f64()), r.marks.len()));
+    }
+
+    pub fn rec_status(&self) {
+        match &self.rec {
+            Some(r) => say(format!("  ● enregistre depuis {} : {} — {} chapitre(s)", clock(r.started.elapsed().as_secs_f64()), r.file.display(), r.marks.len())),
+            None => say(format!("  pas d'enregistrement — `rec on` (dans {}) ou `rec on fichier.wav`", rec_dir().display())),
+        }
+    }
+
+    /// Un morceau vient d'être entendu 30 s : chapitre au moment où il a commencé à s'entendre.
+    fn rec_mark(&mut self, d: usize, heard: f32) {
+        let Some(r) = self.rec.as_mut() else { return };
+        let Some(m) = self.media[d].as_ref() else { return };
+        if r.marks.iter().any(|(_, _, p)| *p == m.path) {
+            return;
+        }
+        let last = r.marks.last().map_or(0.0, |x| x.0 + 1.0);
+        let at = (r.started.elapsed().as_secs_f64() - heard as f64).max(last);
+        r.marks.push((at, m.name.clone(), m.path.clone()));
+        if let Err(e) = r.write_chapters() {
+            say(format!("  ! chapitres : {e}"));
+        }
+    }
+
+    /// `now on` : page « en ce moment » (et le fichier en-cours.txt) ; `now lan` : visible du réseau local.
+    pub fn now_start(&mut self, lan: bool, port: u16) {
+        self.now = None; // ferme l'ancienne
+        match crate::now::Server::start(lan, port) {
+            Ok(s) => {
+                let url = s.url();
+                s.set(&self.now_state);
+                self.now = Some(s);
+                let file = media::data_dir().join("en-cours.txt");
+                let _ = std::fs::write(&file, self.now_state.line());
+                say(format!("  ◉ en ce moment : {url} (OBS : source navigateur, fond transparent) · {url}?ecran (écran de la salle)"));
+                say(format!("    source texte d'OBS : {}", file.display()));
+                if lan {
+                    say("    visible de tout le réseau local (lecture seule) — `now on` pour revenir à ce PC seul");
+                }
+            }
+            Err(e) => say(format!("  ✗ now : {e}")),
+        }
+    }
+
+    /// Met à jour la page quand le morceau qu'on entend change.
+    fn now_tick(&mut self, shared: &Shared) {
+        if self.now.is_none() {
+            return;
+        }
+        let cur = self.mix_target(shared).and_then(|(d, _)| self.media[d].as_ref().filter(|m| !m.loading).map(|m| (m.name.clone(), shared.deck(d).bpm, m.meta.key.clone())));
+        let (name, bpm, key) = cur.unwrap_or_default();
+        let history: Vec<String> = self.tracklist.played.iter().rev().map(|p| p.name.clone()).filter(|n| *n != name).take(5).collect();
+        let st = crate::now::State { name, bpm: (bpm * 10.0).round() / 10.0, key: key.filter(|k| k != "?"), history };
+        if st != self.now_state {
+            if st.name != self.now_state.name {
+                let _ = std::fs::write(media::data_dir().join("en-cours.txt"), st.line());
+            }
+            if let Some(s) = &self.now {
+                s.set(&st);
+            }
+            self.now_state = st;
+        }
+    }
+
+    // ─── Spotify (titres seulement, en arrière-plan : le réseau ne bloque jamais l'interface) ───
+
+    pub fn spotify_playlists(&self) {
+        say("  Spotify : lecture de tes playlists…");
+        thread::spawn(|| match crate::spotify::Session::open().and_then(|mut s| s.playlists()) {
+            Ok(pls) => {
+                for (i, p) in pls.iter().enumerate() {
+                    say(format!("  {:>3}. {}  ({} morceaux)", i + 1, p.name, p.count));
+                }
+                say("  `spotify import 3` (ou un nom) en fait une liste Platine, associée à tes fichiers");
+            }
+            Err(e) => say(format!("  ✗ {e}")),
+        });
+    }
+
+    pub fn spotify_import(&self, which: &str) {
+        if self.library.is_empty() {
+            say("  bibliothèque vide : choisis d'abord ton dossier (`music D:\\Musique`)");
+            return;
+        }
+        let (lib, which, me) = (self.library.clone(), which.to_string(), self.me.clone());
+        say(format!("  Spotify : import de « {which} »…"));
+        thread::spawn(move || {
+            match crate::spotify::Session::open().and_then(|mut s| crate::spotify::import(&mut s, &which, &lib, &crate::library::Crate::dir())) {
+                Ok(r) => {
+                    for l in r.report() {
+                        say(format!("  {l}"));
+                    }
+                    if let Some(c) = me.upgrade() {
+                        c.lock().unwrap().reload_crates();
+                    }
+                }
+                Err(e) => say(format!("  ✗ {e}")),
+            }
+        });
+    }
+
+    pub fn spotify_export(&self) {
+        let played: Vec<(String, String)> = self.tracklist.played.iter().map(|p| crate::spotify::name_and_folder(&p.path, &p.name)).collect();
+        if played.is_empty() {
+            say("  rien de joué ce soir pour l'instant (un morceau compte après 30 s dans la salle)");
+            return;
+        }
+        let stamp = self.tracklist.file.as_ref().and_then(|f| f.file_stem()).map(|s| s.to_string_lossy().into_owned());
+        let title = format!("Platine — {}", stamp.unwrap_or_else(crate::session::clock_now));
+        say(format!("  Spotify : recherche de {} morceau(x)…", played.len()));
+        thread::spawn(move || match crate::spotify::Session::open().and_then(|mut s| crate::spotify::export(&mut s, &played, &title)) {
+            Ok(r) => {
+                say(format!("  ✓ playlist privée « {title} » : {} morceau(x) — {}", r.added, r.url));
+                for m in &r.missing {
+                    say(format!("    ✗ pas trouvé : {m}"));
+                }
+            }
+            Err(e) => say(format!("  ✗ {e}")),
+        });
+    }
+
     // ─── Pads et effets rythmiques ──────────────────────────────────────────
 
     /// Charge les sons de tous les pads (en arrière-plan) et les envoie au moteur.
@@ -1702,6 +2000,7 @@ impl Control {
         let list: Vec<(usize, Option<crate::pads::Source>)> = which.into_iter().map(|n| (n, self.pads[n].clone())).collect();
         thread::spawn(move || {
             for (n, src) in list {
+                let bars = src.as_ref().map_or(0.0, crate::pads::Source::bars);
                 let audio = match src.map(|s| (s.label(), s.render(sr))) {
                     Some((_, Ok(a))) => Some(Arc::new(a)),
                     Some((label, Err(e))) => {
@@ -1710,7 +2009,7 @@ impl Control {
                     }
                     None => None,
                 };
-                let _ = tx.send(Cmd::PadLoad { n, audio });
+                let _ = tx.send(Cmd::PadLoad { n, audio, bars });
             }
         });
     }
@@ -1736,6 +2035,13 @@ impl Control {
                     return;
                 }
             },
+            Some(crate::pads::Source::Loop { path, bars }) => match std::fs::canonicalize(&path) {
+                Ok(path) if media::is_media(&path) => Some(crate::pads::Source::Loop { path, bars }),
+                _ => {
+                    say(format!("  ✗ fichier audio introuvable : {}", path.display()));
+                    return;
+                }
+            },
             s => s,
         };
         say(match &src {
@@ -1745,6 +2051,60 @@ impl Control {
         *slot = src;
         crate::pads::save(&self.pads);
         self.render_pads(vec![n - 1]);
+    }
+
+    /// `sample 5 4` : enregistre les 4 prochaines mesures du master dans le pad 5 (boucle calée).
+    pub fn sample(&mut self, n: usize, bars: f32, shared: &Shared) {
+        if !(1..=crate::pads::PADS).contains(&n) {
+            say("  sample N [mesures] : pad 1 à 8");
+            return;
+        }
+        if !shared.running.load(Ordering::Relaxed) {
+            say("  sample : rien ne joue — le sampler enregistre ce qui sort, à partir de la prochaine mesure");
+            return;
+        }
+        let bars = bars.clamp(0.25, 16.0);
+        // Place réservée ici : le thread audio n'alloue jamais (marge pour un tempo qui ralentit).
+        let secs = bars as f64 * 240.0 / (shared.bpm() as f64).max(20.0);
+        let buf = Vec::with_capacity(((secs * 1.25 + 0.5) * self.sr as f64) as usize * 2);
+        let _ = self.tx.send(Cmd::Capture { pad: n - 1, bars, buf });
+        let start = shared.pos_now().floor() as i64 + 2;
+        say(format!("  ● pad {n} : j'enregistre {} à partir de la mesure {start}…", bars_label(bars)));
+    }
+
+    /// Fin d'une capture : WAV gardé dans le dossier de Platine, pad en boucle, prêt à lancer.
+    pub fn captured(&mut self, pad: usize, bars: f32, buf: Vec<f32>, sr: f32) {
+        let n = pad + 1;
+        if buf.len() < 2 * (sr as usize / 20) {
+            say(format!("  ✗ pad {n} : capture trop courte (le master s'est arrêté ?)"));
+            return;
+        }
+        let path = media::data_dir().join("pads").join(format!("sample {n}.wav"));
+        let write = || -> Result<(), String> {
+            std::fs::create_dir_all(path.parent().unwrap_or(Path::new("."))).map_err(|e| e.to_string())?;
+            let spec = hound::WavSpec { channels: 2, sample_rate: sr as u32, bits_per_sample: 32, sample_format: hound::SampleFormat::Float };
+            let mut w = hound::WavWriter::create(&path, spec).map_err(|e| e.to_string())?;
+            for x in &buf {
+                w.write_sample(*x).map_err(|e| e.to_string())?;
+            }
+            w.finalize().map_err(|e| e.to_string())
+        };
+        // Les boucles d'une mesure ou plus restent des boucles ; moins, un coup unique (un « stab »).
+        let loop_bars = (bars >= 1.0).then(|| bars.round() as u32);
+        match write() {
+            Ok(()) => {
+                self.pads[pad] = Some(match loop_bars {
+                    Some(b) => crate::pads::Source::Loop { path: path.clone(), bars: b },
+                    None => crate::pads::Source::File(path.clone()),
+                });
+                crate::pads::save(&self.pads);
+            }
+            Err(e) => say(format!("  ⚠ pad {n} : pas gardé sur le disque ({e}), mais jouable ce soir")),
+        }
+        let audio = Arc::new(media::Audio { data: buf, sr });
+        let _ = self.tx.send(Cmd::PadLoad { n: pad, audio: Some(audio), bars: loop_bars.map_or(0.0, |b| b as f32) });
+        let how = if loop_bars.is_some() { "boucle calée sur le tempo : `pad N` (ou Ctrl+F) la lance et l'arrête" } else { "coup unique" };
+        say(format!("  ✓ pad {n} : {} enregistrée{} — {how}", bars_label(bars), if bars > 1.0 { "s" } else { "" }));
     }
 
     pub fn show_pads(&self) {
@@ -1850,6 +2210,9 @@ impl Control {
         m.meta.first_beat = first_beat.max(0.0);
         m.meta.manual = true;
         media::save_meta(&m.path, &m.meta);
+        if let Some(w) = &m.wave {
+            m.parts = Some(Arc::new(crate::structure::analyse(w, &m.meta, m.secs)));
+        }
         let _ = self.tx.send(Cmd::Deck { deck: d, op: DeckOp::Grid { bpm: m.meta.bpm, first_beat: m.meta.first_beat } });
         say(format!("  {} : grille {:.2} bpm, 1er temps à {:.3} s", deck_letter(d), m.meta.bpm, m.meta.first_beat));
     }
@@ -2196,6 +2559,7 @@ impl Control {
                 A::Roll(d, b) => self.roll(d, b, shared),
                 A::Slip(d) => self.set_slip(d, None),
                 A::Pad(n) => self.pad(n as usize),
+                A::Sample(n, b) => self.sample(n as usize, b as f32, shared),
                 A::Spinback(d) => self.spinback(d, 1.0, shared),
                 A::Fx(d, k) => {
                     let k = if self.fx[d].0 == k { 0 } else { k };
@@ -2343,6 +2707,8 @@ Morceaux
   loop D /2 | loop D x2    boucle active divisée / doublée (sans boucle : règle la taille)
   loop D move 4            décale la boucle de 4 temps (-4 : en arrière)
   jump D 16 | jump D -16   saut de 16 temps en avant / en arrière (jump D | jump D - : taille réglée)
+  jump D drop|break|outro  saute à la prochaine section, à la même place dans la mesure (reste en phase)
+  struct D                 structure du morceau : intro, breaks, drops, outro (mesures)
   loopsize 8 | jumpsize 32 tailles par défaut de la boucle et du saut (Alt+L, Alt+↑/↓)
   echo D [on|off|0.5]      écho calé sur le tempo, après le fader (la traîne continue quand on coupe)
   echo D time 3/4          retard de l'écho en temps (1/4, 1/2, 3/4, 1…)
@@ -2353,6 +2719,8 @@ Morceaux
   spinback D [1]           le disque lancé en arrière jusqu'à l'arrêt (Alt+W)
   pad 1 | pads | padvol 0.8  déclenche un pad (Ctrl+F1…F8) | liste | volume
   pad 3 jingle.wav         met un son sur le pad 3 (airhorn, sirene : sons fournis) | pad 3 off
+  sample 5 [4]             sampler : enregistre les 4 prochaines mesures du master dans le pad 5, rejouées en boucle calée (Ctrl+Maj+F5)
+  pad 3 loop 4 boucle.wav  met une boucle de 4 mesures sur le pad 3, jouée calée sur le tempo
   mix a b [16] | mix b     transition de A vers B sur 16 mesures : B part calé, crossfader en fondu, basses échangées à mi-chemin, A s'arrête
   mix cancel | mixbars 8   arrête la transition | longueur par défaut
   automix [on|off|liste]   enchaîne seul (suggestions, ou une liste) pendant que tu fais une pause
@@ -2368,6 +2736,10 @@ Morceaux
   suggest                  ce qui se mixe le mieux après le morceau qui joue (tempo, tonalité, pas encore joué)
   list | list NOM          listes de morceaux | contenu d'une liste (numéroté pour `load b 3`)
   list add NOM [D|N]       ajoute le morceau du deck D (ou le n° N de find / suggest) | list del NOM N
+  spotify | spotify import N  tes playlists Spotify | en faire une liste Platine (connexion : `platine spotify login`)
+  spotify export           la tracklist de ce soir → playlist Spotify privée
+  rec on [fichier.wav] | rec off  enregistre ce qui sort (Musique\\Platine par défaut), chapitres .cue et .txt à côté | rec : état
+  now on | now lan | now off  page « en ce moment » pour OBS ou un écran (lan : visible du réseau local), et en-cours.txt
   restore | restore no      après un plantage : reprend morceaux (à leur place, en pause), console et effets | oublie
   seek D 1:30              va à 1 min 30
   grid D bpm 127.5         corrige la grille | grid D here (1er temps ici) | grid D +10 (ms) | x2 | /2
@@ -2510,6 +2882,7 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
             let b = c.jump_size;
             c.jump(d, -b, shared);
         }
+        ["jump", _, w @ ("drop" | "break" | "outro" | "corps" | "main")] => c.jump_to(d, w, shared),
         ["jump", _, n] => match num(n) {
             Some(b) => c.jump(d, b, shared),
             None => usage("jump D [16] | jump D - | jump D -16"),
@@ -2551,6 +2924,7 @@ fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> bool {
             }
             None => usage("fx D gate 1/8 | fx D flanger 8 | fx D 0.6 | fx D off"),
         },
+        ["struct" | "structure", _] => c.show_structure(d, shared),
         ["spinback" | "spin", _] => c.spinback(d, 1.0, shared),
         ["spinback" | "spin", _, n] => match beats_arg(n) {
             Some(b) => c.spinback(d, b, shared),
@@ -2766,6 +3140,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             _ => say("  usage : mixbars 16 (de 1 à 64)"),
         },
         ["pads"] => c.show_pads(),
+        ["sample" | "sampler", n, rest @ ..] if rest.len() <= 1 => match (n.parse::<usize>(), rest.first().map_or(Some(4.0), |b| beats_arg(b))) {
+            (Ok(n), Some(bars)) => c.sample(n, bars, shared),
+            _ => say("  usage : sample N [4] (pad 1 à 8, mesures : 1, 2, 4, 8, 1/2…)"),
+        },
         ["pad", n] => match n.parse::<usize>() {
             Ok(n @ 1..=8) => c.pad(n),
             _ => say("  usage : pad 1 … 8"),
@@ -2791,6 +3169,28 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(if c.quantize { "  quantize actif : cues et hot cues posés sur le temps le plus proche" } else { "  quantize coupé : cues posés à l'endroit exact" });
         }
         ["suggest" | "propose"] => c.suggest(shared),
+        ["rec"] => c.rec_status(),
+        ["rec", "on" | "start", file @ ..] => {
+            let file = (!file.is_empty()).then(|| PathBuf::from(file.join(" ")));
+            if let Err(e) = c.rec_start(file, shared) {
+                say(format!("  ✗ {e}"));
+            }
+        }
+        ["rec", "off" | "stop"] => c.rec_stop(shared),
+        ["now"] | ["now", "on"] => c.now_start(false, crate::now::PORT),
+        ["now", "lan"] => c.now_start(true, crate::now::PORT),
+        ["now", "on", p] => match p.parse::<u16>() {
+            Ok(p) if p >= 1024 => c.now_start(false, p),
+            _ => say("  usage : now on [port ≥ 1024]"),
+        },
+        ["now", "off"] => {
+            c.now = None;
+            say("  page « en ce moment » fermée");
+        }
+        ["spotify"] => c.spotify_playlists(),
+        ["spotify", "import", which @ ..] if !which.is_empty() => c.spotify_import(&which.join(" ")),
+        ["spotify", "export"] => c.spotify_export(),
+        ["spotify", ..] => say("  usage : spotify | spotify import N | spotify export (connexion : `platine spotify login <client-id>` dans un terminal)"),
         ["list" | "liste"] => c.show_crates(None, shared),
         ["list" | "liste", "add" | "ajoute", name, what @ ..] => match list_target(&c, what, shared) {
             Some(p) => c.crate_add(name, &p),
@@ -3002,10 +3402,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 78] = [
+            const CMDS: [&str; 83] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -3037,9 +3437,16 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     let (note_tx, note_rx) = mpsc::sync_channel::<Notice>(64);
     // Les anciens sets sont libérés ici, hors du thread audio.
     thread::spawn(move || for _old in trash_rx {});
+    // Les notices ont besoin de la console (créée plus bas) pour les captures du sampler.
+    let console: Arc<std::sync::OnceLock<Weak<Mutex<Control>>>> = Arc::default();
+    let console2 = console.clone();
     thread::spawn(move || {
         for n in note_rx {
             match n {
+                Notice::Captured { pad, bars, buf, sr } => match console2.get().and_then(Weak::upgrade) {
+                    Some(c) => c.lock().unwrap().captured(pad, bars, buf, sr),
+                    None => say("  ✗ sampler : console indisponible"),
+                },
                 Notice::Applied { deck, bar } => {
                     let tag = if deck > 0 { format!(" (deck {})", deck_letter(deck)) } else { String::new() };
                     say(format!("  ▶ mesure {} : nouveau code en lecture{tag}", bar + 1))
@@ -3092,23 +3499,17 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         tap_cons = Some(tap_c);
     }
 
-    // Enregistrement : le thread audio pousse dans un tampon circulaire sans verrou,
-    // un autre thread écrit le fichier.
+    // Enregistrement : pendant `rec on` (ou --rec), le thread audio pousse dans un tampon
+    // circulaire sans verrou ; un autre thread écrit le fichier.
     let stop = Arc::new(AtomicBool::new(false));
-    let mut rec_thread = None;
-    let producer = match &opts.rec {
-        Some(out) => {
-            let (prod, cons) = rtrb::RingBuffer::<f32>::new(sr as usize * 2 * 4);
-            let spec = hound::WavSpec { channels: 2, sample_rate: sr as u32, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
-            let writer = hound::WavWriter::create(out, spec).map_err(|e| format!("enregistrement impossible : {e}"))?;
-            let stop = stop.clone();
-            rec_thread = Some(thread::spawn(move || record(cons, writer, stop)));
-            Some(prod)
-        }
-        None => None,
+    let (prod, cons) = rtrb::RingBuffer::<f32>::new(sr as usize * 2 * 4);
+    let (rec_tx, rec_rx) = mpsc::channel::<RecMsg>();
+    let rec_thread = {
+        let stop = stop.clone();
+        Some(thread::spawn(move || recorder(cons, rec_rx, stop)))
     };
 
-    let core = Arc::new(Mutex::new(AudioCore { engine, rx: cmd_rx, rec: producer, buf: vec![0f32; 1024] }));
+    let core = Arc::new(Mutex::new(AudioCore { engine, rx: cmd_rx, rec: Some(prod), buf: vec![0f32; 1024] }));
 
     let mut info = vec![format!("sortie : {dev_name} · {} Hz", sr as u32)];
     if let Some(n) = &cue_name {
@@ -3165,6 +3566,11 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
         let mut c = ctl.lock().unwrap();
         c.cue_name = cue_name.clone();
         c.me = Arc::downgrade(&ctl);
+        let _ = console.set(Arc::downgrade(&ctl));
+        c.rec_tx = Some(rec_tx.clone());
+        if let Some(r) = &opts.rec {
+            c.rec_start(Some(r.clone()), &shared)?;
+        }
         c.has_input = input_stream.is_some();
         if let Some(n) = &input_name {
             c.info.push(format!("entrée : {n}"));
@@ -3287,19 +3693,24 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     let _ = keeper.join(); // ferme la sortie principale
     drop(cue_stream);
     drop(input_stream);
-    {
+    let rec_file = {
         let mut c = ctl.lock().unwrap();
         c.watcher = None;
         c.link = None; // Link dit au revoir aux autres pairs
-    }
+        c.now = None;
+        c.rec.take().map(|r| {
+            let _ = r.write_chapters();
+            r.file
+        })
+    };
     stop.store(true, Ordering::Relaxed);
     if let Some(h) = led_thread {
         let _ = h.join(); // éteint les LED avant de partir
     }
     if let Some(h) = rec_thread {
         let _ = h.join();
-        if let Some(r) = &opts.rec {
-            println!("● enregistrement terminé : {}", r.display());
+        if let Some(r) = &rec_file {
+            println!("● enregistrement terminé : {} (chapitres : .cue et .txt à côté)", r.display());
         }
     }
     Ok(())
@@ -3654,6 +4065,7 @@ where
                     return;
                 };
                 let AudioCore { engine, rx, rec, buf } = &mut *core;
+                let recording = shared.recording.load(Ordering::Relaxed);
                 while let Ok(c) = rx.try_recv() {
                     engine.handle(c);
                 }
@@ -3672,7 +4084,8 @@ where
                                 *o = T::from_sample(0.0);
                             }
                         }
-                        if let Some(p) = rec.as_mut()
+                        if recording
+                            && let Some(p) = rec.as_mut()
                             && p.slots() >= 2
                         {
                             let _ = p.push(l);
@@ -3751,23 +4164,50 @@ where
         .map_err(|e| e.to_string())
 }
 
-fn record(mut cons: rtrb::Consumer<f32>, mut w: hound::WavWriter<std::io::BufWriter<std::fs::File>>, stop: Arc<AtomicBool>) {
+/// Thread de l'enregistreur : vide le tampon circulaire dans le WAV en cours (`rec on` / `rec off`).
+fn recorder(mut cons: rtrb::Consumer<f32>, rx: Receiver<RecMsg>, stop: Arc<AtomicBool>) {
+    let mut w: Option<Wav> = None;
     let mut last_flush = Instant::now();
-    loop {
+    let drain = |cons: &mut rtrb::Consumer<f32>, w: &mut Option<Wav>| {
         while let Ok(x) = cons.pop() {
-            let _ = w.write_sample((x.clamp(-1.0, 1.0) * 32767.0) as i16);
+            if let Some(w) = w.as_mut() {
+                let _ = w.write_sample((x.clamp(-1.0, 1.0) * 32767.0) as i16);
+            }
         }
+    };
+    loop {
+        while let Ok(m) = rx.try_recv() {
+            match m {
+                RecMsg::Start(new) => {
+                    drain(&mut cons, &mut w);
+                    if let Some(old) = w.replace(new) {
+                        let _ = old.finalize();
+                    }
+                }
+                RecMsg::Stop => {
+                    drain(&mut cons, &mut w);
+                    if let Some(old) = w.take() {
+                        let _ = old.finalize();
+                    }
+                }
+            }
+        }
+        drain(&mut cons, &mut w);
         if stop.load(Ordering::Relaxed) && cons.slots() == 0 {
             break;
         }
         // Met l'en-tête à jour régulièrement : le fichier reste lisible même après un crash.
         if last_flush.elapsed() > Duration::from_secs(1) {
-            let _ = w.flush();
+            if let Some(w) = w.as_mut() {
+                let _ = w.flush();
+            }
             last_flush = Instant::now();
         }
         thread::sleep(Duration::from_millis(20));
     }
-    let _ = w.finalize();
+    if let Some(w) = w {
+        let _ = w.finalize();
+    }
 }
 
 fn repl(ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared) {
@@ -3980,7 +4420,7 @@ mod tests {
     fn chargement_protege_et_deck_libre() {
         let mut c = Control::new(mpsc::channel().0, false, Vec::new());
         let sh = Shared::new();
-        let track = |name: &str| Some(TrackDeck { path: name.into(), name: name.into(), meta: media::Meta::default(), secs: 100.0, loading: false, wave: None });
+        let track = |name: &str| Some(TrackDeck { path: name.into(), name: name.into(), meta: media::Meta::default(), secs: 100.0, loading: false, wave: None, parts: None });
         assert_eq!(c.free_deck(&sh), Some(0), "A vide");
         c.media[0] = track("a.mp3");
         sh.test_playing(0, true);
@@ -4002,7 +4442,7 @@ mod tests {
         let mut c = Control::new(tx, false, Vec::new());
         let meta = media::Meta { bpm: 128.0, gain_db: Some(-3.0), ..Default::default() };
         assert!((c.gain_for(&meta, 1) - 10f32.powf(-3.0 / 20.0)).abs() < 1e-6, "gain automatique");
-        c.media[1] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta: meta.clone(), secs: 100.0, loading: false, wave: None });
+        c.media[1] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta: meta.clone(), secs: 100.0, loading: false, wave: None, parts: None });
         c.set_trim(1, 1.0);
         assert!((c.gain_for(&meta, 1) - 10f32.powf(-2.0 / 20.0)).abs() < 1e-6, "automatique + réglage");
         assert!(rx.try_iter().any(|cmd| matches!(cmd, Cmd::Deck { deck: 1, op: DeckOp::Gain(g) } if (g - 10f32.powf(-0.1)).abs() < 1e-6)));
@@ -4030,7 +4470,7 @@ mod tests {
         {
             let mut c = ctl.lock().unwrap();
             assert_eq!((c.loop_size, c.jump_size), (0.5, 32.0));
-            c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta: media::Meta { bpm: 128.0, ..Default::default() }, secs: 100.0, loading: false, wave: None });
+            c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta: media::Meta { bpm: 128.0, ..Default::default() }, secs: 100.0, loading: false, wave: None, parts: None });
             // Sans boucle : ÷2 règle la taille de la prochaine.
             c.scale_loop(0, 0.5, &sh);
             assert_eq!(c.loop_size, 0.25);
@@ -4062,7 +4502,7 @@ mod tests {
         let sh = Shared::new();
         let mut a = Control::new(mpsc::channel().0, false, Vec::new());
         a.session_file = Some(dir.join("session.txt"));
-        a.media[1] = Some(TrackDeck { path: wav.clone(), name: "Mon morceau".into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 0.1, loading: true, wave: None });
+        a.media[1] = Some(TrackDeck { path: wav.clone(), name: "Mon morceau".into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 0.1, loading: true, wave: None, parts: None });
         a.pending_seek[1] = Some(83.25);
         a.set_xf(0.3, 0.0);
         a.set_vol(1, 0.7);
@@ -4100,8 +4540,8 @@ mod tests {
         c.tracklist.file = Some(dir.join("soiree.txt"));
         let sh = Shared::new();
         let meta = media::Meta { bpm: 126.0, key: Some("8A".into()), ..Default::default() };
-        c.media[0] = Some(TrackDeck { path: "C:/m/Acid Rain.mp3".into(), name: "Acid Rain".into(), meta: meta.clone(), secs: 300.0, loading: false, wave: None });
-        c.media[1] = Some(TrackDeck { path: "C:/m/Deep.mp3".into(), name: "Deep".into(), meta, secs: 300.0, loading: false, wave: None });
+        c.media[0] = Some(TrackDeck { path: "C:/m/Acid Rain.mp3".into(), name: "Acid Rain".into(), meta: meta.clone(), secs: 300.0, loading: false, wave: None, parts: None });
+        c.media[1] = Some(TrackDeck { path: "C:/m/Deep.mp3".into(), name: "Deep".into(), meta, secs: 300.0, loading: false, wave: None, parts: None });
         sh.test_playing(0, true);
         sh.test_playing(1, true);
         // B joue mais au volume 0 (pré-écoute) : il ne compte pas.
@@ -4125,7 +4565,7 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let mut c = Control::new(tx, false, Vec::new());
         let sh = Shared::new();
-        let track = || Some(TrackDeck { path: "b.mp3".into(), name: "b".into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 200.0, loading: false, wave: None });
+        let track = || Some(TrackDeck { path: "b.mp3".into(), name: "b".into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
         assert!(!c.mix(0, 1, 8.0, &sh), "pas de morceau sur B");
         c.media[1] = track();
         assert!(!c.mix(0, 1, 8.0, &sh), "rien ne joue");
@@ -4175,6 +4615,39 @@ mod tests {
         assert!(c.mixing.is_none() && c.planned.is_empty());
         assert!(rx.try_iter().any(|c| matches!(c, Cmd::AtClear)));
         assert_eq!((c.strips[0].eq[0], c.strips[1].eq[0]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn automix_sur_l_outro() {
+        use crate::structure::{Part, Section, Structure};
+        let sec = |bar, bars, part| Section { bar, bars, part };
+        // 120 bpm : une mesure = 2 s ; outro de 24 mesures à partir de la mesure 96 (192 s), fin à 240 s.
+        let parts = Structure { bars: 120, sections: vec![sec(0, 16, Part::Intro), sec(16, 80, Part::Main), sec(96, 24, Part::Outro)] };
+        let track = |parts: Option<Structure>| TrackDeck {
+            path: "a.mp3".into(),
+            name: "a".into(),
+            meta: media::Meta { bpm: 120.0, ..Default::default() },
+            secs: 240.0,
+            loading: false,
+            wave: None,
+            parts: parts.map(Arc::new),
+        };
+        let m = track(Some(parts));
+        assert!(automix_plan(&m, 180.0, 16.0, None).is_none(), "trop tôt");
+        let (bars, why) = automix_plan(&m, 191.5, 16.0, None).unwrap();
+        assert_eq!(bars, 16.0);
+        assert!(why.contains("outro"), "{why}");
+        // Le suivant a une intro de 8 mesures : la transition dure 8 mesures.
+        let next = Structure { bars: 100, sections: vec![sec(0, 8, Part::Intro), sec(8, 92, Part::Main)] };
+        assert_eq!(automix_plan(&m, 191.5, 16.0, Some(&next)).unwrap().0, 8.0);
+        // Sans structure : on attend la fin (16 mesures + 12 temps avant).
+        let plain = track(None);
+        assert!(automix_plan(&plain, 191.5, 16.0, None).is_none());
+        let (bars, why) = automix_plan(&plain, 202.0, 16.0, None).unwrap();
+        assert_eq!(bars, 16.0);
+        assert!(why.contains("fin"));
+        // Très près de la fin : transition raccourcie.
+        assert_eq!(automix_plan(&plain, 230.0, 16.0, None).unwrap().0, 2.0);
     }
 
     #[test]
@@ -4232,7 +4705,7 @@ mod tests {
         // Un morceau chargé, à l'arrêt sur son point de cue, avec un hot cue.
         let mut meta = media::Meta { bpm: 120.0, ..Default::default() };
         meta.hot[0] = Some(32.0);
-        c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 200.0, loading: false, wave: None });
+        c.media[0] = Some(TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 200.0, loading: false, wave: None, parts: None });
         c.toggle_kill(0);
         c.set_keylock(0, Some(false));
         let on = c.led_states(&sh, true);

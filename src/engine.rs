@@ -72,10 +72,13 @@ pub enum Cmd {
     /// Casque : dosage pré-écoute / master (0 = pré-écoute seule, 1 = master seul),
     /// volume, et mode split (pré-écoute à gauche, master à droite, en mono).
     CueMix { mix: f32, vol: f32, split: bool },
-    /// Son d'un pad (None : vide le pad).
-    PadLoad { n: usize, audio: Option<Arc<crate::media::Audio>> },
-    /// Déclenche un pad (le relance s'il joue déjà).
+    /// Son d'un pad (None : vide le pad). `bars` > 0 : boucle de tant de mesures, calée sur le maître.
+    PadLoad { n: usize, audio: Option<Arc<crate::media::Audio>>, bars: f32 },
+    /// Déclenche un pad (le relance s'il joue déjà ; une boucle : la lance ou l'arrête).
     Pad(usize),
+    /// Sampler : enregistre le master (sans les pads) dans `buf` pendant `bars` mesures à partir de
+    /// la prochaine, puis le rend par une notice. Le tampon est alloué par l'appelant.
+    Capture { pad: usize, bars: f32, buf: Vec<f32> },
     PadVol(f32),
     /// Réglage de console ou transport d'un deck.
     Deck { deck: usize, op: DeckOp },
@@ -167,6 +170,7 @@ pub enum Garbage {
     Set(#[allow(dead_code)] Box<Set>),
     Player(#[allow(dead_code)] Box<Player>),
     Audio(#[allow(dead_code)] Arc<crate::media::Audio>),
+    Buffer(#[allow(dead_code)] Vec<f32>),
 }
 
 /// Mutes en attente de la prochaine mesure (tableau fixe : pas d'allocation dans le thread audio).
@@ -174,6 +178,8 @@ const QUEUE_MAX: usize = 128;
 
 pub enum Notice {
     Applied { deck: usize, bar: i64 },
+    /// Fin d'une capture du sampler (tampon stéréo entrelacé, à la fréquence du moteur).
+    Captured { pad: usize, bars: f32, buf: Vec<f32>, sr: f32 },
 }
 
 /// État d'un deck à morceau, tel que l'interface le lit.
@@ -242,6 +248,8 @@ pub struct Shared {
     pub voices: AtomicU32,
     /// Pads en train de jouer (un bit par pad).
     pub pads_on: AtomicU32,
+    /// Enregistrement en cours : le callback audio pousse la sortie vers l'enregistreur.
+    pub recording: AtomicBool,
     deck_secs: [AtomicU64; DECKS],
     deck_bpm: [AtomicU32; DECKS],
     deck_flags: [AtomicU32; DECKS],
@@ -281,6 +289,7 @@ impl Shared {
             gr: AtomicU32::new(0),
             voices: AtomicU32::new(0),
             pads_on: AtomicU32::new(0),
+            recording: AtomicBool::new(false),
             deck_secs: std::array::from_fn(|_| AtomicU64::new(0)),
             deck_bpm: std::array::from_fn(|_| AtomicU32::new(0)),
             deck_flags: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -494,6 +503,12 @@ pub struct Engine {
     pad_pos: [f64; crate::pads::PADS],
     pad_vol: f32,
     pads_on: u32,
+    /// Boucles du sampler : longueur en mesures (0 = coup unique), fondu, arrêt demandé.
+    pad_bars: [f32; crate::pads::PADS],
+    pad_gain: [f32; crate::pads::PADS],
+    pad_stop: [bool; crate::pads::PADS],
+    /// Capture en cours : (pad, mesure de départ, mesures, tampon).
+    capture: Option<(usize, f64, f32, Vec<f32>)>,
     at: [Option<(f64, Timed)>; AT_MAX],
     at_n: usize,
     // Entrée audio (platine vinyle, autre table…).
@@ -609,6 +624,10 @@ impl Engine {
             pad_pos: [-1.0; crate::pads::PADS],
             pad_vol: 1.0,
             pads_on: 0,
+            pad_bars: [0.0; crate::pads::PADS],
+            pad_gain: [0.0; crate::pads::PADS],
+            pad_stop: [false; crate::pads::PADS],
+            capture: None,
             at: [None; AT_MAX],
             at_n: 0,
             input: None,
@@ -896,14 +915,36 @@ impl Engine {
                 self.cue = t;
                 self.update_cue();
             }
-            Cmd::PadLoad { n, audio } if n < crate::pads::PADS => {
+            Cmd::PadLoad { n, audio, bars } if n < crate::pads::PADS => {
                 self.pad_pos[n] = -1.0;
+                self.pad_bars[n] = bars.max(0.0);
                 if let Some(old) = std::mem::replace(&mut self.pads[n], audio) {
                     self.dispose(Garbage::Audio(old));
                 }
             }
             Cmd::PadLoad { .. } => {}
-            Cmd::Pad(n) if n < crate::pads::PADS && self.pads[n].is_some() => self.pad_pos[n] = 0.0,
+            Cmd::Pad(n) if n < crate::pads::PADS && self.pads[n].is_some() => {
+                if self.pad_bars[n] > 0.0 {
+                    // Boucle : bascule (fondu de ~10 ms à l'entrée et à la sortie).
+                    if self.pad_pos[n] >= 0.0 && !self.pad_stop[n] {
+                        self.pad_stop[n] = true;
+                    } else {
+                        self.pad_pos[n] = 0.0;
+                        self.pad_stop[n] = false;
+                    }
+                } else {
+                    self.pad_pos[n] = 0.0;
+                    self.pad_gain[n] = 1.0;
+                    self.pad_stop[n] = false;
+                }
+            }
+            Cmd::Capture { pad, bars, buf } => {
+                // Part sur la prochaine mesure ; une capture en cours est abandonnée.
+                if let Some((_, _, _, old)) = self.capture.take() {
+                    self.dispose(Garbage::Buffer(old));
+                }
+                self.capture = Some((pad, self.pos.floor() + 1.0, bars.max(0.25), buf));
+            }
             Cmd::Pad(_) => {}
             Cmd::PadVol(v) => self.pad_vol = v.clamp(0.0, 2.0),
             Cmd::CueMix { mix, vol, split } => {
@@ -1615,6 +1656,28 @@ impl Engine {
         // Toujours actif (somme plate en amplitude) : aucun saut de phase quand on coupe une bande.
         l = self.iso[0].process(l, self.eq, self.sr);
         r = self.iso[1].process(r, self.eq, self.sr);
+        // Sampler : enregistre le master avant les pads (un pad ne se réenregistre pas lui-même).
+        if let Some((_, start, bars, buf)) = &mut self.capture
+            && self.playing
+            && self.pos >= *start
+        {
+            if self.pos < *start + *bars as f64 && buf.len() + 2 <= buf.capacity() {
+                buf.push(l); // sans allocation : la place est réservée
+                buf.push(r);
+            } else if let Some((pad, _, bars, buf)) = self.capture.take() {
+                // Fini : le tampon part vers la console (ou, si le canal est plein, vers la poubelle).
+                let n = Notice::Captured { pad, bars, buf, sr: self.sr };
+                let back = match &self.notices {
+                    Some(tx) => tx.try_send(n).err().map(|e| match e {
+                        std::sync::mpsc::TrySendError::Full(n) | std::sync::mpsc::TrySendError::Disconnected(n) => n,
+                    }),
+                    None => Some(n),
+                };
+                if let Some(Notice::Captured { buf, .. }) = back {
+                    self.dispose(Garbage::Buffer(buf));
+                }
+            }
+        }
         // Pads : par-dessus tout, après les filtres du master.
         let mut pads_on = 0u32;
         for n in 0..crate::pads::PADS {
@@ -1623,16 +1686,41 @@ impl Engine {
             }
             let Some(a) = self.pads[n].as_deref() else { continue };
             let frames = a.data.len() / 2;
-            let p = self.pad_pos[n];
-            let i = p as usize;
-            if i + 1 >= frames {
+            if frames < 2 {
                 self.pad_pos[n] = -1.0;
                 continue;
             }
-            let fr = (p - i as f64) as f32;
-            l += (a.data[i * 2] + (a.data[i * 2 + 2] - a.data[i * 2]) * fr) * self.pad_vol;
-            r += (a.data[i * 2 + 1] + (a.data[i * 2 + 3] - a.data[i * 2 + 1]) * fr) * self.pad_vol;
-            self.pad_pos[n] += a.sr as f64 / self.sr as f64;
+            let bars = self.pad_bars[n] as f64;
+            let p = if bars > 0.0 {
+                // Boucle : sa place suit la position du maître (pas de dérive, suit le tempo).
+                if !self.playing {
+                    self.pad_pos[n] = -1.0;
+                    continue;
+                }
+                let target = if self.pad_stop[n] { 0.0 } else { 1.0 };
+                self.pad_gain[n] += (target - self.pad_gain[n]) * 0.003;
+                if self.pad_stop[n] && self.pad_gain[n] < 1e-3 {
+                    self.pad_pos[n] = -1.0;
+                    self.pad_gain[n] = 0.0;
+                    continue;
+                }
+                (self.pos / bars).rem_euclid(1.0) * frames as f64
+            } else {
+                self.pad_pos[n]
+            };
+            let i = p as usize;
+            if bars <= 0.0 && i + 1 >= frames {
+                self.pad_pos[n] = -1.0;
+                continue;
+            }
+            let (i, j) = (i.min(frames - 1), (i + 1) % frames);
+            let fr = (p - p.floor()) as f32;
+            let g = self.pad_vol * self.pad_gain[n];
+            l += (a.data[i * 2] + (a.data[j * 2] - a.data[i * 2]) * fr) * g;
+            r += (a.data[i * 2 + 1] + (a.data[j * 2 + 1] - a.data[i * 2 + 1]) * fr) * g;
+            if bars <= 0.0 {
+                self.pad_pos[n] += a.sr as f64 / self.sr as f64;
+            }
             pads_on |= 1 << n;
         }
         self.pads_on = pads_on;
@@ -2059,6 +2147,42 @@ mod tests {
     }
 
     #[test]
+    fn sampler_capture_puis_boucle() {
+        let _cpu = crate::heavy_test();
+        let (tx, rx) = std::sync::mpsc::sync_channel(4);
+        let shared = Arc::new(Shared::new());
+        let mut e = Engine::new(48000.0, shared.clone(), None, Some(tx));
+        let set = crate::lang::parse("bpm 120\nkick \"bd*4\"", Arc::new(SampleBank::default())).unwrap();
+        e.handle(Cmd::Load { deck: 0, set: Box::new(set) });
+        run(&mut e, 0.3);
+        e.handle(Cmd::Capture { pad: 2, bars: 1.0, buf: Vec::with_capacity(48000 * 2 * 3) });
+        let captured = |rx: &std::sync::mpsc::Receiver<Notice>| rx.try_iter().find_map(|n| match n {
+            Notice::Captured { pad, bars, buf, sr } => Some((pad, bars, buf, sr)),
+            _ => None,
+        });
+        assert!(captured(&rx).is_none(), "rien avant la prochaine mesure");
+        // Départ à la mesure suivante (≤ 2 s), puis une mesure (2 s à 120 bpm).
+        run(&mut e, 4.5);
+        let (pad, bars, buf, sr) = captured(&rx).expect("pas de capture");
+        assert_eq!((pad, bars, sr), (2, 1.0, 48000.0));
+        let frames = buf.len() / 2;
+        assert!((frames as i64 - 96_000).abs() <= 2, "une mesure exacte : {frames}");
+        assert!(buf.iter().any(|x| x.abs() > 0.1), "le kick est dedans");
+        // Le tampon n'a pas été réalloué (la place réservée suffisait).
+        assert!(buf.capacity() >= 48000 * 2 * 3);
+        // Boucle : se lance, joue, et s'arrête en fondu au 2e appui.
+        e.handle(Cmd::PadLoad { n: 2, audio: Some(Arc::new(crate::media::Audio { data: buf, sr })), bars: 1.0 });
+        e.handle(Cmd::Pad(2));
+        run(&mut e, 0.5);
+        assert_eq!(shared.pads_on.load(SeqCst) & 4, 4, "la boucle joue");
+        assert!(e.pad_gain[2] > 0.99, "fondu d'entrée fini");
+        e.handle(Cmd::Pad(2));
+        run(&mut e, 0.2);
+        assert_eq!(shared.pads_on.load(SeqCst) & 4, 0, "arrêtée");
+        assert_eq!(e.pad_pos[2], -1.0);
+    }
+
+    #[test]
     fn gate_et_pads() {
         let _cpu = crate::heavy_test();
         let shared = Arc::new(Shared::new());
@@ -2082,7 +2206,7 @@ mod tests {
         e.handle(Cmd::Deck { deck: 0, op: DeckOp::Pause });
         run(&mut e, 1.0);
         // Pad : la corne de brume s'entend, se signale, puis s'arrête seule.
-        e.handle(Cmd::PadLoad { n: 0, audio: Some(Arc::new(crate::pads::airhorn(48000.0))) });
+        e.handle(Cmd::PadLoad { n: 0, audio: Some(Arc::new(crate::pads::airhorn(48000.0))), bars: 0.0 });
         e.handle(Cmd::Pad(0));
         let mut buf = vec![0f32; 1024];
         e.process(&mut buf);

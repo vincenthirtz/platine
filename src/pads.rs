@@ -15,6 +15,8 @@ pub enum Source {
     Airhorn,
     Siren,
     File(PathBuf),
+    /// Boucle de `bars` mesures (capturée par le sampler, ou un fichier), jouée calée sur le maître.
+    Loop { path: PathBuf, bars: u32 },
 }
 
 impl Source {
@@ -23,6 +25,7 @@ impl Source {
             Source::Airhorn => "corne de brume".into(),
             Source::Siren => "sirène".into(),
             Source::File(p) => p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+            Source::Loop { path, bars } => format!("boucle {bars} mes. · {}", path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()),
         }
     }
 
@@ -32,6 +35,7 @@ impl Source {
             Source::Airhorn => Ok(airhorn(sr)),
             Source::Siren => Ok(siren(sr)),
             Source::File(p) => media::decode(p),
+            Source::Loop { path, .. } => media::decode(path),
         }
     }
 
@@ -40,11 +44,26 @@ impl Source {
             Source::Airhorn => "airhorn".into(),
             Source::Siren => "sirene".into(),
             Source::File(p) => p.to_string_lossy().into_owned(),
+            Source::Loop { path, bars } => format!("loop {bars} {}", path.to_string_lossy()),
         }
     }
 
-    /// `airhorn`, `sirene` / `siren`, sinon un chemin de fichier.
+    /// Mesures d'une boucle (0 : coup unique).
+    pub fn bars(&self) -> f32 {
+        match self {
+            Source::Loop { bars, .. } => *bars as f32,
+            _ => 0.0,
+        }
+    }
+
+    /// `airhorn`, `sirene` / `siren`, `loop 4 fichier.wav`, sinon un chemin de fichier.
     pub fn parse(s: &str) -> Source {
+        if let Some((n, p)) = s.trim().strip_prefix("loop ").and_then(|r| r.trim_start().split_once(' '))
+            && let Ok(bars) = n.parse::<u32>()
+            && (1..=32).contains(&bars)
+        {
+            return Source::Loop { path: PathBuf::from(p.trim().trim_matches('"')), bars };
+        }
         match s.trim() {
             "airhorn" | "corne" => Source::Airhorn,
             "sirene" | "sirène" | "siren" => Source::Siren,
@@ -160,9 +179,13 @@ mod tests {
     fn affectation_texte() {
         let mut v = defaults();
         v[4] = Some(Source::File(PathBuf::from("C:/jingles/Mon jingle.wav")));
+        v[5] = Some(Source::Loop { path: PathBuf::from("C:/pads/pad 6.wav"), bars: 4 });
         let back = parse_list(&list_text(&v));
         assert_eq!(back, v);
         assert_eq!(back[4].as_ref().unwrap().label(), "Mon jingle");
         assert_eq!(Source::parse("sirène"), Source::Siren);
+        assert_eq!(back[5].as_ref().unwrap().bars(), 4.0);
+        assert_eq!(Source::parse("loop 2 D:/boucles/drums.wav"), Source::Loop { path: PathBuf::from("D:/boucles/drums.wav"), bars: 2 });
+        assert!(matches!(Source::parse("loop 99 x.wav"), Source::File(_)), "hors limites : un fichier");
     }
 }

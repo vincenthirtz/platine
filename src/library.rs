@@ -57,6 +57,13 @@ pub fn fold(s: &str) -> String {
         .collect()
 }
 
+/// Dossier de musique par défaut : le dernier choisi (`--music`), sinon « Musique » de l'utilisateur.
+pub fn default_root() -> Option<PathBuf> {
+    let remembered = std::fs::read_to_string(media::data_dir().join("musique.txt")).ok().map(|s| PathBuf::from(s.trim()));
+    let home = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")).map(|h| PathBuf::from(h).join("Music"));
+    remembered.into_iter().chain(home).find(|p| p.is_dir())
+}
+
 /// Tous les morceaux sous `root`, triés par dossier puis par nom.
 pub fn scan(root: &Path) -> Vec<Entry> {
     let mut files = Vec::new();

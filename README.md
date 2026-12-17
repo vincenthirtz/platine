@@ -252,6 +252,31 @@ Une jauge `●●○` montre la note de chaque morceau : verte à partir de 0,8,
 
 Les listes sont des fichiers `.m3u8` dans `%LOCALAPPDATA%\platine\listes\`, lisibles par les autres logiciels. Les `.m3u` / `.m3u8` posés à la racine du dossier de musique (exports de Rekordbox, VLC…) apparaissent aussi, en lecture seule.
 
+### Spotify : tes playlists, pas le son
+
+Platine ne peut pas jouer la musique de Spotify. Son flux est chiffré, et depuis 2025 Spotify ne l'ouvre qu'à des logiciels partenaires (rekordbox, Serato, djay). En revanche, Platine échange des **titres** avec ton compte :
+- **importer une playlist** en liste Platine : chaque morceau est retrouvé dans tes fichiers ;
+- **exporter la tracklist de la soirée** en playlist privée, à partager après le set.
+
+**Une fois** : crée ton accès (il faut un compte **Premium**, exigé par Spotify depuis 2026).
+1. Sur [developer.spotify.com/dashboard](https://developer.spotify.com/dashboard), crée une appli et coche *Web API*.
+2. Ajoute l'adresse de retour `http://127.0.0.1:8888/callback`.
+3. Copie son **Client ID**, puis lance :
+
+```powershell
+platine spotify login <client-id>      # ouvre le navigateur : accepte, c'est fini
+platine spotify                        # tes playlists, numérotées
+platine spotify import 3               # (ou un nom : import "warm up") → liste Platine
+platine spotify export                 # la dernière soirée → playlist privée
+platine spotify logout
+```
+
+En live, les mêmes opérations tournent en arrière-plan : `spotify`, `spotify import 3`, `spotify export`. La connexion, elle, se fait dans un terminal.
+
+**Correspondance** : un morceau Spotify est rapproché d'un fichier par son titre et son artiste. L'artiste peut être dans le nom du fichier ou dans son dossier. La comparaison ignore les accents et les mentions « Extended Mix », « Radio Edit », « feat. », « 2011 Remaster ». Elle ne confond pas les versions : un remix, un dub ou une version live n'est pas l'original. Les correspondances peu sûres sont signalées `? à vérifier`. Les morceaux introuvables sont listés dans `NOM — manquants.txt`, à côté de la liste : c'est ta liste d'achats. Réimporter une playlist remplace la liste du même nom.
+
+**Ce qui est gardé** : seulement l'identifiant de l'appli et un jeton de renouvellement, dans `%LOCALAPPDATA%\platine\spotify.txt`. Garde ce fichier pour toi. `platine spotify logout` l'efface, et tu peux aussi retirer l'accès dans ton compte Spotify (*Gérer les applis*). Les applis en accès « Personal » sont limitées à 5 utilisateurs et à un quota de requêtes ; si le quota est épuisé, Platine le dit et n'insiste pas.
+
 ### Préparer avant la soirée
 
 ```powershell
@@ -281,6 +306,7 @@ Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck 
 | `Alt+G` | mode **slip** |
 | `Alt+F` / `Alt+W` | effet rythmique (gate → flanger → rien) / spinback |
 | `Ctrl+F1` … `Ctrl+F8` | pads 1 à 8 |
+| `Ctrl+Maj+F1` … `F8` | **sampler** : enregistre les 4 prochaines mesures du master dans ce pad |
 | `Alt+M` | transition **vers le deck actif** depuis celui qui joue (voir [Transitions automatiques](#transitions-automatiques)) |
 
 **Calage à l'œil** : à côté de chaque morceau qui joue sans mener, un indicateur de phase montre son décalage avec le maître, sur ±¼ de temps, avec l'écart en millisecondes. Il est vert sous 8 ms, jaune sous 25 ms, rouge au-delà. Synchronisé, il reste au centre ; au pitch (`sync D off`), tu le vois dériver et tu le recales au jog ou au `nudge`.
@@ -315,8 +341,17 @@ L'echo out est la sortie classique d'un morceau sans transition mixée : appuie 
 | `pad 3` | joue le pad 3 (`Ctrl+F3`) ; à nouveau : repart du début |
 | `pad 3 D:\Sons\cri.wav` / `pad 3 airhorn` / `pad 3 off` | affecte un fichier, un son fabriqué (`airhorn` ou `corne`, `siren` ou `sirène`), ou vide le pad |
 | `padvol 0.6` | volume des pads |
+| `sample 5` / `sample 5 2` | **sampler** : enregistre les 4 (ou 2) prochaines mesures du master dans le pad 5 (`Ctrl+Maj+F5`) |
+| `pad 3 loop 4 D:\Boucles\drums.wav` | met une boucle de 4 mesures sur le pad 3 |
 
 Les effets passent après l'EQ de la tranche ; leur nom s'affiche sur la tranche. Les pads sortent directement au master, hors crossfader. Par défaut, le pad 1 est une corne de brume et le pad 2 une sirène, fabriquées par Platine. Les affectations sont gardées dans `%LOCALAPPDATA%\platine\pads.txt`. L'en-tête affiche `PAD n` pendant qu'un pad joue.
+
+**Sampler** : `sample 5` enregistre ce qui sort du master, sans les pads, **à partir de la prochaine mesure** et pendant 4 mesures. Le pad 5 devient alors une boucle :
+- `pad 5` la lance, `pad 5` l'arrête, avec un fondu de 10 ms à chaque fois ;
+- elle joue **calée sur le maître** : elle tombe juste dès le premier temps, ne dérive jamais et suit les changements de tempo ;
+- c'est idéal pour garder la boucle d'un morceau par-dessus le suivant, ou pour faire durer un passage que tu aimes.
+
+Une capture de moins d'une mesure (`sample 6 1/2`) devient un coup unique. Les échantillons sont gardés dans `%LOCALAPPDATA%\platine\pads\` et reviennent aux lancements suivants. Au contrôleur : `map note 40 sample 5 4`.
 
 ### Transitions automatiques
 
@@ -335,7 +370,33 @@ Une transition part **sur la prochaine mesure**, calée sur le tempo :
 
 L'en-tête montre `⇄ A→B 5/16`. Tu peux toucher à tout pendant ce temps (filtre, écho, EQ des aigus…). `mix cancel` rend la main.
 
-**Automix** : pour une pause, ou en fin de soirée. Platine charge sur l'autre deck le meilleur morceau suggéré, ou le suivant de la liste qui n'est pas encore passé. Il lance la transition pour qu'elle finisse 8 temps avant la fin du morceau en cours, en raccourcissant si le morceau est court. Un morceau qui boucle n'est jamais quitté. L'en-tête affiche `AUTO`. Écoute quand même le résultat : l'automix ne connaît pas la structure des morceaux (breaks, outros).
+**Automix** : pour une pause, ou en fin de soirée. Platine charge sur l'autre deck le meilleur morceau suggéré, ou le suivant de la liste qui n'est pas encore passé. Le moment de la transition dépend de la [structure](#structure-des-morceaux) du morceau en cours :
+- s'il a une outro d'au moins 8 mesures, la transition part au **début de l'outro** ;
+- sinon, elle est calée pour finir 8 temps avant la fin, raccourcie si le morceau est court ;
+- si le morceau suivant a une intro plus courte que la transition (8 mesures, par exemple), la transition prend sa longueur : son kick et ses basses arrivent au bon moment.
+
+Un morceau qui boucle n'est jamais quitté. L'en-tête affiche `AUTO`, et le journal dit ce qui a décidé (« début de l'outro → transition sur 16 mesures »). Écoute quand même le résultat.
+
+### Structure des morceaux
+
+Au chargement, Platine repère les grandes parties de chaque morceau, sur sa grille : intro, corps, breaks, drops et outro. Il découpe le morceau en blocs de 4 mesures et les classe d'après les basses :
+- un bloc **sans kick** (les basses ne pulsent plus) est un **break** ;
+- un bloc **avec kick mais peu chargé** fait partie de l'intro ou de l'outro « DJ » ;
+- un bloc **plein** fait partie du corps.
+
+L'intro court jusqu'au premier bloc plein et l'outro suit le dernier. Le retour du plein après un break est un **drop**.
+
+| | |
+|---|---|
+| `struct a` | « intro 16 mes. · corps 17 (32) · break 49 (16) · drop 65 (32) · outro 97 (16) », et où en est la lecture |
+| `jump a drop` / `break` / `outro` | saute à la prochaine section de ce type, à la même place dans la mesure (reste en phase) |
+
+À l'écran :
+- la ligne du deck affiche la section en cours et ce qu'il en reste (`BREAK 6`) ;
+- dans la vue d'ensemble, les breaks sont sur fond bleu, l'intro et l'outro sur fond gris ;
+- sur la forme d'onde défilante, un repère marque le début de chaque section : magenta pour un drop, bleu pour un break, jaune pour l'outro.
+
+La détection suppose que la grille est juste (`grid D` la corrige, et la structure est recalculée). Un morceau sans passage plein (ambient, interlude) n'a pas de structure. Comme pour la tonalité, c'est une aide : vérifie à l'oreille sur tes morceaux.
 
 ### Console : une tranche par deck
 
@@ -393,6 +454,7 @@ map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : s
 map note 23 ch 1 fx a gate      // effet rythmique (gate ou flanger ; le même bouton le coupe)
 map cc 34 ch 1 fxamt a          // dosage de l'effet
 map note 24 ch 10 pad 1         // pads 1 à 8 (la LED s'allume pendant le son)
+map note 25 ch 10 sample 5 4    // sampler : 4 mesures du master dans le pad 5
 map cc 19 ch 1 vol a
 map cc 7 ch 1 eq a high         // eq D low|mid|high, filter D
 map bend ch 1 pitch a 8         // fader de pitch 14 bits, ±8 % (une plage négative l'inverse)
@@ -440,6 +502,30 @@ Une sortie normale (`q`, `Ctrl+C`) efface la session.
 **Carte son débranchée** : si la sortie principale décroche (câble USB, pilote), Platine la rouvre dès qu'elle revient et réessaie chaque seconde. Pendant ce temps, le set continue d'avancer dans le moteur : le son revient là où en est la musique, pas là où il s'est coupé. Le casque et l'entrée audio ne sont pas encore reconnectés automatiquement : relance Platine pour eux.
 
 **Fausse manip** : `load` refuse de remplacer un morceau qui joue (`load!` pour forcer). L'echo out et le frein n'agissent que sur un morceau en lecture.
+
+### Enregistrer et diffuser
+
+| | |
+|---|---|
+| `rec on` / `rec on D:\Sets\samedi.wav` | enregistre ce qui sort (par défaut dans `Musique\Platine\Set AAAA-MM-JJ HHhMM.wav`) |
+| `rec off` / `rec` | arrête / montre où en est l'enregistrement |
+| `now on` | page « en ce moment » sur ce PC (`http://127.0.0.1:8090/`) |
+| `now lan` / `now off` | la même, visible des autres appareils du réseau local / fermée |
+
+`--rec fichier.wav` au lancement fait la même chose que `rec on`. L'en-tête affiche `● REC 12:34` pendant l'enregistrement.
+
+**Chapitres** : à côté du WAV, Platine écrit au fil de l'eau deux fichiers.
+- Un `.cue`, le format standard des chapitres, que lisent foobar2000, VLC et les outils de découpe.
+- Un `.txt` au format `0:00 Artiste - Titre`. Colle-le dans la description YouTube pour obtenir des chapitres cliquables, ou dans la tracklist d'une mise en ligne Mixcloud.
+
+Un chapitre commence quand le morceau s'entend dans la salle, avec les mêmes règles que l'historique. Le morceau qui joue au moment de `rec on` ouvre le premier chapitre.
+
+**Page « en ce moment »** : elle affiche l'artiste, le titre, le tempo et la tonalité du morceau qu'on entend, avec un fondu à chaque changement.
+- **OBS** : ajoute une *source navigateur* sur `http://127.0.0.1:8090/`. Le fond est transparent, la carte se pose sur ta vidéo. `?historique` ajoute les morceaux précédents.
+- **Écran dans la salle** : ouvre `http://IP-DU-PC:8090/?ecran` après `now lan`, sur une télé ou une tablette, pour un affichage en grand sur fond noir.
+- **Source texte d'OBS** : le fichier `%LOCALAPPDATA%\platine\en-cours.txt` contient « ♪ Artiste - Titre ».
+
+La page ne fait que lire : elle ne peut rien commander. Avec `now lan`, n'importe qui sur le même réseau peut la voir ; garde `now on` (ce PC seul) sur un Wi-Fi public.
 
 ## Le langage `.dj`
 
@@ -617,7 +703,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.6.0.vsix --force
+code --install-extension platine-dj-0.7.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 
@@ -629,9 +715,12 @@ src/
   live.rs     sortie et entrée audio (cpal, reconnexion), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
   tui.rs      interface plein écran (ratatui), bibliothèque, raccourcis du deck actif
   library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8
+  spotify.rs  Spotify (OAuth PKCE, API Web) : playlists → listes associées à tes fichiers, tracklist → playlist
+  structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses
+  now.rs      page « en ce moment » (petit serveur HTTP local, lecture seule) pour OBS ou un écran
   key.rs      détection de tonalité (chroma, profils de Krumhansl), roue de Camelot
   session.rs  heure locale, historique de la soirée (tracklist)
-  pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt)
+  pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, isolateur, limiteur, PLL
   player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock (WSOLA), frein, spinback, slip, roll, Hermite

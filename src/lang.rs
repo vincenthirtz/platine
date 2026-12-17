@@ -263,6 +263,8 @@ pub enum MapAction {
     Slip(usize),
     /// Pad 1 … 8.
     Pad(u8),
+    /// Sampler : enregistre N mesures du master dans le pad (pad, mesures).
+    Sample(u8, u8),
     Spinback(usize),
     /// Effet rythmique : 1 = gate, 2 = flanger (le même bouton le coupe).
     Fx(usize, u8),
@@ -335,6 +337,7 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::Roll(d, b) => format!("roll {} {}", l(*d), if *b < 1.0 { format!("1/{}", (1.0 / b).round()) } else { b.to_string() }),
         MapAction::Slip(d) => format!("slip {}", l(*d)),
         MapAction::Pad(n) => format!("pad {n}"),
+        MapAction::Sample(n, b) => format!("sample {n} {b}"),
         MapAction::Spinback(d) => format!("spinback {}", l(*d)),
         MapAction::Fx(d, k) => format!("fx {} {}", l(*d), if *k == 1 { "gate" } else { "flanger" }),
         MapAction::FxAmt(d) => format!("fxamt {}", l(*d)),
@@ -725,7 +728,7 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     Ok(set)
 }
 
-const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | cuemix | cuevol | fxamt D | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | loop D /2 | loop D x2 | jump D -16 | echo D | echoout D | brake D | roll D 1/4 | slip D | pad 1..8 | spinback D | fx D gate|flanger ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
+const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | cuemix | cuevol | fxamt D | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | loop D /2 | loop D x2 | jump D -16 | echo D | echoout D | brake D | roll D 1/4 | slip D | pad 1..8 | sample 1..8 [4] | spinback D | fx D gate|flanger ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
 
 fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
     let mut i = 1;
@@ -849,6 +852,21 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
                 return err(ln, "map pad : numéro de 1 à 8");
             }
             MapAction::Pad(n as u8)
+        }
+        (MidiSrc::Note(_), "sample") => {
+            let n = num_at(toks, &mut i, ln, "sample")?;
+            if !(1.0..=8.0).contains(&n) || n.fract() != 0.0 {
+                return err(ln, "map sample : pad de 1 à 8");
+            }
+            // Mesures : facultatif (4).
+            let bars = match toks.get(i) {
+                Some(Tok::Word(w)) if w.parse::<u8>().is_ok_and(|b| (1..=16).contains(&b)) => {
+                    i += 1;
+                    w.parse::<u8>().unwrap_or(4)
+                }
+                _ => 4,
+            };
+            MapAction::Sample(n as u8, bars)
         }
         (MidiSrc::Note(_), "fx") => {
             let d = deck(&mut i)?;
@@ -1423,7 +1441,7 @@ mod tests {
         let s = p("kick \"bd\"\nmap cc 21 filter\nmap cc 22 fader kick\nmap note 36 kill low\nmap cc 7 bpm 100 140").unwrap();
         assert_eq!(s.maps.len(), 4);
         assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), ch: None, action: MapAction::Fader("kick".into()) });
-        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b\nmap note 6 loop a /2\nmap note 7 loop b x2\nmap note 8 loop a 8\nmap note 9 echo b\nmap note 10 echoout a\nmap note 12 brake b\nmap note 13 roll a 1/8\nmap note 14 slip b\nmap note 15 pad 2\nmap note 16 fx a flanger\nmap cc 17 fxamt a\nmap note 18 spinback b").unwrap();
+        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b\nmap note 6 loop a /2\nmap note 7 loop b x2\nmap note 8 loop a 8\nmap note 9 echo b\nmap note 10 echoout a\nmap note 12 brake b\nmap note 13 roll a 1/8\nmap note 14 slip b\nmap note 15 pad 2\nmap note 16 fx a flanger\nmap cc 17 fxamt a\nmap note 18 spinback b\nmap note 19 sample 5\nmap note 20 sample 6 2").unwrap();
         assert_eq!(d.maps[0], Mapping { src: MidiSrc::Cc(19), ch: Some(2), action: MapAction::Vol(1) });
         assert_eq!(d.maps[1].action, MapAction::DeckPlay(0));
         assert_eq!(d.maps[2], Mapping { src: MidiSrc::Bend, ch: Some(1), action: MapAction::Pitch(0, 8.0) });
@@ -1441,6 +1459,8 @@ mod tests {
         assert_eq!(d.maps[16].action, MapAction::Fx(0, 2));
         assert_eq!(d.maps[17].action, MapAction::FxAmt(0));
         assert_eq!(d.maps[18].action, MapAction::Spinback(1));
+        assert_eq!(d.maps[19].action, MapAction::Sample(5, 4));
+        assert_eq!(d.maps[20].action, MapAction::Sample(6, 2));
         // Réécriture fidèle (pour `learn`).
         let again = p(&d.maps.iter().map(map_line).collect::<Vec<_>>().join("\n")).unwrap();
         assert_eq!(again.maps, d.maps);

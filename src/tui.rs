@@ -7,6 +7,7 @@ use std::sync::atomic::Ordering;
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
+use crate::structure::{Part, Structure};
 
 use crossterm::event::{self, Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
 use ratatui::layout::{Constraint, Layout, Rect};
@@ -358,6 +359,7 @@ fn deck_key(k: KeyEvent, ui: &mut Ui, ctl: &Mutex<Control>, shared: &Shared) -> 
             }
             _ => return false,
         },
+        KeyCode::F(n @ 1..=8) if shift && k.modifiers.contains(KeyModifiers::CONTROL) => c.sample(n as usize, 4.0, shared),
         KeyCode::F(n @ 1..=8) if shift => c.hot(d, n as usize, shared),
         KeyCode::F(n @ 1..=8) if k.modifiers.contains(KeyModifiers::CONTROL) => c.pad(n as usize),
         _ => return false,
@@ -466,7 +468,7 @@ const KEYS: &str = "\
 Raccourcis : Alt+1…9 mute/démute la piste N · ←/→ filtre DJ · Échap filtre à 0 (ou efface la saisie)
              PgPréc/PgSuiv crossfader ∓0.1 · Début/Fin tout A / tout B
              F3 tap tempo · F9/F10 nudge -/+5 ms · F6/F7/F8 kill basses/médiums/aigus · ↑/↓ historique · F2 play/stop · F5 recharger · Ctrl+C quitter
-Deck actif (lettre surlignée, Alt+←/→ pour changer) : Alt+P lecture · Alt+C cue · Alt+S sync · Alt+K keylock · Alt+L boucle · Alt+H casque · Alt+E écho · Alt+O echo out · Alt+B frein · Alt+R roll (tenu) · Alt+G slip · Alt+F gate/flanger · Alt+W spinback · Ctrl+F1…F8 pads · Alt+M transition vers le deck actif
+Deck actif (lettre surlignée, Alt+←/→ pour changer) : Alt+P lecture · Alt+C cue · Alt+S sync · Alt+K keylock · Alt+L boucle · Alt+H casque · Alt+E écho · Alt+O echo out · Alt+B frein · Alt+R roll (tenu) · Alt+G slip · Alt+F gate/flanger · Alt+W spinback · Ctrl+F1…F8 pads · Ctrl+Maj+F1…F8 sampler (4 mesures) · Alt+M transition vers le deck actif
              Alt+↑/↓ saut avant / arrière (en boucle : déplace la boucle) · Alt+< / Alt+> boucle ÷2 / ×2 · Maj+F1…F8 hot cues
 Bibliothèque : Tab ouvre / ferme · tape pour chercher (@nom : une liste) · ↑/↓ choisir · Entrée charge sur un deck libre · Ctrl+←/→ sur A / B
              F4 tri (nom, tempo, tonalité, suggestions) · Inser ajoute à la liste en cours · Suppr retire de la liste affichée";
@@ -597,6 +599,13 @@ fn draw_header(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
     }
     if c.automix.is_some() {
         l2.push(Span::styled(" · AUTO", Style::new().fg(Color::Black).bg(Color::LightMagenta).add_modifier(Modifier::BOLD)));
+    }
+    if let Some(r) = &c.rec {
+        let style = Style::new().fg(Color::LightRed).add_modifier(Modifier::BOLD);
+        l2.push(Span::styled(format!(" · {} REC {}", if blink_on() { "●" } else { "○" }, crate::live::clock(r.started.elapsed().as_secs_f64())), style));
+    }
+    if c.now.is_some() {
+        l2.push(Span::styled(" · ◉ EN CE MOMENT", Style::new().fg(Color::LightGreen)));
     }
     let pads = shared.pads_on.load(Ordering::Relaxed);
     if pads != 0 {
@@ -777,7 +786,18 @@ fn band_color(level: f32, mix: [f32; 3], dim: bool) -> Color {
 }
 
 /// Aperçu du morceau entier sur une ligne ; la partie déjà jouée est assombrie.
-fn overview(w: &crate::media::Wave, total: f64, secs: f64, cols: usize) -> Vec<Span<'static>> {
+/// « BREAK 6 » : la section en cours et les mesures qu'il lui reste.
+fn section_tag(part: Part, left: f64) -> Span<'static> {
+    let color = match part {
+        Part::Break => Color::LightBlue,
+        Part::Drop => Color::LightMagenta,
+        Part::Main => Color::White,
+        Part::Intro | Part::Outro => Color::Yellow,
+    };
+    Span::styled(format!("{} {} ", part.label().to_uppercase(), left.ceil()), Style::new().fg(color))
+}
+
+fn overview(w: &crate::media::Wave, parts: Option<(&Structure, &crate::media::Meta)>, total: f64, secs: f64, cols: usize) -> Vec<Span<'static>> {
     let head = ((secs / total.max(1e-9)).clamp(0.0, 1.0) * (cols - 1) as f64).round() as usize;
     (0..cols)
         .map(|c| {
@@ -788,7 +808,15 @@ fn overview(w: &crate::media::Wave, total: f64, secs: f64, cols: usize) -> Vec<S
             match w.span(t0, t1) {
                 Some((lv, mix)) => {
                     let g = EIGHTHS[(lv * 8.0).round().clamp(1.0, 8.0) as usize];
-                    Span::styled(g.to_string(), Style::new().fg(band_color(lv, mix, c < head)))
+                    let style = Style::new().fg(band_color(lv, mix, c < head));
+                    // Fond : la section (breaks en bleu, intro et outro en gris).
+                    let part = parts.and_then(|(s, m)| s.at(crate::structure::bar_at(m, (t0 + t1) / 2.0))).map(|(x, _)| x.part);
+                    let style = match part {
+                        Some(Part::Break) => style.bg(Color::Rgb(20, 55, 105)),
+                        Some(Part::Intro | Part::Outro) => style.bg(Color::Rgb(48, 48, 58)),
+                        _ => style,
+                    };
+                    Span::styled(g.to_string(), style)
                 }
                 None => Span::raw(" "),
             }
@@ -798,7 +826,7 @@ fn overview(w: &crate::media::Wave, total: f64, secs: f64, cols: usize) -> Vec<S
 
 /// Forme d'onde défilante, 8 temps autour de la tête de lecture, sur deux lignes.
 /// En fond : temps (gris), premiers temps de mesure (plus clair), point de cue (orange), hot cues (vert).
-fn zoom(w: &crate::media::Wave, meta: &crate::media::Meta, secs: f64, cols: usize) -> [Line<'static>; 2] {
+fn zoom(w: &crate::media::Wave, meta: &crate::media::Meta, parts: Option<&Structure>, secs: f64, cols: usize) -> [Line<'static>; 2] {
     let spb = 60.0 / meta.bpm.max(1.0);
     let dt = 8.0 * spb / cols as f64;
     let mid = cols / 2;
@@ -818,6 +846,13 @@ fn zoom(w: &crate::media::Wave, meta: &crate::media::Meta, secs: f64, cols: usiz
             Some(Color::Rgb(200, 110, 0))
         } else if meta.hot.iter().flatten().any(|&h| hit(h)) {
             Some(Color::Rgb(0, 150, 80))
+        } else if let Some(p) = parts.filter(|_| hit(meta.first_beat + beat * spb) && (beat as i64).rem_euclid(4) == 0).and_then(|s| s.starts((beat / 4.0) as u32)) {
+            // Début de section : drop en magenta, break en bleu, outro en jaune.
+            Some(match p {
+                Part::Break => Color::Rgb(40, 110, 200),
+                Part::Outro | Part::Intro => Color::Rgb(160, 150, 40),
+                Part::Drop | Part::Main => Color::Rgb(180, 40, 160),
+            })
         } else if hit(meta.first_beat + beat * spb) {
             Some(if (beat as i64).rem_euclid(4) == 0 { Color::Rgb(80, 80, 96) } else { Color::Rgb(38, 38, 48) })
         } else {
@@ -923,7 +958,7 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
             } else {
                 spans.push(Span::raw(" "));
                 match &m.wave {
-                    Some(w) => spans.extend(overview(w, m.secs, v.secs, 24)),
+                    Some(w) => spans.extend(overview(w, m.parts.as_deref().map(|s| (s, &m.meta)), m.secs, v.secs, 24)),
                     None => {
                         let frac = if m.secs > 0.0 { v.secs / m.secs } else { 0.0 };
                         spans.push(Span::styled(progress(frac, 16), Style::new().fg(if v.playing { Color::White } else { DIM })));
@@ -940,6 +975,11 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                     spans.push(Span::styled(format!("{:>5}/{:<5}", crate::live::clock(v.secs), crate::live::clock(m.secs)), Style::new().fg(DIM)));
                 }
                 spans.push(Span::styled(format!(" {:6.2} bpm ", v.bpm), Style::new().fg(Color::White)));
+                if let Some(s) = &m.parts
+                    && let Some((x, left)) = s.at(crate::structure::bar_at(&m.meta, v.secs))
+                {
+                    spans.push(section_tag(x.part, left));
+                }
                 if let Some(k) = m.meta.key.as_deref() {
                     spans.push(Span::styled(format!("{k:>3} "), Style::new().fg(key_color(c, shared, m.meta.tonality(), Some(d))).add_modifier(Modifier::BOLD)));
                 }
@@ -991,7 +1031,7 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
             let secs = if v.player { v.secs } else { m.meta.cue };
             let cols = (inner.width as usize).saturating_sub(4);
             if cols >= 16 {
-                lines.extend(zoom(w, &m.meta, secs, cols));
+                lines.extend(zoom(w, &m.meta, m.parts.as_deref(), secs, cols));
             } else {
                 lines.extend([Line::raw(""), Line::raw("")]);
             }
@@ -1103,7 +1143,7 @@ mod tests {
     fn raccourcis_du_deck_actif() {
         let mut c = crate::live::test_control(&[("kick", "perc")]);
         let meta = crate::media::Meta { bpm: 124.0, ..Default::default() };
-        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 300.0, loading: false, wave: None });
+        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "x".into(), meta, secs: 300.0, loading: false, wave: None, parts: None });
         let ctl = Mutex::new(c);
         let (tx, _rx) = std::sync::mpsc::channel();
         let sh = Shared::new();
@@ -1161,7 +1201,7 @@ mod tests {
             })
             .collect();
         let wave = std::sync::Arc::new(crate::media::Wave { rate: 100.0, bins });
-        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "Mon morceau".into(), meta, secs: 372.0, loading: false, wave: Some(wave) });
+        c.media[1] = Some(crate::live::TrackDeck { path: "x.mp3".into(), name: "Mon morceau".into(), meta, secs: 372.0, loading: false, wave: Some(wave), parts: None });
         c.input_deck = Some(2);
         c.follow = true;
         c.strips[1].eq[0] = 0.0;

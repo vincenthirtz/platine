@@ -10,10 +10,13 @@ mod link;
 mod live;
 mod media;
 mod midi;
+mod now;
 mod pattern;
 mod pads;
 mod player;
 mod session;
+mod spotify;
+mod structure;
 mod samples;
 mod tui;
 mod voice;
@@ -99,6 +102,83 @@ fn cmd_tuto(args: &[String]) -> Result<(), String> {
     cmd_live(&[first.to_string_lossy().into_owned()].into_iter().chain(args.iter().skip_while(|a| !a.starts_with('-')).cloned()).collect::<Vec<_>>())
 }
 
+/// `platine spotify …` : connexion, playlists, import, export.
+fn cmd_spotify(args: &[String]) -> Result<(), String> {
+    match args.first().map(String::as_str) {
+        Some("login") => {
+            let id = args.get(1).ok_or(
+                "usage : platine spotify login <client-id>\n  1. crée une appli sur https://developer.spotify.com/dashboard (API : Web API)\n  2. ajoute l'adresse de retour http://127.0.0.1:8888/callback\n  3. copie son « Client ID »",
+            )?;
+            let who = spotify::login(id)?;
+            println!("✓ connecté à Spotify : {who}\n  `platine spotify` liste tes playlists ; en live : `spotify import N`, `spotify export`");
+            Ok(())
+        }
+        Some("logout") => {
+            spotify::logout()?;
+            println!("✓ connexion oubliée (retire aussi l'accès dans ton compte Spotify → Gérer les applis)");
+            Ok(())
+        }
+        None | Some("playlists" | "list") => {
+            let mut s = spotify::Session::open()?;
+            let pls = s.playlists()?;
+            if pls.is_empty() {
+                println!("aucune playlist");
+            }
+            for (i, p) in pls.iter().enumerate() {
+                println!("{:>3}. {}  ({} morceaux)", i + 1, p.name, p.count);
+            }
+            Ok(())
+        }
+        Some("import") => {
+            let which: Vec<&str> = args[1..].iter().map(String::as_str).take_while(|a| !a.starts_with("--")).collect();
+            if which.is_empty() {
+                return Err("usage : platine spotify import <n° | nom> [--music <dossier>]".into());
+            }
+            let root = match opt(args, &["--music"]) {
+                Some(m) => PathBuf::from(m),
+                None => library::default_root().ok_or("dossier de musique inconnu : --music <dossier>")?,
+            };
+            let lib = library::scan(&root);
+            let mut s = spotify::Session::open()?;
+            let r = spotify::import(&mut s, &which.join(" "), &lib, &library::Crate::dir())?;
+            print_import(&r);
+            Ok(())
+        }
+        Some("export") => {
+            let file = match args.get(1) {
+                Some(f) => PathBuf::from(f),
+                None => {
+                    let dir = session::Tracklist::dir();
+                    let mut files: Vec<PathBuf> = std::fs::read_dir(&dir).map_err(|_| "aucun historique de soirée".to_string())?.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "txt")).collect();
+                    files.sort();
+                    files.pop().ok_or("aucun historique de soirée")?
+                }
+            };
+            let tl = session::Tracklist::load(&file).ok_or_else(|| format!("historique illisible : {}", file.display()))?;
+            if tl.played.is_empty() {
+                return Err(format!("historique vide : {}", file.display()));
+            }
+            let played: Vec<(String, String)> = tl.played.iter().map(|p| spotify::name_and_folder(&p.path, &p.name)).collect();
+            let title = format!("Platine — {}", file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default());
+            println!("{} morceau(x) de {} : recherche sur Spotify…", played.len(), file.display());
+            let mut s = spotify::Session::open()?;
+            let r = spotify::export(&mut s, &played, &title)?;
+            println!("✓ playlist « {title} » : {} morceau(x) — {}", r.added, r.url);
+            for m in &r.missing {
+                println!("  ✗ pas trouvé : {m}");
+            }
+            Ok(())
+        }
+        Some(o) => Err(format!("spotify : commande inconnue '{o}' (login, playlists, import, export, logout)")),
+    }
+}
+
+fn print_import(r: &spotify::Imported) {
+    for l in r.report() {
+        println!("{l}");
+    }
+}
+
 /// `platine analyse dossier` : tempo, gain… de tous les morceaux, sur plusieurs cœurs.
 fn cmd_analyse(args: &[String]) -> Result<(), String> {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -177,6 +257,11 @@ Platine — DJ live coding
   platine analyse <dossier> [--force]  pré-analyse tes morceaux (tempo, tonalité, gain) : rien à attendre en soirée
   platine devices                       liste les sorties et les entrées audio
   platine midi                          liste les ports MIDI (numéro ou morceau de nom)
+  platine spotify login <client-id>     connecte Platine à ton compte Spotify (titres seulement, jamais le son)
+  platine spotify [playlists]           tes playlists, numérotées
+  platine spotify import <n|nom>        playlist → liste Platine (associée à tes fichiers, + les manquants)
+  platine spotify export [historique]   tracklist de la dernière soirée → playlist privée
+  platine spotify logout                oublie la connexion
 
 Raccourci : `platine set.dj` = `platine live set.dj`";
 
@@ -195,6 +280,7 @@ fn main() {
         Some("devices") => live::list_devices(),
         Some("midi") => midi::list(),
         Some("analyse" | "analyze") => cmd_analyse(&args[1..]),
+        Some("spotify") => cmd_spotify(&args[1..]),
         Some(p) if p.ends_with(".dj") || media::is_media(Path::new(p)) => cmd_live(&args),
         Some(o) => Err(format!("commande inconnue '{o}'\n\n{USAGE}")),
     };

@@ -45,7 +45,7 @@ const CHORDS = { maj: '0 4 7', min: '0 3 7', dim: '0 3 6', aug: '0 4 8', sus2: '
 const ARP = { up: 'Du grave à l\'aigu.', down: 'De l\'aigu au grave.', updown: 'Monte, puis descend au pas suivant.', random: 'Ordre au hasard (reproductible).' };
 const EVERY_OPS = ['rev', 'fast', 'slow', 'mute', 'degrade'];
 const MAP_CC = ['filter', 'fader', 'eq', 'bpm', 'xfade', 'cuemix', 'cuevol', 'fxamt', 'vol', 'pitch', 'jog'];
-const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'echo', 'echoout', 'brake', 'roll', 'slip', 'pad', 'spinback', 'fx'];
+const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'echo', 'echoout', 'brake', 'roll', 'slip', 'pad', 'sample', 'spinback', 'fx'];
 const DECKS = ['a', 'b', 'c', 'd'];
 // Actions dont le premier argument est un deck (facultatif pour filter, eq et play).
 const MAP_DECK = ['vol', 'pitch', 'jog', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'echo', 'echoout', 'brake', 'roll', 'slip', 'spinback', 'fx', 'fxamt', 'filter', 'eq', 'play'];
