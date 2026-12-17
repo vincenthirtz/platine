@@ -16,9 +16,9 @@ use crate::samples::SampleBank;
 use crate::voice::{Drum, Wave};
 
 pub const MAX_TRACKS: usize = 32;
-const MASTER_KEYS: [&str; 6] = ["bpm", "swing", "quant", "delaytime", "delayfb", "master"];
+pub const MASTER_KEYS: [&str; 6] = ["bpm", "swing", "quant", "delaytime", "delayfb", "master"];
 pub const PARAM_NAMES: &str = "gain pan lpf res hpf att dec sus rel env legato speed fit stretch begin end cut crush coarse chorus phaser delay verb oct trans detune ratio index dist";
-const TRACK_KEYS: &str = "fast slow rev every degrade duck scale root sample slice arp";
+pub const TRACK_KEYS: &str = "fast slow rev every degrade duck scale root sample slice arp";
 
 #[derive(Debug)]
 pub struct LangError {

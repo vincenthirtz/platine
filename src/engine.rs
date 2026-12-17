@@ -100,6 +100,8 @@ pub enum Cmd {
 pub enum Timed {
     Deck(usize, DeckOp),
     Xfade { to: f32, bars: f32 },
+    /// Rack d'effets du master (emplacement de `MFX`) : marche, dosage, durée en temps.
+    Mfx { slot: usize, on: bool, amt: f32, beats: f32 },
 }
 
 /// Actions datées en attente (tableau fixe : pas d'allocation dans le thread audio).
@@ -1092,6 +1094,7 @@ impl Engine {
                     Timed::Deck(d, op) if d < DECKS => self.deck_op(d, op),
                     Timed::Deck(..) => {}
                     Timed::Xfade { to, bars } => self.handle(Cmd::Xfade { to, bars }),
+                    Timed::Mfx { slot, on, amt, beats } => self.handle(Cmd::MasterFx { slot, on, amt, beats }),
                 }
             }
         }

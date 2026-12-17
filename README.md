@@ -62,16 +62,17 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 - **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : en mode **VINYL** (par défaut) tu scratches, le son suit ta main ; mode coupé, à l'arrêt elle déplace la lecture au temps près et en lecture elle pousse ou retient le morceau (pitch bend) ;
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
 - **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
-- **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
-- **bibliothèque** (redimensionnable), en cinq onglets :
+- **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader, [transitions en un geste](#transitions-en-un-geste) et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
+- **bibliothèque** (redimensionnable), en six onglets :
   - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
+  - FILE : la [file d'attente de la soirée](#file-dattente-de-la-soirée) : glisser pour réordonner, ORDONNER, CHARGER LE SUIVANT, chargement auto ;
   - SPOTIFY : tes playlists (Importer en fait une liste Platine, Voir l'ouvre), titres likés, synchro, export de la soirée et playlist de la soirée en direct avec son QR code. Pas encore connecté : colle le Client ID de ton appli et clique Se connecter ;
   - DEMANDES : ouvre ou ferme la page du public ; les demandes, les plus votées d'abord, avec → A / → B pour charger celle qui est dans ta bibliothèque, ✓ (jouée), × (retirée) et le QR code à montrer ;
   - SAMPLER : les 8 pads (clic : joue, une boucle se lance et s'arrête) ; clic droit : enregistrer 1 à 8 mesures du master, corne de brume, sirène, le morceau sélectionné (coup unique ou boucle), vider ; un morceau glissé sur un pad devient son son ;
   - EFFETS : le rack du master (écho, reverb, phaser, flanger, filtre balayé) : bouton, dosage et durée en temps pour chacun, « Tout couper ». Ctrl+1 … 5 au clavier ; quand un effet tourne, une pastille « FX » le rappelle en haut ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
 
-Les decks d'un set `.dj` montrent ses versions et ses pistes (clic : coupe / rétablit) ; une entrée audio a son bouton FOLLOW.
+Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, vérifié pendant que tu tapes (la ligne fautive en rouge), enregistré avec Ctrl+S, et il entre à la prochaine mesure. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
 
 Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
 
@@ -456,6 +457,33 @@ L'en-tête montre `⇄ A→B 5/16`. Tu peux toucher à tout pendant ce temps (fi
 
 Un morceau qui boucle n'est jamais quitté. L'en-tête affiche `AUTO`, et le journal dit ce qui a décidé (« début de l'outro → transition sur 16 mesures »). Écoute quand même le résultat.
 
+### Transitions en un geste
+
+Sous le crossfader, sept boutons enchaînent du morceau qui joue vers l'autre deck prêt, **sur la prochaine mesure** (aussi en console : `tr echo`, `tr filtre a b 8`, `tr` seul pour la liste) :
+
+| | |
+|---|---|
+| FONDU (`tr fondu`) | la transition MIX : fondu au crossfader, basses échangées à mi-chemin |
+| FILTRE (`tr filtre`) | le sortant monte en passe-haut pendant le fondu, les basses s'échangent à mi-chemin |
+| ÉCHO (`tr echo`) | echo out sur le dernier temps, le suivant tombe sur le « 1 » pendant la traîne |
+| FREIN / SPIN (`tr frein`, `tr spinback`) | une mesure de freinage (ou un spinback), puis le suivant sur la mesure d'après |
+| COUPE (`tr coupure`) | coupure nette sur la mesure |
+| REVERB (`tr reverb`) | la reverb du master monte sur le sortant, qui s'éclaircit ; le suivant entre quand elle se coupe, sa traîne s'éteint seule |
+
+Le bouton « 4 m » règle la longueur du fondu, du filtre et de la reverb (1 à 16 mesures ; clic droit : plus court). Le suivant est synchronisé et lancé pile sur son temps. ✕ ANNULER (ou `mix cancel`) arrête en route et remet le filtre et la reverb comme avant.
+
+### File d'attente de la soirée
+
+L'onglet **FILE** garde les morceaux à passer, dans l'ordre, même si tu fermes Platine (`%LOCALAPPDATA%\platine\file-attente.m3u8`) :
+
+- ajoute un morceau en le glissant sur l'onglet FILE ou dans la file, par clic droit → « Ajouter à la file d'attente », ou avec « + FILE » dans la barre de préparation ;
+- glisse les lignes pour les réordonner, ou sur un deck pour les charger ; → A / → B chargent, × retire ;
+- **ORDONNER** range la file pour enchaîner en douceur : à partir de ce qui joue, chaque morceau est suivi de celui dont le tempo et la tonalité se mixent le mieux, en préférant une énergie qui monte doucement ;
+- **CHARGER LE SUIVANT** met le premier sur un deck libre ; avec **chargement auto**, le deck d'en face le reçoit dès qu'il est libre (vide, ou avec un morceau déjà passé) ;
+- un morceau chargé, d'où qu'il vienne, sort de la file ; l'**automix** suit la file avant les suggestions.
+
+En console : `file`, `file add [D|N]`, `file del N`, `file move N M`, `file ordre`, `file suivant [D]`, `file auto on|off`, `file clear`.
+
 ### Structure des morceaux
 
 Au chargement, Platine repère les grandes parties de chaque morceau, sur sa grille : intro, corps, breaks, drops et outro. Il découpe le morceau en blocs de 4 mesures et les classe d'après les basses :
@@ -826,7 +854,7 @@ Les snippets `m-…` insèrent des rythmes classiques prêts à jouer :
 ```powershell
 cd editors/vscode
 npx @vscode/vsce package --allow-missing-repository --skip-license
-code --install-extension platine-dj-0.13.0.vsix --force
+code --install-extension platine-dj-0.14.0.vsix --force
 node test-lib.js     # tests de la logique de l'extension
 ```
 

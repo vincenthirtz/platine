@@ -17,7 +17,7 @@ use eframe::egui::{
     Ui, Vec2,
 };
 use std::collections::VecDeque;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -164,6 +164,10 @@ enum Content {
         versions: usize,
         cursor: usize,
         tracks: Vec<(String, bool)>,
+        path: PathBuf,
+        /// Scènes du fichier (noms courts) et erreur de la dernière lecture.
+        scenes: Vec<String>,
+        error: Option<String>,
     },
     Track(Box<TrackSnap>),
     Input {
@@ -213,7 +217,24 @@ struct Snap {
     spotify: bool,
     /// Rack d'effets du master : (en marche, dosage, temps).
     mfx: [(bool, f32, f32); 5],
+    /// Scène en cours (nom qualifié).
+    scene: Option<String>,
+    /// File d'attente (détaillée seulement quand son onglet est ouvert) et son chargement automatique.
+    queue: Vec<QueueRow>,
+    queue_len: usize,
+    queue_auto: bool,
     set: Settings,
+}
+
+/// Un morceau de la file d'attente.
+#[derive(Clone)]
+struct QueueRow {
+    path: PathBuf,
+    name: String,
+    bpm: Option<f64>,
+    key: Option<String>,
+    energy: u8,
+    missing: bool,
 }
 
 #[derive(Clone)]
@@ -285,6 +306,7 @@ impl Acts {
 #[derive(Clone, Copy, PartialEq)]
 enum Tab {
     Tracks,
+    Queue,
     Spotify,
     Requests,
     Sampler,
@@ -332,6 +354,7 @@ impl Tab {
     fn key(self) -> &'static str {
         match self {
             Tab::Tracks => "morceaux",
+            Tab::Queue => "file",
             Tab::Spotify => "spotify",
             Tab::Requests => "demandes",
             Tab::Sampler => "sampler",
@@ -340,6 +363,7 @@ impl Tab {
     }
     fn from_key(s: &str) -> Tab {
         match s {
+            "file" => Tab::Queue,
             "spotify" => Tab::Spotify,
             "demandes" => Tab::Requests,
             "sampler" => Tab::Sampler,
@@ -411,6 +435,10 @@ struct Gui {
     new_list: String,
     /// Mesures enregistrées par le sampler (menu des pads).
     sample_bars: f32,
+    /// Longueur des transitions en un geste (fondu, filtre, reverb), en mesures.
+    tr_bars: f32,
+    /// Éditeur de code d'un set ouvert.
+    editor: Option<Editor>,
 }
 
 impl Gui {
@@ -464,6 +492,8 @@ impl Gui {
             grid_bpm: Default::default(),
             new_list: String::new(),
             sample_bars: 4.0,
+            tr_bars: 4.0,
+            editor: None,
         }
     }
 
@@ -471,14 +501,15 @@ impl Gui {
     fn prefs(&self) -> String {
         let pads: Vec<&str> = self.pads.iter().map(|m| m.key()).collect();
         format!(
-            "left={}\nright={}\nzoom={}\nbands3={}\nvinyl={}\ntab={}\npads={}\n",
+            "left={}\nright={}\nzoom={}\nbands3={}\nvinyl={}\ntab={}\npads={}\ntrbars={}\n",
             self.left,
             self.right,
             self.zoom,
             self.bands3,
             self.vinyl,
             self.tab.key(),
-            pads.join(",")
+            pads.join(","),
+            self.tr_bars
         )
     }
 
@@ -492,6 +523,7 @@ impl Gui {
                 "bands3" => self.bands3 = v != "false",
                 "vinyl" => self.vinyl = v != "false",
                 "tab" => self.tab = Tab::from_key(v),
+                "trbars" => self.tr_bars = v.parse().ok().filter(|b| [1.0, 2.0, 4.0, 8.0, 16.0].contains(b)).unwrap_or(4.0),
                 "pads" => {
                     for (d, m) in v.split(',').take(DECKS).enumerate() {
                         self.pads[d] = PadMode::from_key(m);
@@ -554,6 +586,9 @@ impl Gui {
                         name: f.file_name.clone(),
                         versions: f.history.len(),
                         cursor: f.cursor,
+                        path: f.path().to_path_buf(),
+                        scenes: f.scenes.iter().map(|(n, _)| n.clone()).collect(),
+                        error: f.error.clone(),
                         tracks: f
                             .tracks
                             .iter()
@@ -632,6 +667,27 @@ impl Gui {
             pads_on: shared.pads_on.load(std::sync::atomic::Ordering::Relaxed),
             pad_vol: c.pad_vol,
             mfx: c.mfx,
+            scene: c.scene.clone(),
+            queue: if self.tab == Tab::Queue {
+                c.queue
+                    .iter()
+                    .map(|p| {
+                        let e = c.library.iter().find(|e| e.path == *p);
+                        QueueRow {
+                            path: p.clone(),
+                            name: e.map(|e| e.name.clone()).unwrap_or_else(|| p.file_stem().unwrap_or_default().to_string_lossy().into_owned()),
+                            bpm: e.and_then(|e| e.bpm()),
+                            key: e.and_then(|e| e.key().map(str::to_string)),
+                            energy: e.map_or(0, |e| e.note.energy),
+                            missing: e.is_none() && !p.is_file(),
+                        }
+                    })
+                    .collect()
+            } else {
+                Vec::new()
+            },
+            queue_len: c.queue.len(),
+            queue_auto: c.queue_auto,
             spotify: self.spot_ok.0,
             set: Settings {
                 music: c.music_root.clone(),
@@ -756,6 +812,7 @@ impl eframe::App for Gui {
         if self.settings {
             self.settings_window(&ctx, &snap, &mut acts);
         }
+        self.editor_window(&ctx, &snap, &mut acts);
         // Sampler : fin de l'enregistrement prévue (ou le pad a reçu son son).
         if self.sampling.is_some_and(|(_, end)| Instant::now() > end) {
             self.sampling = None;
@@ -1699,12 +1756,16 @@ impl Gui {
                 ui.add_space(4.0);
                 match &ds.content {
                     Content::Track(t) => self.track_deck(ui, d, t, ds, s, acts),
-                    Content::Set {
-                        versions,
-                        cursor,
-                        tracks,
-                        ..
-                    } => set_deck(ui, d, *versions, *cursor, tracks, acts),
+                    Content::Set { name, versions, cursor, tracks, path, scenes, error } => {
+                        let editing = self.editor.as_ref().is_some_and(|e| e.deck == d);
+                        if set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), editing, acts) {
+                            if editing {
+                                self.editor = None;
+                            } else {
+                                self.open_editor(d, path, name);
+                            }
+                        }
+                    }
                     Content::Input { follow } => input_deck(ui, *follow, self.meters[d], acts),
                     Content::Empty => {
                         ui.add_space(40.0);
@@ -2191,7 +2252,7 @@ impl Gui {
         panel_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.vertical_centered(|ui| ui.label(RichText::new("MIXER").small().strong().color(DIM)));
-            let strips_h = ui.available_height() - 70.0;
+            let strips_h = ui.available_height() - 126.0;
             ui.horizontal(|ui| {
                 let w = (ui.available_width() - 40.0) / 2.0;
                 let (l, r) = (self.left, self.right);
@@ -2222,6 +2283,43 @@ impl Gui {
                     acts.op(move |c, _| c.set_xf(nv, 0.0));
                 }
                 ui.label(RichText::new(deck_letter(self.right)).color(DECK[self.right]));
+            });
+            // Transitions en un geste, du morceau qui joue vers l'autre deck prêt.
+            ui.add_space(2.0);
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(3.0, 3.0);
+                let bars = self.tr_bars;
+                let tips = [
+                    ("FONDU", "fondu", "Fondu au crossfader, basses échangées à mi-chemin"),
+                    ("FILTRE", "filtre", "Le sortant monte en passe-haut pendant le fondu"),
+                    ("ÉCHO", "echo", "Écho sur le dernier temps, le suivant tombe sur le « 1 »"),
+                    ("FREIN", "frein", "Une mesure de freinage de platine, puis le suivant"),
+                    ("SPIN", "spinback", "Spinback, puis le suivant sur la mesure d'après"),
+                    ("COUPE", "coupure", "Coupure nette sur la prochaine mesure"),
+                    ("REVERB", "reverb", "La reverb du master monte, le suivant entre quand elle se coupe"),
+                ];
+                for (label, kind, tip) in tips {
+                    let long = matches!(kind, "fondu" | "filtre" | "reverb");
+                    let tip = if long { format!("{tip} — sur {bars} mesures") } else { tip.to_string() };
+                    if ui.add(pill(label, false, if long { ORANGE } else { VIOLET })).on_hover_text(tip).clicked() {
+                        acts.op(move |c, sh| {
+                            c.transition(kind, (None, None), long.then_some(bars), sh);
+                        });
+                    }
+                }
+                let r = ui
+                    .add(pill(&format!("{bars} m"), false, DIM))
+                    .on_hover_text("Longueur du fondu, du filtre et de la reverb (clic : suivante, clic droit : précédente)");
+                const LENS: [f32; 5] = [1.0, 2.0, 4.0, 8.0, 16.0];
+                let i = LENS.iter().position(|l| *l == bars).unwrap_or(2);
+                if r.clicked() {
+                    self.tr_bars = LENS[(i + 1) % LENS.len()];
+                } else if r.secondary_clicked() {
+                    self.tr_bars = LENS[(i + LENS.len() - 1) % LENS.len()];
+                }
+                if s.mixing && ui.add(pill("✕ ANNULER", true, RED)).on_hover_text("Arrête la transition en cours").clicked() {
+                    acts.op(|c, _| c.mix_cancel());
+                }
             });
             ui.horizontal(|ui| {
                 ui.label(RichText::new("filtre master").small().color(DIM));
@@ -2308,6 +2406,7 @@ impl Gui {
         let ui = &mut inner;
         match self.tab {
             Tab::Tracks => self.tracks_tab(ui, s, acts),
+            Tab::Queue => self.queue_tab(ui, s, acts),
             Tab::Spotify => self.spotify_tab(ui, s, acts),
             Tab::Requests => self.requests_tab(ui, s, acts),
             Tab::Sampler => self.sampler_tab(ui, s, acts),
@@ -2316,23 +2415,144 @@ impl Gui {
     }
 
     /// Onglets, en tête de chaque panneau.
-    fn tabs(&mut self, ui: &mut Ui, s: &Snap) {
+    fn tabs(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         let waiting = s.requests.as_ref().map_or(0, |(_, r)| r.iter().filter(|r| !r.played).count());
         let req = if waiting > 0 { format!("DEMANDES ({waiting})") } else { "DEMANDES".into() };
         let sampler = if self.sampling.is_some() { "SAMPLER ●".to_string() } else { "SAMPLER".into() };
         let on = s.mfx.iter().filter(|u| u.0).count();
         let fx = if on > 0 { format!("EFFETS ({on})") } else { "EFFETS".into() };
-        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
-            if ui.add(pill(&label, self.tab == tab, color)).clicked() {
+        let queue = if s.queue_len > 0 { format!("FILE ({})", s.queue_len) } else { "FILE".into() };
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL)] {
+            let r = ui.add(pill(&label, self.tab == tab, color));
+            if r.clicked() {
                 self.tab = tab;
+            }
+            // Un morceau lâché sur l'onglet FILE rejoint la file.
+            if tab == Tab::Queue {
+                if r.dnd_hover_payload::<PathBuf>().is_some() {
+                    ui.painter().rect_stroke(r.rect, CornerRadius::same(6), egui::Stroke::new(2.0, GOLD), egui::StrokeKind::Outside);
+                }
+                if let Some(p) = r.dnd_release_payload::<PathBuf>() {
+                    let p = (*p).clone();
+                    acts.op(move |c, _| c.queue_add(&p));
+                }
+                r.on_hover_text("File d'attente de la soirée : glisse un morceau ici pour l'ajouter");
             }
         }
         ui.add_space(8.0);
     }
 
+    /// File d'attente de la soirée : glisser pour réordonner, charger, ordonner automatiquement.
+    fn queue_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        ui.horizontal(|ui| {
+            self.tabs(ui, s, acts);
+            if ui
+                .add(pill("ORDONNER", false, GOLD))
+                .on_hover_text("Range la file pour enchaîner en douceur : tempo et tonalité compatibles avec ce qui joue, énergie qui monte")
+                .clicked()
+            {
+                acts.op(|c, sh| c.queue_order(sh));
+            }
+            if ui
+                .add(pill("CHARGER LE SUIVANT", false, GREEN))
+                .on_hover_text("Le premier de la file part sur un deck libre")
+                .clicked()
+            {
+                acts.op(|c, sh| {
+                    c.queue_next(None, sh);
+                });
+            }
+            let mut auto = s.queue_auto;
+            if ui
+                .checkbox(&mut auto, "chargement auto")
+                .on_hover_text("Le deck d'en face reçoit le suivant dès qu'il est libre (l'automix suit aussi la file)")
+                .changed()
+            {
+                acts.cmd(format!("file auto {}", on_off(auto)));
+            }
+            if !s.queue.is_empty() && ui.add(pill("VIDER", false, RED)).clicked() {
+                acts.op(|c, _| c.queue_clear());
+            }
+        });
+        ui.add_space(2.0);
+        if s.queue.is_empty() {
+            ui.add_space(16.0);
+            ui.vertical_centered(|ui| {
+                let r = ui.label(
+                    RichText::new("File vide : glisse des morceaux ici (ou sur l'onglet FILE), ou clic droit → « Ajouter à la file d'attente »")
+                        .color(DIM),
+                );
+                drop_into_queue(ui, &r, 0, acts);
+            });
+            return;
+        }
+        let (left, right) = (self.left, self.right);
+        const ROW: f32 = 24.0;
+        egui::ScrollArea::vertical()
+            .id_salt("file")
+            .auto_shrink([false; 2])
+            .show_rows(ui, ROW, s.queue.len(), |ui, range| {
+                for i in range {
+                    let q = &s.queue[i];
+                    let id = ui.scope_id().with(("file", i));
+                    let resp = ui
+                        .dnd_drag_source(id, q.path.clone(), |ui| {
+                            ui.horizontal(|ui| {
+                                ui.set_min_height(ROW - 4.0);
+                                cell(ui, 18.0, ROW - 4.0, false, RichText::new("≡").color(DIM));
+                                cell(ui, 26.0, ROW - 4.0, true, RichText::new(format!("{}", i + 1)).color(if i == 0 { GOLD } else { DIM }));
+                                let name = RichText::new(&q.name).color(if q.missing { RED } else if i == 0 { TEXT } else { TEXT.gamma_multiply(0.85) });
+                                let w = (ui.available_width() - 340.0).max(120.0);
+                                cell(ui, w, ROW - 4.0, false, if i == 0 { name.strong() } else { name });
+                                cell(ui, 54.0, ROW - 4.0, true, RichText::new(q.bpm.map(|b| format!("{b:.1}")).unwrap_or_else(|| "?".into())).monospace());
+                                cell(ui, 40.0, ROW - 4.0, true, RichText::new(q.key.clone().unwrap_or_default()).color(TEAL));
+                                ui.add_space(6.0);
+                                energy_bars(ui, Vec2::new(40.0, 13.0), q.energy, Sense::hover());
+                            })
+                            .response
+                        })
+                        .response;
+                    drop_into_queue(ui, &resp, i, acts);
+                    // Boutons à droite de la ligne (hors de la zone qu'on attrape).
+                    let r = resp.rect;
+                    let mut x = ui.max_rect().right() - 4.0;
+                    let buttons = [
+                        ("×".to_string(), RED, None),
+                        (format!("→{}", deck_letter(right)), DECK[right], Some(right)),
+                        (format!("→{}", deck_letter(left)), DECK[left], Some(left)),
+                    ];
+                    for (text, color, deck) in buttons {
+                        let w = if deck.is_none() { 26.0 } else { 44.0 };
+                        let b = egui::Rect::from_min_size(egui::pos2(x - w, r.top() + 1.0), Vec2::new(w, r.height() - 2.0));
+                        x -= w + 4.0;
+                        let hover = match deck {
+                            None => "Retirer de la file".to_string(),
+                            Some(d) => format!("Charger sur le deck {}", deck_letter(d)),
+                        };
+                        if ui.place(b, pill(&text, false, color)).on_hover_text(hover).clicked() {
+                            let p = q.path.clone();
+                            match deck {
+                                None => acts.op(move |c, _| {
+                                    if let Some(n) = c.queue.iter().position(|x| *x == p) {
+                                        c.queue_remove(n);
+                                    }
+                                }),
+                                Some(d) => acts.op(move |c, sh| {
+                                    if let Err(e) = c.load_checked(d, &p, sh, false) {
+                                        crate::live::say(format!("  ✗ {e}"));
+                                    }
+                                }),
+                            }
+                        }
+                    }
+                }
+            });
+
+    }
+
     fn tracks_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal(|ui| {
-            self.tabs(ui, s);
+            self.tabs(ui, s, acts);
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
                     .hint_text("🔍 titre, artiste, dossier…  (@liste)")
@@ -2457,6 +2677,10 @@ impl Gui {
                     dirty = true;
                 }
                 ui.separator();
+                if ui.add(pill("+ FILE", false, GOLD)).on_hover_text("Ajoute ce morceau à la file d'attente de la soirée").clicked() {
+                    let p = row.path.clone();
+                    acts.op(move |c, _| c.queue_add(&p));
+                }
                 egui::ComboBox::from_id_salt("dans-liste").selected_text("+ liste").width(110.0).show_ui(ui, |ui| {
                     if s.crates.is_empty() {
                         ui.label(RichText::new("crée d'abord une liste (à gauche)").color(DIM));
@@ -2651,6 +2875,12 @@ impl Gui {
                             load(right, acts);
                             ui.close();
                         }
+                        ui.separator();
+                        if ui.button("Ajouter à la file d'attente").clicked() {
+                            let p = row.path.clone();
+                            acts.op(move |c, _| c.queue_add(&p));
+                            ui.close();
+                        }
                         if !s.crates.is_empty() {
                             ui.separator();
                             ui.menu_button("Ajouter à une liste", |ui| {
@@ -2766,7 +2996,7 @@ impl Gui {
             self.fetch_playlists();
         }
         ui.horizontal(|ui| {
-            self.tabs(ui, s);
+            self.tabs(ui, s, acts);
             if s.spotify {
                 if ui.add_enabled(!busy, egui::Button::new(if busy { "lecture…" } else { "↻ Mes playlists" })).clicked() {
                     self.fetch_playlists();
@@ -2906,7 +3136,7 @@ impl Gui {
 
     fn requests_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal(|ui| {
-            self.tabs(ui, s);
+            self.tabs(ui, s, acts);
             match &s.requests {
                 Some((url, reqs)) => {
                     ui.hyperlink_to(url, url);
@@ -2978,7 +3208,7 @@ impl Gui {
 
     fn sampler_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal(|ui| {
-            self.tabs(ui, s);
+            self.tabs(ui, s, acts);
             ui.label(RichText::new("volume").color(DIM));
             let mut vol = s.pad_vol;
             if ui.add(egui::Slider::new(&mut vol, 0.0..=2.0).show_value(false)).changed() {
@@ -3063,7 +3293,7 @@ impl Gui {
     /// Rack d'effets du master : un bloc par effet (marche, dosage, temps), calés sur le tempo.
     fn fx_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal(|ui| {
-            self.tabs(ui, s);
+            self.tabs(ui, s, acts);
             if ui.add_enabled(s.mfx.iter().any(|u| u.0), egui::Button::new("Tout couper")).clicked() {
                 acts.cmd("effet off");
             }
@@ -3141,14 +3371,253 @@ fn qr_code(ui: &mut Ui, text: &str, size: f32) {
     }
 }
 
+/// Éditeur du code d'un set .dj, dans la fenêtre.
+struct Editor {
+    deck: usize,
+    path: PathBuf,
+    name: String,
+    text: String,
+    /// Le fichier tel qu'on l'a lu ou enregistré : pour voir s'il change ailleurs (VS Code…).
+    disk: String,
+    /// Vérification du texte : pistes et remarques, ou (ligne, erreur).
+    check: Result<(usize, Vec<String>), (usize, String)>,
+    checked: String,
+    /// Le fichier a changé sur le disque pendant qu'on modifiait ici.
+    conflict: Option<String>,
+    polled: Instant,
+}
+
+/// Coloration du code .dj : commentaires, motifs entre guillemets, nombres, noms de pistes, mots du langage.
+fn dj_layout(text: &str, err_line: Option<usize>, track: Color32) -> egui::text::LayoutJob {
+    use egui::text::{LayoutJob, TextFormat};
+    let font = egui::FontId::monospace(13.0);
+    let mut job = LayoutJob::default();
+    let keyword = |w: &str| crate::lang::PARAM_NAMES.split(' ').chain(crate::lang::TRACK_KEYS.split(' ')).any(|k| k == w);
+    const SOUNDS: [&str; 14] = ["sine", "saw", "square", "tri", "supersaw", "noise", "pluck", "fm", "sin", "sqr", "rand", "up", "down", "updown"];
+    for (n, line) in text.split_inclusive('\n').enumerate() {
+        let bg = if err_line == Some(n + 1) { Color32::from_rgba_unmultiplied(255, 72, 72, 46) } else { Color32::TRANSPARENT };
+        let mut put = |s: &str, color: Color32| {
+            job.append(s, 0.0, TextFormat { font_id: font.clone(), color, background: bg, ..Default::default() });
+        };
+        let indented = line.starts_with([' ', '\t']);
+        let mut first = true;
+        let mut rest = line;
+        while !rest.is_empty() {
+            let c = rest.chars().next().unwrap_or(' ');
+            let take = |rest: &str, keep: &dyn Fn(char) -> bool| rest.char_indices().find(|(_, ch)| !keep(*ch)).map_or(rest.len(), |(i, _)| i);
+            if rest.starts_with("//") {
+                let end = rest.find('\n').unwrap_or(rest.len());
+                put(&rest[..end], DIM);
+                rest = &rest[end..];
+            } else if c == '"' {
+                let end = rest[1..].find(['"', '\n']).map_or(rest.len(), |i| i + 2).min(rest.len());
+                put(&rest[..end], GOLD);
+                rest = &rest[end..];
+                first = false;
+            } else if c.is_ascii_digit() || (matches!(c, '-' | '.') && rest[1..].starts_with(|d: char| d.is_ascii_digit())) {
+                let end = 1 + take(&rest[1..], &|ch| ch.is_ascii_digit() || ch == '.');
+                put(&rest[..end], TEAL);
+                rest = &rest[end..];
+                first = false;
+            } else if c.is_alphabetic() || c == '_' {
+                let end = take(rest, &|ch| ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '.'));
+                let w = &rest[..end];
+                let color = if first && !indented {
+                    if crate::lang::MASTER_KEYS.contains(&w) || matches!(w, "scene" | "map") { BLUE } else { track }
+                } else if keyword(w) || w == "every" {
+                    VIOLET
+                } else if SOUNDS.contains(&w) {
+                    ORANGE
+                } else {
+                    TEXT
+                };
+                put(w, color);
+                rest = &rest[end..];
+                first = false;
+            } else {
+                let end = c.len_utf8();
+                put(&rest[..end], if c.is_whitespace() { TEXT } else { DIM });
+                rest = &rest[end..];
+            }
+        }
+    }
+    job
+}
+
+impl Gui {
+    /// Ouvre l'éditeur sur le set du deck `d`.
+    fn open_editor(&mut self, d: usize, path: &Path, name: &str) {
+        let text = match std::fs::read_to_string(path) {
+            Ok(t) => t,
+            Err(e) => {
+                crate::live::say(format!("  ✗ {} : {e}", path.display()));
+                return;
+            }
+        };
+        let mut ed = Editor {
+            deck: d,
+            path: path.to_path_buf(),
+            name: name.to_string(),
+            disk: text.clone(),
+            text,
+            check: Ok((0, Vec::new())),
+            checked: String::from("\u{0}"),
+            conflict: None,
+            polled: Instant::now(),
+        };
+        self.recheck(&mut ed);
+        self.editor = Some(ed);
+    }
+
+    fn recheck(&self, ed: &mut Editor) {
+        if ed.checked == ed.text {
+            return;
+        }
+        let r = self.ctl.lock().unwrap().check_set_src(ed.deck, &ed.text);
+        ed.check = r.map_err(|e| (e.line, e.msg));
+        ed.checked = ed.text.clone();
+    }
+
+    fn editor_window(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
+        let Some(mut ed) = self.editor.take() else { return };
+        // Le set a quitté le deck : l'éditeur se ferme.
+        let still = matches!(&s.decks[ed.deck].content, Content::Set { path, .. } if *path == ed.path);
+        if !still {
+            return;
+        }
+        // Le fichier modifié ailleurs : repris tel quel si on n'a rien changé ici, sinon on demande.
+        if ed.polled.elapsed() > Duration::from_millis(800) {
+            ed.polled = Instant::now();
+            if let Ok(now) = std::fs::read_to_string(&ed.path)
+                && now != ed.disk
+            {
+                if ed.text == ed.disk {
+                    ed.text = now.clone();
+                    ed.disk = now;
+                } else if ed.conflict.as_ref() != Some(&now) && now != ed.text {
+                    ed.conflict = Some(now);
+                }
+            }
+        }
+        self.recheck(&mut ed);
+        let d = ed.deck;
+        let dirty = ed.text != ed.disk;
+        let mut open = true;
+        let mut save = ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S)));
+        // Ouvert du côté de l'autre deck : celui qu'on code reste visible (scènes, pistes).
+        let screen = ctx.content_rect();
+        let x = if self.left == d { screen.center().x + 8.0 } else { screen.left() + 16.0 };
+        egui::Window::new(RichText::new(format!("Code — {} (deck {})", ed.name, deck_letter(d))).color(DECK[d]))
+            .open(&mut open)
+            .default_pos(egui::pos2(x, screen.top() + 90.0))
+            .default_size(Vec2::new(640.0, 460.0))
+            .min_size(Vec2::new(360.0, 200.0))
+            .collapsible(true)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    match &ed.check {
+                        Ok((n, w)) if w.is_empty() => {
+                            ui.label(RichText::new(format!("✓ {n} piste{}", if *n > 1 { "s" } else { "" })).color(GREEN));
+                        }
+                        Ok((n, w)) => {
+                            ui.label(RichText::new(format!("✓ {n} piste{}", if *n > 1 { "s" } else { "" })).color(GREEN));
+                            ui.label(RichText::new(format!("⚠ {}", w.join(" · "))).color(ORANGE));
+                        }
+                        Err((line, msg)) => {
+                            ui.label(RichText::new(format!("✗ ligne {line} : {msg}")).color(RED));
+                        }
+                    }
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        let label = if dirty { "ENREGISTRER (Ctrl+S)" } else { "ENREGISTRÉ" };
+                        let tip = if ed.check.is_err() {
+                            "Il reste une erreur : le fichier sera écrit, mais l'ancienne version continuera de jouer"
+                        } else {
+                            "Écrit le fichier : le nouveau code entre à la prochaine mesure"
+                        };
+                        if ui.add_enabled(dirty, pill(label, dirty, GREEN)).on_hover_text(tip).clicked() {
+                            save = true;
+                        }
+                        if dirty && ui.add(pill("ANNULER LES MODIFS", false, DIM)).clicked() {
+                            ed.text = ed.disk.clone();
+                        }
+                    });
+                });
+                if let Some(other) = ed.conflict.clone() {
+                    egui::Frame::new().fill(Color32::from_rgb(60, 40, 10)).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Le fichier a changé ailleurs pendant que tu modifiais ici.").color(ORANGE));
+                            if ui.button("Prendre la version du disque").clicked() {
+                                ed.text = other.clone();
+                                ed.disk = other.clone();
+                                ed.conflict = None;
+                            }
+                            if ui.button("Garder la mienne").clicked() {
+                                ed.disk = other.clone();
+                                ed.conflict = None;
+                            }
+                        });
+                    });
+                }
+                let err_line = ed.check.as_ref().err().map(|(l, _)| *l);
+                let color = DECK[d];
+                // Pas de retour à la ligne : les colonnes des sets restent alignées (défilement horizontal).
+                let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
+                    let mut job = dj_layout(buf.as_str(), err_line, color);
+                    job.wrap.max_width = f32::INFINITY;
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+                egui::ScrollArea::both().id_salt(("code", d)).auto_shrink([false; 2]).show(ui, |ui| {
+                    ui.add(
+                        egui::TextEdit::multiline(&mut ed.text)
+                            .code_editor()
+                            .desired_width(f32::INFINITY)
+                            .desired_rows(18)
+                            .lock_focus(true)
+                            .layouter(&mut layouter),
+                    );
+                });
+            });
+        if save && ed.text != ed.disk {
+            let src = ed.text.clone();
+            ed.disk = src.clone();
+            ed.conflict = None;
+            acts.op(move |c, _| {
+                if let Err(e) = c.save_set_src(d, &src) {
+                    crate::live::say(format!("  ✗ {e}"));
+                }
+            });
+        }
+        if open {
+            self.editor = Some(ed);
+        }
+    }
+}
+
+/// Une ligne de la file (ou la file vide) reçoit un morceau glissé : il prend cette place.
+fn drop_into_queue(ui: &Ui, r: &egui::Response, at: usize, acts: &mut Acts) {
+    if r.dnd_hover_payload::<PathBuf>().is_some() {
+        let y = r.rect.top();
+        ui.painter().hline(r.rect.x_range(), y, egui::Stroke::new(2.0, GOLD));
+    }
+    if let Some(p) = r.dnd_release_payload::<PathBuf>() {
+        let p = (*p).clone();
+        acts.op(move |c, _| c.queue_insert(&p, at));
+    }
+}
+
+/// Deck qui joue un set .dj : versions, scènes, pistes, erreur. Rend `true` si on clique « CODE ».
+#[allow(clippy::too_many_arguments)]
 fn set_deck(
     ui: &mut Ui,
     d: usize,
-    versions: usize,
-    cursor: usize,
+    (versions, cursor): (usize, usize),
     tracks: &[(String, bool)],
+    (scenes, current): (&[String], Option<&str>),
+    error: Option<&str>,
+    editing: bool,
     acts: &mut Acts,
-) {
+) -> bool {
+    let mut code = false;
     ui.horizontal(|ui| {
         ui.label(RichText::new(format!("version {} / {}", cursor + 1, versions.max(1))).color(DIM));
         if ui
@@ -3167,8 +3636,33 @@ fn set_deck(
         if ui.add(pill("■ stop", false, RED)).clicked() {
             acts.cmd("stop");
         }
+        if ui
+            .add(pill("✎ CODE", editing, VIOLET))
+            .on_hover_text("Modifier le code du set ici, vérifié pendant qu'on tape")
+            .clicked()
+        {
+            code = true;
+        }
     });
-    ui.add_space(6.0);
+    if let Some(e) = error {
+        ui.label(RichText::new(format!("✗ {e} — l'ancienne version joue toujours")).small().color(RED));
+    }
+    if !scenes.is_empty() {
+        ui.add_space(4.0);
+        ui.label(RichText::new("Scènes (à la prochaine mesure)").small().color(DIM));
+        ui.horizontal_wrapped(|ui| {
+            for name in scenes {
+                let full = if d == 0 { name.clone() } else { format!("{}.{name}", deck_letter(d).to_ascii_lowercase()) };
+                if ui.add(pill(name, current == Some(full.as_str()), GOLD)).clicked() {
+                    acts.cmd(format!("scene {full}"));
+                }
+            }
+            if ui.add(pill("tout", false, DIM)).on_hover_text("Toutes les pistes de ce deck").clicked() {
+                acts.op(move |c, _| c.scene_all_deck(d));
+            }
+        });
+    }
+    ui.add_space(4.0);
     ui.label(
         RichText::new("Pistes (clic : coupe / rétablit)")
             .small()
@@ -3182,14 +3676,7 @@ fn set_deck(
             }
         }
     });
-    ui.add_space(6.0);
-    ui.label(
-        RichText::new(
-            "Modifie le fichier .dj et sauvegarde : le changement tombe sur la mesure suivante.",
-        )
-        .small()
-        .color(DIM),
-    );
+    code
 }
 
 fn input_deck(ui: &mut Ui, follow: bool, level: f32, acts: &mut Acts) {

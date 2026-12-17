@@ -219,9 +219,15 @@ pub struct DeckFile {
     /// Version qu'on vient de réécrire dans le fichier (back / fwd) : ne pas l'empiler.
     restoring: Option<usize>,
     pub file_name: String,
+    /// Erreur de la dernière lecture du fichier (l'ancienne version joue toujours).
+    pub error: Option<String>,
 }
 
 impl DeckFile {
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
     fn new(path: PathBuf) -> DeckFile {
         let samples_dir = path.parent().map(|p| p.join("samples")).unwrap_or_else(|| PathBuf::from("samples"));
         let file_name = path.file_name().map(|f| f.to_string_lossy().into_owned()).unwrap_or_default();
@@ -237,6 +243,7 @@ impl DeckFile {
             cursor: 0,
             restoring: None,
             file_name,
+            error: None,
         }
     }
 }
@@ -313,6 +320,8 @@ enum Planned {
     Eq(usize, usize, f32),
     Vol(usize, f32),
     Xf(f32),
+    Filter(usize, f32),
+    Mfx(usize, bool, f32),
 }
 
 /// Une tranche de la console.
@@ -444,6 +453,14 @@ fn list_target(c: &Control, what: &[&str], shared: &Shared) -> Option<PathBuf> {
     }
 }
 
+/// Nom d'un morceau d'après son fichier.
+fn title_of(p: &Path) -> String {
+    p.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default()
+}
+
+/// Transitions toutes prêtes (`transition NOM`).
+pub const TRANSITIONS: [&str; 7] = ["fondu", "filtre", "echo", "frein", "spinback", "coupure", "reverb"];
+
 /// « gate 1/8 (80%) », « flanger 8 temps (80%) », « effet coupé ».
 pub fn fx_label((kind, beats, amt): (u8, f32, f32)) -> String {
     match kind {
@@ -513,6 +530,10 @@ pub struct Control {
     /// Listes de morceaux (« crates ») et celle où `Inser` ajoute dans la bibliothèque.
     pub crates: Vec<crate::library::Crate>,
     pub crate_cur: String,
+    /// File d'attente de la soirée, chargement automatique, et son fichier.
+    pub queue: Vec<PathBuf>,
+    pub queue_auto: bool,
+    pub queue_file: PathBuf,
     /// Notes de préparation (étoiles, énergie), lues au premier besoin, et leur fichier.
     notes: Option<HashMap<PathBuf, crate::library::Note>>,
     pub notes_file: PathBuf,
@@ -535,6 +556,8 @@ pub struct Control {
     pub mixing: Option<(usize, usize, f64, f64)>,
     /// Ce que la transition va changer sur la console, et quand (pour l'affichage).
     planned: Vec<(f64, Planned)>,
+    /// Ce qu'une transition à effets (filtre, reverb) remet en place si on l'annule : deck, filtre, reverb du master.
+    mix_fx: Option<(usize, f32, (bool, f32, f32))>,
     /// Automix : actif (avec une liste ou les suggestions), longueur des transitions en mesures.
     pub automix: Option<Option<String>>,
     pub mix_bars: f32,
@@ -660,6 +683,9 @@ impl Control {
             library: Vec::new(),
             crates: Vec::new(),
             crate_cur: "favoris".into(),
+            queue: Vec::new(),
+            queue_auto: false,
+            queue_file: media::data_dir().join("file-attente.m3u8"),
             notes: None,
             notes_file: crate::library::notes_file(),
             quantize: true,
@@ -671,6 +697,7 @@ impl Control {
             sr: 48000.0,
             fx: [(0, 0.125, 0.8); DECKS],
             mixing: None,
+            mix_fx: None,
             planned: Vec::new(),
             automix: None,
             mix_bars: 16.0,
@@ -743,6 +770,32 @@ impl Control {
         }
         self.scene = Some(name.to_string());
         say(format!("  scène {name} : {} — à la prochaine mesure", if keep.is_empty() { "silence".into() } else { keep.join(" ") }));
+    }
+
+    /// Toutes les pistes d'un seul deck reviennent (le bouton « tout » d'un deck).
+    pub fn scene_all_deck(&mut self, deck: usize) {
+        let Some(d) = self.decks[deck].as_ref() else { return };
+        let names: Vec<String> = d.tracks.iter().map(|t| t.name.clone()).collect();
+        for t in names {
+            self.mutes.remove(&t);
+            let _ = self.tx.send(Cmd::QueueMute { hash: name_hash(&t), on: false });
+        }
+        self.scene = None;
+        say(format!("  {} : toutes les pistes à la prochaine mesure", deck_letter(deck)));
+    }
+
+    /// Vérifie un code de set sans le jouer (l'éditeur de la fenêtre) : pistes et remarques, ou l'erreur.
+    pub fn check_set_src(&self, deck: usize, src: &str) -> Result<(usize, Vec<String>), lang::LangError> {
+        let bank = self.decks[deck].as_ref().map(|d| d.bank.clone()).unwrap_or_default();
+        lang::parse(src, bank).map(|s| (s.tracks.len(), s.warnings))
+    }
+
+    /// Enregistre le code d'un set depuis l'éditeur de la fenêtre ; il entre à la prochaine mesure.
+    pub fn save_set_src(&mut self, deck: usize, src: &str) -> Result<(), String> {
+        let path = self.decks[deck].as_ref().map(|d| d.path.clone()).ok_or("pas de set sur ce deck")?;
+        std::fs::write(&path, src).map_err(|e| format!("{} : {e}", path.display()))?;
+        self.reload_deck(deck, false);
+        Ok(())
     }
 
     /// Noms des scènes des deux decks (`b.` devant celles du deck B).
@@ -845,6 +898,7 @@ impl Control {
     pub fn tick(&mut self, shared: &Shared, dt: f32) {
         self.mix_tick(shared);
         self.automix_tick(shared);
+        self.queue_tick(shared);
         self.now_tick(shared);
         self.night_tick(shared, dt);
         self.crowd_tick(shared);
@@ -1151,6 +1205,7 @@ impl Control {
         let tag = if dual || deck > 0 { format!("[{}] ", deck_letter(deck)) } else { String::new() };
         match lang::parse(&src, d.bank.clone()) {
             Ok(mut set) => {
+                d.error = None;
                 for t in &mut set.tracks {
                     t.name = qualify(deck, &t.name);
                     t.hash = name_hash(&t.name);
@@ -1205,7 +1260,10 @@ impl Control {
                 let _ = self.tx.send(Cmd::Load { deck, set: Box::new(set) });
                 self.rebuild();
             }
-            Err(e) => say(format!("  {tag}✗ {e}   (l'ancien code continue de jouer)")),
+            Err(e) => {
+                d.error = Some(e.to_string());
+                say(format!("  {tag}✗ {e}   (l'ancien code continue de jouer)"));
+            }
         }
     }
 
@@ -1271,6 +1329,11 @@ impl Control {
         self.logged[deck] = false;
         let placeholder = media::Meta { bpm: 120.0, ..Default::default() };
         self.media[deck] = Some(TrackDeck { path: path.clone(), name: name.clone(), meta: placeholder, secs: 0.0, loading: true, wave: None, parts: None });
+        // Chargé (d'où qu'il vienne) : il sort de la file d'attente.
+        if self.queue.contains(&path) {
+            self.queue.retain(|q| *q != path);
+            self.queue_save();
+        }
         let dl = deck_letter(deck);
         say(format!("  ⏳ {dl} : chargement de « {name} » (décodage et analyse du tempo)…"));
         let me = self.me.clone();
@@ -1449,15 +1512,20 @@ impl Control {
     /// Le morceau auquel comparer les suggestions : celui qui mène le tempo s'il joue,
     /// sinon le premier qu'on entend dans la salle, sinon le premier qui joue.
     pub fn mix_target(&self, shared: &Shared) -> Option<(usize, crate::library::Target)> {
-        let playing: Vec<usize> = (0..DECKS).filter(|&d| self.track(d).is_some() && shared.deck(d).playing).collect();
+        // Sans `track()` : appelé à chaque tick, il ne doit rien dire des decks vides.
+        let ready = |d: usize| self.media[d].as_ref().is_some_and(|m| !m.loading);
+        let playing: Vec<usize> = (0..DECKS).filter(|&d| ready(d) && shared.deck(d).playing).collect();
         let d = playing
             .iter()
             .copied()
             .find(|&d| shared.deck(d).leader)
             .or_else(|| playing.iter().copied().find(|&d| self.audible(d, shared)))
             .or_else(|| playing.first().copied())?;
-        self.track(d)?;
-        Some((d, crate::library::Target { bpm: shared.deck(d).bpm as f64, key: self.deck_key(d) }))
+        let bpm = match shared.deck(d).bpm as f64 {
+            b if b > 0.0 => b,
+            _ => self.media[d].as_ref().map_or(0.0, |m| m.meta.bpm),
+        };
+        Some((d, crate::library::Target { bpm, key: self.deck_key(d) }))
     }
 
     /// Recherche dans la bibliothèque. `@liste mots` : dans une liste seulement.
@@ -1562,6 +1630,182 @@ impl Control {
                 self.crate_cur = name.to_string();
             }
             Err(e) => say(format!("  ✗ {e}")),
+        }
+    }
+
+    // ─── File d'attente de la soirée ────────────────────────────────────────
+
+    /// Relit la file gardée (un .m3u8, lisible par les autres logiciels).
+    pub fn queue_load(&mut self) {
+        if let Some(c) = crate::library::Crate::read(&self.queue_file, false) {
+            self.queue = c.paths;
+        }
+    }
+
+    fn queue_save(&self) {
+        let mut s = String::from("#EXTM3U\n");
+        for p in &self.queue {
+            s.push_str(&p.to_string_lossy());
+            s.push('\n');
+        }
+        if let Some(dir) = self.queue_file.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if let Err(e) = std::fs::write(&self.queue_file, s) {
+            say(format!("  ✗ file d'attente non enregistrée : {e}"));
+        }
+    }
+
+    pub fn queue_add(&mut self, path: &Path) {
+        if let Some(i) = self.queue.iter().position(|p| p == path) {
+            say(format!("  « {} » est déjà dans la file (n° {})", title_of(path), i + 1));
+            return;
+        }
+        self.queue.push(path.to_path_buf());
+        self.queue_save();
+        say(format!("  + « {} » → file d'attente (n° {})", title_of(path), self.queue.len()));
+    }
+
+    pub fn queue_remove(&mut self, i: usize) {
+        if i < self.queue.len() {
+            let p = self.queue.remove(i);
+            self.queue_save();
+            say(format!("  − « {} » retiré de la file", title_of(&p)));
+        }
+    }
+
+    /// Place un morceau à la position `at` de la file (glissé depuis la bibliothèque ou dans la file).
+    pub fn queue_insert(&mut self, path: &Path, at: usize) {
+        self.queue.retain(|q| q != path);
+        let at = at.min(self.queue.len());
+        self.queue.insert(at, path.to_path_buf());
+        self.queue_save();
+    }
+
+    /// Déplace le morceau `from` à la place `to` (glisser dans la liste).
+    pub fn queue_move(&mut self, from: usize, to: usize) {
+        if from < self.queue.len() && to < self.queue.len() && from != to {
+            let p = self.queue.remove(from);
+            self.queue.insert(to, p);
+            self.queue_save();
+        }
+    }
+
+    pub fn queue_clear(&mut self) {
+        self.queue.clear();
+        self.queue_save();
+        say("  file d'attente vidée");
+    }
+
+    pub fn show_queue(&self) {
+        if self.queue.is_empty() {
+            say("  file d'attente vide : `file add b` (le morceau du deck B), `file add 3` (n° de find / suggest)");
+            return;
+        }
+        let mut s = format!("  file d'attente ({}){} :", self.queue.len(), if self.queue_auto { ", chargement auto" } else { "" });
+        for (i, p) in self.queue.iter().enumerate() {
+            s.push_str(&format!("\n   {:>2}. {}", i + 1, title_of(p)));
+        }
+        say(s);
+    }
+
+    /// Charge le premier morceau de la file sur `deck` (sinon un deck libre) et le retire de la file.
+    pub fn queue_next(&mut self, deck: Option<usize>, shared: &Shared) -> bool {
+        while let Some(p) = self.queue.first().cloned() {
+            if !p.is_file() {
+                self.queue.remove(0);
+                self.queue_save();
+                say(format!("  ✗ « {} » introuvable : retiré de la file", title_of(&p)));
+                continue;
+            }
+            let Some(d) = deck.or_else(|| self.free_deck(shared)) else {
+                say("  file : aucun deck libre (arrête ou éjecte un deck)");
+                return false;
+            };
+            return match self.load_checked(d, &p, shared, false) {
+                Ok(()) => {
+                    if self.queue.contains(&p) {
+                        self.queue.retain(|q| *q != p);
+                        self.queue_save();
+                    }
+                    say(format!("  file → {} : « {} »{}", deck_letter(d), title_of(&p), if self.queue.is_empty() { " (c'était le dernier)".to_string() } else { format!(" ({} encore)", self.queue.len()) }));
+                    true
+                }
+                Err(e) => {
+                    say(format!("  ✗ {e}"));
+                    false
+                }
+            };
+        }
+        say("  file d'attente vide");
+        false
+    }
+
+    /// Réordonne la file : chaque morceau après celui qui se mixe le mieux avec le précédent
+    /// (tempo, tonalité), en préférant une énergie qui monte doucement. Part du morceau qui joue.
+    pub fn queue_order(&mut self, shared: &Shared) {
+        if self.queue.len() < 2 {
+            say("  file : rien à ordonner");
+            return;
+        }
+        let notes = self.notes_mut().clone();
+        let entry = |p: &PathBuf| self.library.iter().find(|e| e.path == *p).cloned().unwrap_or_else(|| crate::library::Entry::new(p.parent().unwrap_or(Path::new("")), p.clone()));
+        let energy = |p: &Path| notes.get(p).map_or(0, |n| n.energy);
+        let mut rest: Vec<(PathBuf, crate::library::Entry)> = self.queue.iter().map(|p| (p.clone(), entry(p))).collect();
+        let mut cur = self.mix_target(shared).map(|(d, t)| (t, self.media[d].as_ref().map_or(0, |m| energy(&m.path))));
+        let mut out = Vec::new();
+        while !rest.is_empty() {
+            let rank = |(p, e): &(PathBuf, crate::library::Entry)| -> f32 {
+                let en = energy(p);
+                match &cur {
+                    // Pas de point de départ : on commence calme.
+                    None => -(en as f32) * 0.1 + e.meta.as_ref().map_or(-1.0, |_| 0.0),
+                    Some((t, e0)) => {
+                        let mix = crate::library::score(e, t).unwrap_or(-0.5);
+                        let step = if en == 0 || *e0 == 0 {
+                            0.0
+                        } else {
+                            match en as i32 - *e0 as i32 {
+                                0 | 1 => 0.15,
+                                d if d < 0 => -0.1 * (-d) as f32,
+                                d => -0.05 * (d - 1) as f32,
+                            }
+                        };
+                        mix + step
+                    }
+                }
+            };
+            let best = (0..rest.len()).max_by(|&a, &b| rank(&rest[a]).total_cmp(&rank(&rest[b])).then(b.cmp(&a))).unwrap_or(0);
+            let (p, e) = rest.remove(best);
+            if let Some(m) = &e.meta {
+                cur = Some((crate::library::Target { bpm: m.bpm, key: m.tonality() }, energy(&p)));
+            }
+            out.push(p);
+        }
+        self.queue = out;
+        self.queue_save();
+        let names: Vec<String> = self.queue.iter().take(6).map(|p| title_of(p)).collect();
+        say(format!("  file ordonnée (tempo, tonalité, énergie qui monte) : {}{}", names.join(" → "), if self.queue.len() > 6 { " → …" } else { "" }));
+    }
+
+    /// Chargement automatique : le deck d'en face reçoit le suivant de la file dès qu'il est libre.
+    fn queue_tick(&mut self, shared: &Shared) {
+        if !self.queue_auto || self.queue.is_empty() || self.mixing.is_some() || self.automix.is_some() {
+            return;
+        }
+        let Some((cur, _)) = self.mix_target(shared) else { return };
+        let next = if cur == 0 { 1 } else { 0 };
+        if self.decks[next].is_some() || self.input_deck == Some(next) || shared.deck(next).playing || shared.deck(next).waiting {
+            return;
+        }
+        let free = match &self.media[next] {
+            None => true,
+            Some(m) if m.loading => false,
+            // Un morceau déjà passé ce soir : on le remplace.
+            Some(m) => self.tracklist.contains(&m.path),
+        };
+        if free {
+            self.queue_next(Some(next), shared);
         }
     }
 
@@ -1969,6 +2213,12 @@ impl Control {
         let _ = self.tx.send(Cmd::At { beat, what });
     }
 
+    /// Filtre d'un deck programmé, suivi par la console affichée.
+    fn timed_filter(&mut self, beat: f64, d: usize, x: f32) {
+        self.timed(beat, Timed::Deck(d, DeckOp::Filter(x)));
+        self.planned.push((beat, Planned::Filter(d, x)));
+    }
+
     /// `mix a b 16` : transition de `from` vers `to` sur `bars` mesures, à partir de la
     /// prochaine mesure. `to` part synchronisé, basses coupées ; crossfader (ou volumes) en
     /// fondu ; à mi-chemin les basses passent de l'un à l'autre ; à la fin, `from` s'arrête.
@@ -2043,9 +2293,189 @@ impl Control {
         true
     }
 
+    /// L'autre deck d'une transition : un morceau prêt, de préférence à l'arrêt et de l'autre côté du crossfader.
+    pub fn other_deck(&self, from: usize, shared: &Shared) -> Option<usize> {
+        let ready = |d: usize| d != from && self.media[d].as_ref().is_some_and(|m| !m.loading);
+        let side = self.strips[from].assign;
+        let opposite = |d: usize| matches!((side, self.strips[d].assign), (SIDE_A, SIDE_B) | (SIDE_B, SIDE_A));
+        let mut v: Vec<usize> = (0..DECKS).filter(|&d| ready(d)).collect();
+        v.sort_by_key(|&d| (shared.deck(d).playing, !opposite(d), d));
+        v.first().copied()
+    }
+
+    /// Passe la salle de `from` à `to` à partir du temps `at`, en `bars` mesures (0 : coupure nette).
+    fn plan_fade(&mut self, from: usize, to: usize, at: f64, bars: f64) {
+        let (sa, sb) = (self.strips[from].assign, self.strips[to].assign);
+        let end = at + bars * 4.0;
+        if (sa == SIDE_A && sb == SIDE_B) || (sa == SIDE_B && sb == SIDE_A) {
+            let target = if sb == SIDE_B { 1.0 } else { 0.0 };
+            self.timed(at, Timed::Xfade { to: target, bars: bars as f32 });
+            self.planned.push((end, Planned::Xf(target)));
+            return;
+        }
+        let (vf, vt) = (self.strips[from].vol, self.strips[to].vol.max(0.5));
+        self.set_vol(to, 0.0);
+        let steps = ((bars * 4.0) as usize).max(1);
+        for k in 1..=steps {
+            let t = k as f32 / steps as f32;
+            let when = if bars == 0.0 { at } else { at + bars * 4.0 * t as f64 };
+            self.timed(when, Timed::Deck(to, DeckOp::Vol(vt * t)));
+            self.timed(when, Timed::Deck(from, DeckOp::Vol(vf * (1.0 - t))));
+        }
+        self.planned.push((end, Planned::Vol(to, vt)));
+        // Le volume de `from` revient une fois arrêté (pour le prochain morceau).
+        self.timed(end + 2.0, Timed::Deck(from, DeckOp::Vol(vf)));
+        self.planned.push((end + 2.0, Planned::Vol(from, vf)));
+    }
+
+    /// Lance `to` pile sur le temps `at` (son « 1 » sur le « 1 » du set).
+    fn plan_start(&mut self, to: usize, at: f64, shared: &Shared) {
+        if !shared.deck(to).playing && !shared.deck(to).waiting {
+            self.timed(at - 0.5, Timed::Deck(to, DeckOp::Toggle));
+        }
+    }
+
+    /// Transitions toutes prêtes, sur la prochaine mesure : fondu, filtre, écho, frein, spinback, coupure, reverb.
+    /// `decks` : (de, vers) ; sinon du morceau qui mène vers l'autre deck prêt. `bars` : durée (fondu, filtre, reverb).
+    pub fn transition(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, shared: &Shared) -> bool {
+        let kind = match crate::library::fold(kind).as_str() {
+            "fondu" | "mix" | "fade" => "fondu",
+            "filtre" | "filter" => "filtre",
+            "echo" => "echo",
+            "frein" | "brake" => "frein",
+            "spinback" | "spin" => "spinback",
+            "coupure" | "coupe" | "cut" => "coupure",
+            "reverb" => "reverb",
+            k => {
+                say(format!("  transition inconnue '{k}' — {}{}", TRANSITIONS.join(", "), lang::did_you_mean(k, TRANSITIONS)));
+                return false;
+            }
+        };
+        let from = decks.0.or_else(|| self.mix_target(shared).map(|(d, _)| d));
+        let Some(from) = from else {
+            say("  transition : rien ne joue");
+            return false;
+        };
+        let Some(to) = decks.1.or_else(|| self.other_deck(from, shared)) else {
+            say("  transition : charge d'abord le morceau suivant sur un autre deck");
+            return false;
+        };
+        if kind == "fondu" {
+            return self.mix(from, to, bars.unwrap_or(self.mix_bars), shared);
+        }
+        let (fl, tl) = (deck_letter(from), deck_letter(to));
+        if from == to || self.track(to).is_none() || self.track(from).is_none() {
+            say("  transition : il faut un morceau sur chacun des deux decks");
+            return false;
+        }
+        if !shared.deck(from).playing {
+            say(format!("  transition : {fl} ne joue pas"));
+            return false;
+        }
+        if self.mixing.is_some() {
+            say("  transition : une autre est déjà en cours (`mix cancel` pour l'arrêter)");
+            return false;
+        }
+        let bars = bars.unwrap_or(if matches!(kind, "filtre" | "reverb") { 4.0 } else { 1.0 }).clamp(1.0, 32.0) as f64;
+        let mb = shared.pos_now() * 4.0;
+        let mut b0 = (mb / 4.0).ceil() * 4.0;
+        if b0 - mb < 1.5 {
+            b0 += 4.0;
+        }
+        if !shared.deck(to).sync {
+            self.deck_cmd(to, DeckOp::Sync(true));
+        }
+        self.mix_fx = matches!(kind, "filtre" | "reverb").then(|| (from, self.strips[from].filter, self.mfx[1]));
+        self.set_deck_eq(to, 0, 1.0);
+        let end = match kind {
+            // Le morceau entre d'un coup sur le « 1 », l'autre s'arrête.
+            "coupure" => {
+                self.plan_start(to, b0, shared);
+                self.plan_fade(from, to, b0, 0.0);
+                self.timed(b0, Timed::Deck(from, DeckOp::Pause));
+                b0
+            }
+            // L'écho prend le dernier temps, puis sa traîne passe sur le morceau qui entre.
+            "echo" => {
+                self.echo[from] = 0.0;
+                self.timed(b0 - 1.0, Timed::Deck(from, DeckOp::EchoOut));
+                self.plan_start(to, b0, shared);
+                self.plan_fade(from, to, b0, 0.0);
+                b0
+            }
+            // Une mesure de freinage (ou de spinback), puis le suivant tombe sur le « 1 ».
+            "frein" | "spinback" => {
+                let op = if kind == "frein" { DeckOp::Brake(4.0) } else { DeckOp::Spinback(2.0) };
+                self.timed(b0, Timed::Deck(from, op));
+                self.plan_start(to, b0 + 4.0, shared);
+                self.plan_fade(from, to, b0 + 4.0, 0.0);
+                b0 + 4.0
+            }
+            // Le sortant monte en passe-haut pendant le fondu ; les basses s'échangent à mi-chemin.
+            "filtre" => {
+                let len = bars * 4.0;
+                self.set_deck_eq(to, 0, 0.0);
+                self.plan_start(to, b0, shared);
+                self.plan_fade(from, to, b0, bars);
+                let steps = len as usize;
+                for k in 1..=steps {
+                    let x = 0.85 * k as f32 / steps as f32;
+                    self.timed_filter(b0 + k as f64, from, x);
+                }
+                let mid = b0 + ((len / 2.0) / 4.0).round() * 4.0;
+                self.timed(mid, Timed::Deck(from, DeckOp::Eq(0, 0.0)));
+                self.timed(mid, Timed::Deck(to, DeckOp::Eq(0, 1.0)));
+                self.planned.push((mid, Planned::Eq(from, 0, 0.0)));
+                self.planned.push((mid, Planned::Eq(to, 0, 1.0)));
+                let end = b0 + len;
+                self.timed(end, Timed::Deck(from, DeckOp::Pause));
+                self.timed_filter(end + 1.0, from, 0.0);
+                self.timed(end + 1.0, Timed::Deck(from, DeckOp::Eq(0, 1.0)));
+                self.planned.push((end + 1.0, Planned::Eq(from, 0, 1.0)));
+                end
+            }
+            // La reverb du master monte sur le sortant, qui s'éclaircit ; le suivant entre sur le « 1 »,
+            // la reverb s'arrête avec lui (sa traîne s'éteint seule).
+            _ => {
+                let len = bars * 4.0;
+                let (slot, beats) = (1usize, crate::engine::MFX[1].1);
+                let steps = len as usize;
+                for k in 0..steps {
+                    let t = (k + 1) as f32 / steps as f32;
+                    let amt = 0.25 + 0.75 * t;
+                    self.timed(b0 + k as f64, Timed::Mfx { slot, on: true, amt, beats });
+                    self.planned.push((b0 + k as f64, Planned::Mfx(slot, true, amt)));
+                    self.timed_filter(b0 + k as f64, from, 0.6 * t);
+                }
+                let end = b0 + len;
+                self.plan_start(to, end, shared);
+                self.plan_fade(from, to, end, 0.0);
+                self.timed(end, Timed::Deck(from, DeckOp::Pause));
+                let (was_on, amt, beats) = self.mfx[slot];
+                self.timed(end, Timed::Mfx { slot, on: was_on, amt, beats });
+                self.planned.push((end, Planned::Mfx(slot, was_on, amt)));
+                self.timed_filter(end + 1.0, from, 0.0);
+                end
+            }
+        };
+        self.mixing = Some((from, to, b0, end));
+        let label = match kind {
+            "echo" => "écho".to_string(),
+            "filtre" | "reverb" => format!("{kind} sur {bars} mesure{}", if bars > 1.0 { "s" } else { "" }),
+            k => k.to_string(),
+        };
+        say(format!("  ⇄ transition {label} {fl} → {tl} : à la mesure {}", (b0 / 4.0) as i64 + 1));
+        true
+    }
+
     pub fn mix_cancel(&mut self) {
         let _ = self.tx.send(Cmd::AtClear);
         self.planned.clear();
+        if let Some((d, filter, (on, amt, beats))) = self.mix_fx.take() {
+            self.set_deck_filter(d, filter);
+            self.mfx[1] = (on, amt, beats);
+            let _ = self.tx.send(Cmd::MasterFx { slot: 1, on, amt, beats });
+        }
         if let Some((from, to, ..)) = self.mixing.take() {
             // On laisse les deux decks entendus, basses rétablies.
             self.set_deck_eq(from, 0, 1.0);
@@ -2071,11 +2501,17 @@ impl Control {
                 Planned::Eq(d, b, g) => self.strips[d].eq[b] = g,
                 Planned::Vol(d, v) => self.strips[d].vol = v,
                 Planned::Xf(x) => self.xf = x,
+                Planned::Filter(d, x) => self.strips[d].filter = x,
+                Planned::Mfx(s, on, amt) => {
+                    self.mfx[s].0 = on;
+                    self.mfx[s].1 = amt;
+                }
             }
         }
         if let Some((_, to, _, end)) = self.mixing
             && now >= end + 1.0
         {
+            self.mix_fx = None;
             self.mixing = None;
             say(format!("  ✓ transition finie : {} joue", deck_letter(to)));
         }
@@ -2097,7 +2533,18 @@ impl Control {
         };
         if !ready {
             let skip = |p: &Path| self.tracklist.contains(p) || self.media.iter().flatten().any(|m| m.path == p);
+            // Sans liste : la file d'attente passe avant les suggestions.
+            let queued = if list.is_none() {
+                while self.queue.first().is_some_and(|p| !p.is_file() || skip(p)) {
+                    self.queue.remove(0);
+                }
+                self.queue.first().cloned()
+            } else {
+                None
+            };
+            let from_queue = queued.is_some();
             let pick = match &list {
+                _ if from_queue => queued,
                 Some(name) => self.find_crate(name).and_then(|c| c.paths.iter().find(|p| !skip(p) && p.is_file()).cloned()),
                 None => self.browse("", crate::library::Sort::Suggest, shared).into_iter().map(|i| self.library[i].path.clone()).find(|p| !skip(p)),
             };
@@ -2106,6 +2553,9 @@ impl Control {
                     if let Err(e) = self.load(next, &p) {
                         say(format!("  ✗ automix : {e}"));
                         self.automix = None;
+                    } else if from_queue && self.queue.contains(&p) {
+                        self.queue.retain(|q| *q != p);
+                        self.queue_save();
                     }
                 }
                 None => {
@@ -3330,7 +3780,11 @@ Morceaux
   pad 3 loop 4 boucle.wav  met une boucle de 4 mesures sur le pad 3, jouée calée sur le tempo
   mix a b [16] | mix b     transition de A vers B sur 16 mesures : B part calé, crossfader en fondu, basses échangées à mi-chemin, A s'arrête
   mix cancel | mixbars 8   arrête la transition | longueur par défaut
-  automix [on|off|liste]   enchaîne seul (suggestions, ou une liste) pendant que tu fais une pause
+  tr KIND [D] [D] [N]      transition en un geste : fondu filtre echo frein spinback coupure reverb (N mesures)
+  automix [on|off|liste]   enchaîne seul (la file d'attente, sinon les suggestions, ou une liste) pendant que tu fais une pause
+  file | file add [D|N]    file d'attente de la soirée | ajoute le morceau du deck D (ou le n° N de find / suggest)
+  file ordre | suivant [D] ordonne (tempo, tonalité, énergie qui monte) | charge le suivant
+  file auto on|off         le deck d'en face reçoit le suivant dès qu'il est libre | file del N | move N M | clear
   slip D [on|off]          mode slip : après une boucle ou un roll, le morceau reprend où il en serait
   roll D 1/4 | roll D off  roll : boucle courte tenue, puis retour en place (Alt+R, ou un pad : map note N roll a 1/4)
   quantize on|off          cues et hot cues posés sur le temps le plus proche (actif)
@@ -3809,6 +4263,61 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
                 (_, None) => say("  usage : mix a b 16 | mix b (depuis ce qui joue) | mix cancel"),
             }
         }
+        ["transition" | "tr"] => say(format!(
+            "  transitions : {} — `tr echo b` (vers B depuis ce qui joue), `tr filtre a b 8` (8 mesures), `mix cancel` pour annuler",
+            TRANSITIONS.join(" ")
+        )),
+        ["transition" | "tr", kind, rest @ ..] => {
+            let decks: Vec<usize> = rest.iter().filter_map(|w| deck_of(w)).collect();
+            let nums: Vec<f32> = rest.iter().filter_map(|w| w.parse::<f32>().ok()).collect();
+            if decks.len() > 2 || nums.len() > 1 || decks.len() + nums.len() != rest.len() {
+                say(format!("  usage : transition {} [D] [D] [mesures]", TRANSITIONS.join("|")));
+            } else {
+                let pair = match decks[..] {
+                    [] => (None, None),
+                    [to] => (None, Some(to)),
+                    [from, to] => (Some(from), Some(to)),
+                    _ => unreachable!(),
+                };
+                c.transition(kind, pair, nums.first().copied(), shared);
+            }
+        }
+        ["file" | "queue"] => c.show_queue(),
+        ["file" | "queue", "add" | "ajoute", what @ ..] => match list_target(&c, what, shared) {
+            Some(p) => c.queue_add(&p),
+            None => say("  usage : file add [D | N] (morceau du deck D, ou n° de `find` / `suggest` ; par défaut celui qui joue)"),
+        },
+        ["file" | "queue", "del" | "retire", n] => match n.parse::<usize>() {
+            Ok(n) if (1..=c.queue.len()).contains(&n) => c.queue_remove(n - 1),
+            _ => say("  usage : file del N (n° affiché par `file`)"),
+        },
+        ["file" | "queue", "move" | "bouge", a, b] => match (a.parse::<usize>(), b.parse::<usize>()) {
+            (Ok(a), Ok(b)) if (1..=c.queue.len()).contains(&a) && (1..=c.queue.len()).contains(&b) => {
+                c.queue_move(a - 1, b - 1);
+                c.show_queue();
+            }
+            _ => say("  usage : file move N M"),
+        },
+        ["file" | "queue", "clear" | "vide"] => c.queue_clear(),
+        ["file" | "queue", "ordre" | "order" | "ordonne"] => c.queue_order(shared),
+        ["file" | "queue", "suivant" | "next", what @ ..] => match what {
+            [] => {
+                c.queue_next(None, shared);
+            }
+            [d] if deck_of(d).is_some() => {
+                c.queue_next(deck_of(d), shared);
+            }
+            _ => say("  usage : file suivant [D]"),
+        },
+        ["file" | "queue", "auto", on @ ("on" | "off")] => {
+            c.queue_auto = *on == "on";
+            say(if c.queue_auto {
+                "  file : le deck d'en face reçoit le suivant dès qu'il est libre"
+            } else {
+                "  file : chargement automatique coupé"
+            });
+        }
+        ["file" | "queue", ..] => say("  usage : file | file add [D|N] | file del N | file move N M | file ordre | file suivant [D] | file auto on|off | file clear"),
         ["automix" | "auto"] => {
             let on = if c.automix.is_some() { None } else { Some(None) };
             c.set_automix(on, shared);
@@ -4132,10 +4641,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, tx: &Sender<Cmd>, shared: &Shared)
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 92] = [
+            const CMDS: [&str; 95] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -4389,6 +4898,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
             c.enable_link(&shared);
         }
         c.default_music(opts.music.as_deref());
+    c.queue_load();
         c.sr = sr;
         c.load_pads();
         c.reload_crates();
@@ -5556,6 +6066,167 @@ mod tests {
         assert!(c.mixing.is_none() && c.planned.is_empty());
         assert!(rx.try_iter().any(|c| matches!(c, Cmd::AtClear)));
         assert_eq!((c.strips[0].eq[0], c.strips[1].eq[0]), (1.0, 1.0));
+    }
+
+    #[test]
+    fn transitions_en_un_geste() {
+        let (tx, rx) = mpsc::channel();
+        let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+        let sh = Shared::new();
+        let track = |n: &str| Some(TrackDeck { path: format!("{n}.mp3").into(), name: n.into(), meta: media::Meta { bpm: 124.0, ..Default::default() }, secs: 200.0, loading: false, wave: None, parts: None });
+        let at = |rx: &mpsc::Receiver<Cmd>| -> Vec<(f64, Timed)> { rx.try_iter().filter_map(|c| if let Cmd::At { beat, what } = c { Some((beat, what)) } else { None }).collect() };
+        {
+            let mut c = ctl.lock().unwrap();
+            c.media[0] = track("a");
+            c.media[1] = track("b");
+        }
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        sh.test_pos(2.9);
+        exec("tr reverb", &ctl, &tx, &sh);
+        assert!(ctl.lock().unwrap().mixing.is_some(), "A joue, B est prêt : la reverb part de la console");
+        let _ = at(&rx);
+        // Mesure 3, presque finie : on part à la mesure 5 (temps 16). Écho : le dernier temps de A, puis B tombe sur le « 1 ».
+        let mut c = ctl.lock().unwrap();
+        c.mix_cancel();
+        let _ = at(&rx);
+        assert!(c.transition("echo", (None, None), None, &sh));
+        let v = at(&rx);
+        assert_eq!(v[0], (15.0, Timed::Deck(0, DeckOp::EchoOut)));
+        assert!(v.contains(&(15.5, Timed::Deck(1, DeckOp::Toggle))), "B lancé un demi-temps avant, pour partir pile sur le temps 16");
+        assert!(v.contains(&(16.0, Timed::Xfade { to: 1.0, bars: 0.0 })), "coupure nette au crossfader");
+        assert!(!c.transition("frein", (None, None), None, &sh), "une seule à la fois");
+        c.mix_cancel();
+        let _ = rx.try_iter().count();
+
+        // Frein : une mesure de freinage, puis B sur la mesure suivante.
+        assert!(c.transition("brake", (Some(0), Some(1)), None, &sh));
+        let v = at(&rx);
+        assert!(v.contains(&(16.0, Timed::Deck(0, DeckOp::Brake(4.0)))));
+        assert!(v.contains(&(19.5, Timed::Deck(1, DeckOp::Toggle))));
+        assert_eq!(c.mixing, Some((0, 1, 16.0, 20.0)));
+        c.mix_cancel();
+        let _ = rx.try_iter().count();
+
+        // Filtre sur 2 mesures : A monte en passe-haut, basses échangées à mi-chemin ; la console suit.
+        assert!(c.transition("filtre", (None, Some(1)), Some(2.0), &sh));
+        let v = at(&rx);
+        assert!(v.contains(&(16.0, Timed::Xfade { to: 1.0, bars: 2.0 })));
+        assert!(v.contains(&(24.0, Timed::Deck(0, DeckOp::Filter(0.85)))));
+        assert!(v.contains(&(20.0, Timed::Deck(0, DeckOp::Eq(0, 0.0)))) && v.contains(&(20.0, Timed::Deck(1, DeckOp::Eq(0, 1.0)))));
+        assert!(v.contains(&(24.0, Timed::Deck(0, DeckOp::Pause))) && v.contains(&(25.0, Timed::Deck(0, DeckOp::Filter(0.0)))));
+        sh.test_pos(5.6);
+        c.mix_tick(&sh);
+        assert!(c.strips[0].filter > 0.5 && c.strips[1].eq[0] == 1.0);
+        // Annulée en route : le filtre de A revient.
+        c.mix_cancel();
+        assert_eq!(c.strips[0].filter, 0.0);
+        let _ = rx.try_iter().count();
+
+        // Reverb : la reverb du master monte sur 1 mesure, puis s'arrête quand B entre.
+        sh.test_pos(6.0);
+        assert!(c.transition("reverb", (None, None), Some(1.0), &sh));
+        let v = at(&rx);
+        let rev: Vec<_> = v.iter().filter(|(_, w)| matches!(w, Timed::Mfx { slot: 1, .. })).collect();
+        assert_eq!(rev.len(), 5, "4 temps qui montent, puis l'arrêt");
+        assert!(matches!(rev[3], (b, Timed::Mfx { on: true, amt, .. }) if *b == 31.0 && *amt == 1.0));
+        assert!(matches!(rev[4], (b, Timed::Mfx { on: false, .. }) if *b == 32.0));
+        sh.test_pos(8.3);
+        c.mix_tick(&sh);
+        assert!(c.mixing.is_none() && !c.mfx[1].0 && c.strips[0].filter == 0.0, "finie, tout est rangé");
+        drop(c);
+        exec("tr nimporte", &ctl, &tx, &sh);
+        assert!(ctl.lock().unwrap().mixing.is_none());
+    }
+
+    #[test]
+    fn file_d_attente_ordonnee_et_gardee() {
+        let dir = std::env::temp_dir().join(format!("platine-file-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mk = |n: &str| {
+            let p = dir.join(format!("{n}.mp3"));
+            std::fs::write(&p, b"x").unwrap();
+            // Comme la bibliothèque et les listes : chemins canoniques.
+            std::fs::canonicalize(&p).unwrap()
+        };
+        let (p1, p2, p3) = (mk("Lent 8A"), mk("Proche 9A"), mk("Loin 3B"));
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        c.queue_file = dir.join("file-attente.m3u8");
+        let sh = Shared::new();
+        let entry = |p: &Path, bpm: f64, key: &str| {
+            let mut e = crate::library::Entry::new(&dir, p.to_path_buf());
+            e.meta = Some(media::Meta { bpm, key: Some(key.into()), ..Default::default() });
+            e
+        };
+        c.library = vec![entry(&p1, 100.0, "8A"), entry(&p2, 125.0, "9A"), entry(&p3, 140.0, "3B")];
+        c.queue_add(&p3);
+        c.queue_add(&p1);
+        c.queue_add(&p2);
+        c.queue_add(&p2);
+        assert_eq!(c.queue.len(), 3, "pas de doublon");
+        c.queue_move(2, 0);
+        assert_eq!(c.queue, [p2.clone(), p3.clone(), p1.clone()]);
+        // Ce qui joue : 124 bpm en 8A → le plus proche d'abord, et la suite enchaîne de proche en proche.
+        c.media[0] = Some(TrackDeck { path: dir.join("joue.mp3"), name: "joue".into(), meta: media::Meta { bpm: 124.0, key: Some("8A".into()), ..Default::default() }, secs: 300.0, loading: false, wave: None, parts: None });
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_playing(0, true);
+        c.queue_order(&sh);
+        assert_eq!(c.queue[0], p2, "même tempo, tonalité voisine");
+        // Gardée sur disque, relue au démarrage.
+        let mut again = Control::new(mpsc::channel().0, false, Vec::new());
+        again.queue_file = c.queue_file.clone();
+        again.queue_load();
+        assert_eq!(again.queue, c.queue);
+        // Un fichier disparu est sauté ; le suivant va sur le deck demandé.
+        std::fs::remove_file(&p2).unwrap();
+        c.queue_remove(5);
+        assert_eq!(c.queue.len(), 3);
+        let before = c.queue.clone();
+        let ok = c.queue_next(Some(1), &sh);
+        assert!(!c.queue.contains(&p2), "introuvable : retiré");
+        if ok {
+            assert_eq!(c.queue.len(), 1, "le suivant chargé sort de la file");
+            assert_eq!(c.media[1].as_ref().map(|m| m.path.clone()), Some(before[1].clone()));
+        }
+        c.queue_clear();
+        assert!(c.queue.is_empty() && !c.queue_next(None, &sh));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn code_du_set_dans_la_fenetre() {
+        let dir = std::env::temp_dir().join(format!("platine-code-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let a = dir.join("b.dj");
+        std::fs::write(&a, "kick \"bd*4\"\nhats \"hh*8\"\nscene intro kick\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        c.load(1, &a).unwrap();
+        // Vérifié sans être joué : pistes et remarques, ou la ligne fautive.
+        assert_eq!(c.check_set_src(1, "kick \"bd*4\"\nbass saw \"c2\"\n").unwrap().0, 2);
+        assert_eq!(c.check_set_src(1, "kick \"bd*4\"\nkick zzz\n").unwrap_err().line, 2);
+        assert_eq!(c.decks[1].as_ref().unwrap().history.len(), 1, "vérifier ne change rien");
+        // Enregistré : le fichier est écrit et la nouvelle version entre.
+        c.save_set_src(1, "kick \"bd*4\"\nhats \"hh*8\"\nclap \"~ cp\"\nscene intro kick\nscene full kick hats clap\n").unwrap();
+        let f = c.decks[1].as_ref().unwrap();
+        assert_eq!((f.history.len(), f.tracks.len(), f.scenes.len()), (2, 3, 2));
+        assert!(std::fs::read_to_string(&a).unwrap().contains("clap"));
+        // Une erreur est gardée pour la fenêtre, l'ancienne version reste.
+        c.save_set_src(1, "kick \"bd*4\"\nkick zzz\n").unwrap();
+        let f = c.decks[1].as_ref().unwrap();
+        assert!(f.error.as_deref().is_some_and(|e| e.starts_with("ligne 2")));
+        assert_eq!(f.tracks.len(), 3);
+        c.save_set_src(1, "kick \"bd*4\"\nhats \"hh*8\"\nscene intro kick\n").unwrap();
+        assert!(c.decks[1].as_ref().unwrap().error.is_none(), "corrigée : l'erreur disparaît");
+        // Scène du deck B, puis « tout » sur ce deck seulement.
+        c.scene("b.intro");
+        assert!(c.mutes.contains("b.hats"));
+        let _ = rx.try_iter().count();
+        c.scene_all_deck(1);
+        assert!(c.mutes.is_empty() && c.scene.is_none());
+        assert_eq!(rx.try_iter().filter(|m| matches!(m, Cmd::QueueMute { on: false, .. })).count(), 2);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
