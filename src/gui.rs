@@ -209,9 +209,13 @@ struct Snap {
     live: Option<crate::spotify::LiveState>,
     link: Option<usize>,
     crates: Vec<String>,
+    /// Listes intelligentes : nom, recherche.
+    smart: Vec<(String, String)>,
     /// Séparation de stems en cours, et morceaux en attente.
     stems_job: Option<crate::stems::Progress>,
     stems_waiting: Vec<PathBuf>,
+    /// Diagnostic audio : sortie, tampon, charge, incidents.
+    diag: crate::live::DiagView,
     lib_len: usize,
     scanning: bool,
     mixing: bool,
@@ -241,6 +245,10 @@ struct Snap {
     spotify: bool,
     /// Rack d'effets du master : (en marche, dosage, temps).
     mfx: [(bool, f32, f32); 5],
+    /// Instantanés de console : 0 vide, 1 gardé, 2 la console y est en ce moment.
+    snaps: [u8; crate::live::SNAPS],
+    /// Macros : nom, position, ce qu'elle pilote.
+    macros: Vec<(String, f32, String)>,
     /// Scène en cours (nom qualifié).
     scene: Option<String>,
     /// File d'attente (détaillée seulement quand son onglet est ouvert) et son chargement automatique.
@@ -255,6 +263,8 @@ struct Snap {
     next_up: Option<String>,
     /// Pilote automatique : style, animations, le suivant prévu, la transition (genre, mesures, attente), le journal.
     pilot: Option<PilotSnap>,
+    /// Règles du pilote, une ligne par règle (vide : aucune).
+    pilot_rules: Vec<String>,
     /// Liste d'achats (à acheter seulement), dossier surveillé par l'import automatique, derniers rangements.
     achats: Vec<crate::achats::Wanted>,
     /// Dernière note du coach (texte, note sur 10), affichée 30 s.
@@ -334,6 +344,99 @@ struct Row {
     /// Énergie estimée d'après le son (0 : inconnue) et sa description (« 3.4 · hypnotique · techno »).
     auto: u8,
     vibe: String,
+    tags: Vec<String>,
+}
+
+/// Où se tient l'éditeur de code.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Dock {
+    /// Fenêtre flottante.
+    Float,
+    /// Panneau à droite des decks.
+    Side,
+    /// À la place des decks.
+    Center,
+}
+
+/// Place de la bibliothèque (et de ses onglets).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LibSize {
+    Hidden,
+    Normal,
+    /// Toute la hauteur, sauf ce que gardent les decks.
+    Big,
+}
+
+/// Ce que montre la fenêtre dans un espace de travail.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Layout {
+    waves: bool,
+    decks: bool,
+    library: LibSize,
+    editor: Dock,
+    /// Hauteur de la console de commandes (journal + saisie).
+    console: f32,
+}
+
+/// Espace de travail : la même Platine, rangée pour ce qu'on est en train de faire.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+enum Workspace {
+    /// Mixer : ondes, decks, console de mixage, bibliothèque.
+    #[default]
+    Performance,
+    /// Coder : l'éditeur prend la place des decks, le journal s'agrandit.
+    Code,
+    /// Les deux : decks et mixage, l'éditeur ancré à droite.
+    Hybrid,
+    /// Préparer : la bibliothèque en grand (notes, tags, listes), les decks pour caler.
+    Prep,
+    /// Relire : la timeline du mix en grand, le diagnostic audio ouvert.
+    Analyse,
+}
+
+impl Workspace {
+    const ALL: [Workspace; 5] = [Workspace::Performance, Workspace::Code, Workspace::Hybrid, Workspace::Prep, Workspace::Analyse];
+
+    fn key(self) -> &'static str {
+        match self {
+            Workspace::Performance => "performance",
+            Workspace::Code => "code",
+            Workspace::Hybrid => "hybride",
+            Workspace::Prep => "preparation",
+            Workspace::Analyse => "analyse",
+        }
+    }
+    fn from_key(s: &str) -> Workspace {
+        Workspace::ALL.into_iter().find(|w| w.key() == s).unwrap_or_default()
+    }
+    fn label(self) -> &'static str {
+        match self {
+            Workspace::Performance => "PERFORMANCE DJ",
+            Workspace::Code => "LIVE CODING",
+            Workspace::Hybrid => "HYBRIDE",
+            Workspace::Prep => "PRÉPARATION",
+            Workspace::Analyse => "ANALYSE",
+        }
+    }
+    fn hint(self) -> &'static str {
+        match self {
+            Workspace::Performance => "Mixer : ondes, decks, console de mixage, bibliothèque",
+            Workspace::Code => "Coder : l'éditeur à la place des decks, le journal en grand",
+            Workspace::Hybrid => "Mixer et coder : les decks, et l'éditeur ancré à droite",
+            Workspace::Prep => "Préparer : la bibliothèque en grand (notes, tags, listes), les decks pour caler",
+            Workspace::Analyse => "Relire : la timeline du mix en grand, le diagnostic audio ouvert",
+        }
+    }
+    fn layout(self) -> Layout {
+        let base = Layout { waves: true, decks: true, library: LibSize::Normal, editor: Dock::Float, console: 104.0 };
+        match self {
+            Workspace::Performance => base,
+            Workspace::Code => Layout { waves: false, decks: false, library: LibSize::Hidden, editor: Dock::Center, console: 190.0 },
+            Workspace::Hybrid => Layout { editor: Dock::Side, ..base },
+            Workspace::Prep => Layout { library: LibSize::Big, ..base },
+            Workspace::Analyse => Layout { waves: false, library: LibSize::Big, ..base },
+        }
+    }
 }
 
 /// Une action à rejouer sur la console.
@@ -417,6 +520,8 @@ enum PadMode {
     Hot,
     Loop,
     Roll,
+    /// Beat repeat, freeze et stutter.
+    Repeat,
     Fx,
     /// Les sections du morceau : un edit DJ (intro ×2, break coupé…).
     Edit,
@@ -430,6 +535,7 @@ impl PadMode {
             PadMode::Hot => "hot",
             PadMode::Loop => "loop",
             PadMode::Roll => "roll",
+            PadMode::Repeat => "repeat",
             PadMode::Fx => "fx",
             PadMode::Edit => "edit",
             PadMode::Accords => "accords",
@@ -439,6 +545,7 @@ impl PadMode {
         match s {
             "loop" => PadMode::Loop,
             "roll" => PadMode::Roll,
+            "repeat" => PadMode::Repeat,
             "fx" => PadMode::Fx,
             "edit" => PadMode::Edit,
             "accords" => PadMode::Accords,
@@ -514,6 +621,8 @@ struct Gui {
     overview: [Overview; DECKS],
     /// Roll tenu (deck), relâché quand le bouton l'est.
     rolling: Option<usize>,
+    /// Freeze tenu (deck), relâché quand le bouton l'est.
+    freezing: Option<usize>,
     /// Pad d'accord tenu (deck, pad) : relâché quand le bouton se lève.
     chording: Option<(usize, usize)>,
     /// Mode d'harmonie du clavier armé (None : pas armé).
@@ -535,6 +644,10 @@ struct Gui {
     tab: Tab,
     settings: bool,
     help: bool,
+    /// Fenêtre « Diagnostic audio », incidents au moment de la remise à zéro, charge affichée (dernière, crête qui retombe).
+    diag_open: bool,
+    diag_base: [u32; 8],
+    cpu_show: (f32, f32),
     spot: Arc<Mutex<SpotPanel>>,
     spot_ok: (bool, Instant),
     client_id: String,
@@ -552,8 +665,12 @@ struct Gui {
     bpm_focus: bool,
     bpm_drag: f32,
     bpm_wheel: f32,
+    /// Espace de travail affiché.
+    ws: Workspace,
     /// Nom de la liste à créer (panneau des listes).
     new_list: String,
+    /// Tags en cours de saisie pour le morceau choisi (son chemin, le texte).
+    tag_edit: (PathBuf, String),
     /// Mesures enregistrées par le sampler (menu des pads).
     sample_bars: f32,
     /// Longueur des transitions en un geste (fondu, filtre, reverb), en mesures.
@@ -638,6 +755,7 @@ impl Gui {
             selected: None,
             overview: Default::default(),
             rolling: None,
+            freezing: None,
             chording: None,
             keys_harm: None,
             jog: [None; DECKS],
@@ -650,6 +768,9 @@ impl Gui {
             tab: Tab::Tracks,
             settings: false,
             help: false,
+            diag_open: false,
+            diag_base: [0; 8],
+            cpu_show: (0.0, 0.0),
             spot: Arc::default(),
             spot_ok: (false, Instant::now() - Duration::from_secs(10)),
             client_id: String::new(),
@@ -663,7 +784,9 @@ impl Gui {
             bpm_focus: false,
             bpm_drag: 0.0,
             bpm_wheel: 0.0,
+            ws: Workspace::default(),
             new_list: String::new(),
+            tag_edit: Default::default(),
             sample_bars: 4.0,
             tr_bars: 4.0,
             rehearse_mode: false,
@@ -702,7 +825,7 @@ impl Gui {
     fn prefs(&self) -> String {
         let pads: Vec<&str> = self.pads.iter().map(|m| m.key()).collect();
         format!(
-            "left={}\nright={}\nzoom={}\nbands3={}\nvinyl={}\ntab={}\npads={}\ntrbars={}\n",
+            "left={}\nright={}\nzoom={}\nbands3={}\nvinyl={}\ntab={}\npads={}\ntrbars={}\nespace={}\n",
             self.left,
             self.right,
             self.zoom,
@@ -710,7 +833,8 @@ impl Gui {
             self.vinyl,
             self.tab.key(),
             pads.join(","),
-            self.tr_bars
+            self.tr_bars,
+            self.ws.key()
         )
     }
 
@@ -724,6 +848,7 @@ impl Gui {
                 "bands3" => self.bands3 = v != "false",
                 "vinyl" => self.vinyl = v != "false",
                 "tab" => self.tab = Tab::from_key(v),
+                "espace" => self.ws = Workspace::from_key(v),
                 "trbars" => self.tr_bars = v.parse().ok().filter(|b| [1.0, 2.0, 4.0, 8.0, 16.0, 32.0].contains(b)).unwrap_or(4.0),
                 "pads" => {
                     for (d, m) in v.split(',').take(DECKS).enumerate() {
@@ -845,8 +970,10 @@ impl Gui {
                 .filter(|u| !u.is_empty()),
             link: c.link.as_ref().map(|_| c.link_peers),
             crates: c.crates.iter().map(|k| k.name.clone()).collect(),
+            smart: c.smart.iter().map(|k| (k.name.clone(), k.query.clone())).collect(),
             stems_job: crate::stems::progress(),
             stems_waiting: c.stems_q.lock().map(|q| q.waiting.iter().cloned().collect()).unwrap_or_default(),
+            diag: c.diag_view(&shared),
             lib_len: c.library.len(),
             scanning: c.scanning,
             mixing: c.mixing.is_some(),
@@ -900,6 +1027,15 @@ impl Gui {
             pads_on: shared.pads_on.load(std::sync::atomic::Ordering::Relaxed),
             pad_vol: c.pad_vol,
             mfx: c.mfx,
+            snaps: {
+                let now = (self.tab == Tab::Fx).then(|| c.snapshot());
+                std::array::from_fn(|i| match &c.snaps[i] {
+                    None => 0,
+                    Some(s) if now.as_ref() == Some(s) => 2,
+                    Some(_) => 1,
+                })
+            },
+            macros: if self.tab == Tab::Fx { c.macros.iter().map(|m| (m.name.clone(), m.value, m.text())).collect() } else { Vec::new() },
             scene: c.scene.clone(),
             queue: if self.tab == Tab::Queue {
                 c.queue
@@ -926,6 +1062,7 @@ impl Gui {
                 items: p.items.iter().map(|i| (i.at, i.len, i.want, i.energy)).collect(),
                 status,
             }),
+            pilot_rules: c.pilot_rules.describe(),
             pilot: c.pilot.as_ref().map(|p| PilotSnap {
                 style: p.style,
                 fx: p.fx,
@@ -1003,6 +1140,7 @@ impl Gui {
                         note: e.note,
                         auto: e.meta.as_ref().and_then(|m| m.energy).map_or(0, |x| x.round().clamp(1.0, 5.0) as u8),
                         vibe: e.meta.as_ref().and_then(|m| Some(format!("{:.1} · {} · {}", m.energy?, m.mood.as_deref().unwrap_or("?"), m.style.as_deref().unwrap_or("?")))).unwrap_or_default(),
+                        tags: e.tags.clone(),
                     }
                 })
                 .collect();
@@ -1061,48 +1199,77 @@ impl eframe::App for Gui {
             .exact_size(46.0)
             .frame(bar)
             .show(ui, |ui| self.top_bar(ui, &snap, &mut acts));
+        // L'espace de travail décide des panneaux et de leur taille.
+        let lay = self.ws.layout();
         egui::Panel::bottom("console")
-            .exact_size(104.0)
+            .exact_size(lay.console)
             .frame(
                 egui::Frame::new()
                     .fill(BG)
                     .inner_margin(egui::Margin::same(8)),
             )
             .show(ui, |ui| self.console(ui, &mut acts));
-        egui::Panel::bottom("bibliotheque")
-            .resizable(true)
-            .default_size(190.0)
-            .min_size(110.0)
-            // Les decks gardent toujours de la place (barre 46, console 104, formes d'onde 168).
-            .max_size((ctx.content_rect().height() - 46.0 - 104.0 - 168.0 - 220.0).max(110.0))
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
-            )
-            .show(ui, |ui| self.library(ui, &snap, &mut acts));
-        egui::Panel::top("ondes")
-            .exact_size(168.0)
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(8, 6)),
-            )
-            .show(ui, |ui| self.waves(ui, &snap, &mut acts));
-        egui::CentralPanel::default()
-            .frame(
-                egui::Frame::new()
-                    .fill(BG)
-                    .inner_margin(egui::Margin::symmetric(8, 4)),
-            )
-            .show(ui, |ui| self.decks_and_mixer(ui, &snap, &mut acts));
+        if lay.library != LibSize::Hidden {
+            // Les decks gardent toujours de la place (barre 46, console, formes d'onde 168).
+            let max = (ctx.content_rect().height() - 46.0 - lay.console - if lay.waves { 168.0 } else { 0.0 } - 220.0).max(110.0);
+            // Chaque espace « en grand » retient sa propre hauteur.
+            let (id, size) = match lay.library {
+                LibSize::Big => (format!("bibliotheque-{}", self.ws.key()), max),
+                _ => ("bibliotheque".to_string(), 190.0),
+            };
+            egui::Panel::bottom(id)
+                .resizable(true)
+                .default_size(size)
+                .min_size(110.0)
+                .max_size(max)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG)
+                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                )
+                .show(ui, |ui| {
+                    // « En grand » : le panneau garde sa hauteur même si son contenu est court.
+                    if lay.library == LibSize::Big {
+                        ui.set_min_height(ui.available_height());
+                    }
+                    self.library(ui, &snap, &mut acts)
+                });
+        }
+        if lay.waves {
+            egui::Panel::top("ondes")
+                .exact_size(168.0)
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG)
+                        .inner_margin(egui::Margin::symmetric(8, 6)),
+                )
+                .show(ui, |ui| self.waves(ui, &snap, &mut acts));
+        }
+        // L'éditeur ancré se pose avant le centre (à droite), ou le remplace.
+        if lay.editor == Dock::Side {
+            self.editor_window(ui, &snap, &mut acts, Dock::Side);
+        }
+        if !(lay.editor == Dock::Center && self.editor_window(ui, &snap, &mut acts, Dock::Center)) {
+            egui::CentralPanel::default()
+                .frame(
+                    egui::Frame::new()
+                        .fill(BG)
+                        .inner_margin(egui::Margin::symmetric(8, 4)),
+                )
+                .show(ui, |ui| if lay.decks { self.decks_and_mixer(ui, &snap, &mut acts) } else { self.code_home(ui, &snap) });
+        }
         if self.help {
             self.help_window(&ctx);
         }
         if self.settings {
             self.settings_window(&ctx, &snap, &mut acts);
         }
-        self.editor_window(&ctx, &snap, &mut acts);
+        if self.diag_open {
+            self.diag_window(&ctx, &snap);
+        }
+        if lay.editor == Dock::Float {
+            self.editor_window(ui, &snap, &mut acts, Dock::Float);
+        }
         if self.plan_open {
             self.plan_window(&ctx, &snap, &mut acts);
         }
@@ -1127,6 +1294,12 @@ impl eframe::App for Gui {
             self.rolling = None;
             acts.op(move |c, sh| c.roll(d, 0.0, sh));
         }
+        if let Some(d) = self.freezing
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.freezing = None;
+            acts.op(move |c, sh| c.freeze(d, Some(false), sh));
+        }
         self.apply(acts, &ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -1139,7 +1312,7 @@ impl eframe::App for Gui {
 // ─── Clavier ────────────────────────────────────────────────────────────────
 
 /// Aide des raccourcis de la fenêtre (F1).
-const KEYS_HELP: [(&str, &str); 25] = [
+const KEYS_HELP: [(&str, &str); 26] = [
     ("Espace", "lecture / pause du deck actif"),
     ("1 … 8", "hot cues du deck actif (touches du haut du clavier, AZERTY ou QWERTY)"),
     ("Alt+← / Alt+→", "change de deck actif (cadre lumineux) ; un clic sur un deck aussi"),
@@ -1159,6 +1332,7 @@ const KEYS_HELP: [(&str, &str); 25] = [
     ("Ctrl+F1 … F8", "pads du sampler"),
     ("Ctrl+Maj+F1 … F8", "sampler : enregistre 4 mesures dans le pad"),
     ("Ctrl+1 … 5", "effets du master : écho, reverb, phaser, flanger, filtre"),
+    ("Alt+1 … 5", "espace de travail : performance DJ, live coding, hybride, préparation, analyse"),
     ("← / →  ·  Échap", "filtre master  ·  filtre au neutre"),
     ("PgPréc / PgSuiv", "crossfader vers A / vers B ; Début / Fin : tout A / tout B"),
     ("F3", "tap tempo"),
@@ -1260,6 +1434,11 @@ impl Gui {
                         _ => {}
                     }
                 }
+                // Alt+1 … 5 : espaces de travail.
+                _ if alt && !m.shift && !repeat && physical_key.and_then(digit).is_some_and(|n| n <= 5) => {
+                    let n = physical_key.and_then(digit).unwrap_or(1);
+                    self.set_workspace(Workspace::ALL[n - 1], s);
+                }
                 // Ctrl+1 … 5 : effets du rack du master.
                 _ if m.ctrl && !m.alt && !repeat && physical_key.and_then(digit).is_some_and(|n| n <= 5) => {
                     let slot = physical_key.and_then(digit).unwrap_or(1) - 1;
@@ -1319,6 +1498,79 @@ impl Gui {
                 ui.label(RichText::new("Les raccourcis Alt et F marchent même pendant la saisie d'une commande.").small().color(DIM));
             });
         self.help = open;
+    }
+}
+
+// ─── Diagnostic audio ───────────────────────────────────────────────────────
+
+impl Gui {
+    fn diag_window(&mut self, ctx: &egui::Context, s: &Snap) {
+        let v = &s.diag;
+        let mut open = self.diag_open;
+        egui::Window::new("Diagnostic audio")
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_pos(ctx.content_rect().center() - Vec2::new(240.0, 220.0))
+            .show(ctx, |ui| {
+                section(ui, "Chaîne audio");
+                egui::Grid::new("diag_chaine").spacing([18.0, 3.0]).show(ui, |ui| {
+                    let row = |ui: &mut Ui, k: &str, val: String| {
+                        ui.label(RichText::new(k).color(DIM));
+                        ui.label(RichText::new(val).monospace());
+                        ui.end_row();
+                    };
+                    row(ui, "Sortie", if v.out.is_empty() { "?".into() } else { v.out.clone() });
+                    row(ui, "Casque", v.cue.clone().unwrap_or_else(|| "aucun".into()));
+                    row(ui, "Entrée", v.input_deck.map_or("aucune".into(), |d| format!("sur le deck {}", deck_letter(d))));
+                    row(ui, "Fréquence", format!("{} Hz", v.sr));
+                    row(ui, "Tampon", format!("{} échantillons · {:.1} ms", v.block, v.buffer_ms()));
+                    row(
+                        ui,
+                        "Synchro",
+                        match (v.link, v.external) {
+                            (_, true) => "horloge MIDI externe".into(),
+                            (Some(n), _) => format!("Ableton Link · {n} autre(s)"),
+                            _ => "interne".into(),
+                        },
+                    );
+                    row(ui, "Transport", if v.running { "en marche".into() } else { "arrêté".into() });
+                });
+                ui.label(RichText::new("La latence totale ajoute celle du pilote de la carte son, que Platine ne peut pas mesurer.").small().color(DIM));
+                section(ui, "Charge");
+                let (last, peak) = self.cpu_show;
+                ui.horizontal(|ui| {
+                    ui.add(egui::ProgressBar::new(peak.min(1.0)).desired_width(220.0).text(format!("{:.0} % (crête), {:.0} % maintenant", peak * 100.0, last * 100.0)));
+                });
+                ui.label(format!("{} voix · limiteur {}", v.voices, if self.limiter > 0.5 { format!("-{:.1} dB", self.limiter) } else { "au repos".into() }));
+                section(ui, "Incidents");
+                egui::Grid::new("diag_incidents").striped(true).spacing([18.0, 3.0]).show(ui, |ui| {
+                    ui.label(RichText::new("").small());
+                    ui.label(RichText::new("depuis le lancement").small().color(DIM));
+                    ui.label(RichText::new("depuis la remise à zéro").small().color(DIM));
+                    ui.end_row();
+                    for (d, n) in crate::engine::Diag::ALL.iter().zip(v.counts) {
+                        let new = n.saturating_sub(self.diag_base[*d as usize]);
+                        ui.label(d.label());
+                        ui.label(RichText::new(n.to_string()).monospace().color(if n > 0 { ORANGE } else { DIM }));
+                        ui.label(RichText::new(new.to_string()).monospace().color(if new > 0 { RED } else { DIM }));
+                        ui.end_row();
+                    }
+                });
+                if let Some(a) = v.advice(&self.diag_base) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new(format!("→ {a}")).color(ORANGE));
+                } else if v.counts.iter().zip(self.diag_base).all(|(n, b)| *n <= b) {
+                    ui.add_space(4.0);
+                    ui.label(RichText::new("Aucun incident depuis la remise à zéro ✓").color(GREEN));
+                }
+                ui.add_space(4.0);
+                if ui.button("Remettre à zéro").on_hover_text("Compter les incidents à partir de maintenant (les totaux restent)").clicked() {
+                    self.diag_base = v.counts;
+                    self.cpu_show.1 = 0.0;
+                }
+            });
+        self.diag_open = open;
     }
 }
 
@@ -1509,7 +1761,22 @@ impl Gui {
     fn top_bar(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         ui.horizontal_centered(|ui| {
             ui.label(RichText::new("PLATINE").size(20.0).strong().color(DECK[0]));
-            ui.add_space(18.0);
+            ui.add_space(8.0);
+            let mut ws = self.ws;
+            egui::ComboBox::from_id_salt("espace")
+                .selected_text(RichText::new(ws.label()).small().strong().color(GOLD))
+                .width(128.0)
+                .show_ui(ui, |ui| {
+                    for (i, w) in Workspace::ALL.into_iter().enumerate() {
+                        ui.selectable_value(&mut ws, w, w.label()).on_hover_text(format!("{} (Alt+{})", w.hint(), i + 1));
+                    }
+                })
+                .response
+                .on_hover_text("Espace de travail : la même Platine, rangée pour ce qu'on fait (Alt+1 … 5)");
+            if ws != self.ws {
+                self.set_workspace(ws, s);
+            }
+            ui.add_space(10.0);
             let locked = s.external.then_some("Le tempo suit l'horloge MIDI externe");
             if let Some(b) = self.bpm_number(ui, DECKS, s.bpm, 24.0, locked) {
                 acts.op(move |c, sh| c.set_tempo(None, b, sh));
@@ -1523,8 +1790,10 @@ impl Gui {
                 acts.cmd("tap");
             }
             ui.add_space(12.0);
-            meter_h(ui, self.master.0, 140.0);
-            meter_h(ui, self.master.1, 140.0);
+            // Fenêtre étroite : les vumètres rétrécissent pour que la barre tienne.
+            let mw = ((ui.ctx().content_rect().width() - 1200.0) / 2.0).clamp(60.0, 140.0);
+            meter_h(ui, self.master.0, mw);
+            meter_h(ui, self.master.1, mw);
             let lim = self.limiter;
             ui.label(
                 RichText::new(if lim > 0.5 {
@@ -1541,6 +1810,26 @@ impl Gui {
                     DIM
                 }),
             );
+            ui.add_space(8.0);
+            // Charge audio : part du temps de chaque tampon passée à calculer le son.
+            self.cpu_show = (s.diag.cpu.0, s.diag.cpu.1.max(self.cpu_show.1 * 0.97));
+            let fresh = s.diag.counts.iter().zip(self.diag_base).any(|(n, b)| *n > b);
+            let peak = self.cpu_show.1;
+            let col = if fresh || peak > 0.9 {
+                RED
+            } else if peak > 0.6 {
+                ORANGE
+            } else {
+                DIM
+            };
+            let cpu_txt = format!("CPU {:.0}%{}", peak * 100.0, if fresh { " ⚠" } else { "" });
+            if ui
+                .add(egui::Label::new(RichText::new(cpu_txt).small().monospace().color(col)).sense(egui::Sense::click()))
+                .on_hover_text("Charge audio (crête récente) — clic : diagnostic audio (tampon, incidents, synchro)")
+                .clicked()
+            {
+                self.diag_open = !self.diag_open;
+            }
             ui.add_space(12.0);
             if let Some(n) = s.link {
                 ui.label(RichText::new(format!("LINK ⏺ {n}")).color(GREEN));
@@ -2001,6 +2290,17 @@ fn drop_track(resp: &egui::Response, d: usize, acts: &mut Acts) {
 impl Gui {
     fn decks_and_mixer(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
         let full = ui.available_rect_before_wrap();
+        // Trop étroit pour deux decks (éditeur ancré à côté) : le deck actif et la console de mixage.
+        if full.width() < 1060.0 {
+            let mix_w = 320.0f32.min(full.width() * 0.4);
+            let deck = Rect::from_min_size(full.min, Vec2::new(full.width() - mix_w - 8.0, full.height()));
+            let mixer = Rect::from_min_size(Pos2::new(deck.right() + 8.0, full.top()), Vec2::new(mix_w, full.height()));
+            let d = if self.focus == self.right { self.right } else { self.left };
+            ui.scope_builder(egui::UiBuilder::new().max_rect(deck), |ui| self.deck(ui, d, s, acts));
+            ui.scope_builder(egui::UiBuilder::new().max_rect(mixer), |ui| self.mixer(ui, s, acts));
+            ui.allocate_rect(full, Sense::hover());
+            return;
+        }
         let mix_w = 330.0f32.min(full.width() * 0.27);
         let deck_w = (full.width() - mix_w - 16.0) / 2.0;
         let left = Rect::from_min_size(full.min, Vec2::new(deck_w, full.height()));
@@ -2908,6 +3208,7 @@ impl Gui {
                 (PadMode::Hot, "HOT CUE"),
                 (PadMode::Loop, "LOOP"),
                 (PadMode::Roll, "ROLL"),
+                (PadMode::Repeat, "REPEAT"),
                 (PadMode::Fx, "FX"),
                 (PadMode::Edit, "EDIT"),
                 (PadMode::Accords, "ACCORDS"),
@@ -3071,6 +3372,32 @@ impl Gui {
                                 acts.op(move |c, sh| c.roll(d, b, sh));
                             }
                         }
+                        // Repeat : 5 tailles de beat repeat (tenues), le freeze (tenu), deux stutters.
+                        PadMode::Repeat => match i {
+                            0..=4 => {
+                                let b = [0.25f32, 0.5, 1.0, 2.0, 4.0][i];
+                                let on = ds.view.rolling && (ds.view.loop_beats - b).abs() < 1e-3;
+                                let r = pad_button(ui, pad, &format!("⟲ {}", beats_txt(b)), if on { VIOLET } else { PAD_OFF }, on);
+                                if r.is_pointer_button_down_on() && self.rolling.is_none() {
+                                    self.rolling = Some(d);
+                                    acts.op(move |c, sh| c.repeat(d, b, sh));
+                                }
+                            }
+                            5 => {
+                                let on = ds.view.frozen;
+                                let r = pad_button(ui, pad, "❄ FREEZE", if on { TEAL } else { PAD_OFF }, on);
+                                if r.is_pointer_button_down_on() && self.freezing.is_none() {
+                                    self.freezing = Some(d);
+                                    acts.op(move |c, sh| c.freeze(d, Some(true), sh));
+                                }
+                            }
+                            _ => {
+                                let n = if i == 6 { 4.0 } else { 8.0 };
+                                if pad_button(ui, pad, &format!("STUTTER {n}"), ORANGE, false).clicked() {
+                                    acts.op(move |c, sh| c.stutter(d, n, sh));
+                                }
+                            }
+                        },
                         PadMode::Edit => match secs.get(i) {
                             Some(s) => {
                                 use crate::structure::Part;
@@ -3935,6 +4262,28 @@ impl Gui {
                 acts.cmd("style apprends");
             }
         });
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("RÈGLES").small().color(GOLD)).on_hover_text(
+                "Dans la console :\n\
+                 pilote interdit echo frein — transitions jamais faites\n\
+                 pilote seulement fondu basses — rien d'autre\n\
+                 pilote bpm 120 130 — tempo des morceaux choisis\n\
+                 pilote evite MOTS / prefere MOTS — artiste, titre, dossier\n\
+                 pilote verrou a|b|c|d|tempo|ton — ce qu'il ne touche pas\n\
+                 pilote regles off — tout effacer",
+            );
+            if s.pilot_rules.is_empty() {
+                ui.label(RichText::new("aucune — le pilote choisit librement (survole RÈGLES pour les commandes)").small().color(DIM));
+            } else {
+                ui.label(RichText::new(s.pilot_rules.join(" · ")).small().color(TEXT));
+                if ui.add(pill("EFFACER", false, DIM)).on_hover_text("Retirer toutes les règles").clicked() {
+                    acts.cmd("pilote regles off");
+                }
+            }
+            if ui.add(pill("SIMULER", false, GOLD)).on_hover_text("Les 8 prochains choix du pilote avec ces règles, dans le journal — rien n'est chargé").clicked() {
+                acts.cmd("pilote simule 8");
+            }
+        });
         ui.add_space(4.0);
         let Some(p) = &s.pilot else {
             ui.label(
@@ -4224,9 +4573,10 @@ impl Gui {
             self.tabs(ui, s, acts);
             ui.add(
                 egui::TextEdit::singleline(&mut self.query)
-                    .hint_text("🔍 titre, artiste, dossier…  (@liste)")
+                    .hint_text("🔍 titre, dossier, #tag, bpm:120-128…  (@liste)")
                     .desired_width(320.0),
-            );
+            )
+            .on_hover_text("Des mots, et des critères :\n  bpm:120-128 · ton:8A (ton:8A+ : celles qui se mixent avec) · energie:4+ · etoiles:3+ · dur:5-8 (minutes)\n  #peak · -mot et -#tag excluent\n  est:doublon · est:douteux (analyse à vérifier) · est:nouveau (pas analysé) · pas:noté\n  @liste mots : dans une liste seulement");
             if !self.query.is_empty() && ui.small_button("×").clicked() {
                 self.query.clear();
             }
@@ -4290,10 +4640,32 @@ impl Gui {
                                 self.query = q;
                             }
                         }
+                        // Listes intelligentes : une recherche gardée, recalculée à chaque fois.
+                        for (name, query) in &s.smart {
+                            let q = format!("@{name}");
+                            let r = ui.selectable_label(self.query.trim() == q, format!("✦ {name}")).on_hover_text(format!("Liste intelligente : {query}\nClic droit : la retirer"));
+                            if r.clicked() {
+                                self.query = q;
+                            } else if r.secondary_clicked() {
+                                let n = name.clone();
+                                acts.op(move |c, _| c.smart_remove(&n));
+                            }
+                        }
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             let r = ui.add(egui::TextEdit::singleline(&mut self.new_list).hint_text("nouvelle liste…").desired_width(118.0));
                             let name = self.new_list.trim().to_string();
+                            // La recherche en cours, gardée sous ce nom.
+                            let keep = self.query.trim().to_string();
+                            if !name.is_empty() && !keep.is_empty() && !keep.starts_with('@') && !name.contains(' ') && ui.button("✦").on_hover_text(format!("Garder la recherche « {keep} » comme liste intelligente « {name} »")).clicked() {
+                                let n = name.clone();
+                                acts.op(move |c, sh| {
+                                    c.smart_new(&n, &keep, sh);
+                                });
+                                self.query = format!("@{name}");
+                                self.new_list.clear();
+                                return;
+                            }
                             let enter = r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if !name.is_empty() && (ui.button("+").on_hover_text("Créer la liste").clicked() || enter) {
                                 acts.op(move |c, _| c.crate_new(&name));
@@ -4343,6 +4715,18 @@ impl Gui {
                 if let Some(n) = energy_picker(ui, row.note.energy) {
                     let p = row.path.clone();
                     acts.op(move |c, _| c.set_note(&p, None, Some(n)));
+                    dirty = true;
+                }
+                ui.separator();
+                // Tags : le champ suit le morceau choisi ; Entrée les enregistre.
+                if self.tag_edit.0 != row.path {
+                    self.tag_edit = (row.path.clone(), row.tags.join(" "));
+                }
+                let r = ui.add(egui::TextEdit::singleline(&mut self.tag_edit.1).hint_text("tags : peak vocal…").desired_width(130.0)).on_hover_text("Tags du morceau, séparés par des espaces — Entrée pour les garder ; ensuite `#peak` dans la recherche");
+                if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    let (p, t) = (row.path.clone(), self.tag_edit.1.clone());
+                    acts.op(move |c, _| c.tags_replace(&p, &t));
+                    self.tag_edit.0 = PathBuf::new();
                     dirty = true;
                 }
                 ui.separator();
@@ -5057,6 +5441,39 @@ impl Gui {
             "le « jet » qui balaie sur la période",
             "passe-bas qui s'ouvre et se ferme sur la période",
         ];
+        // Instantanés de la console et macros.
+        ui.horizontal_wrapped(|ui| {
+            ui.label(RichText::new("INSTANTANÉS").small().strong().color(DIM));
+            let shift = ui.input(|i| i.modifiers.shift);
+            for (i, st) in s.snaps.iter().enumerate() {
+                let (n, st) = (i + 1, *st);
+                let r = ui
+                    .add(pill(&format!(" {n} "), st == 2, if st == 0 { DIM } else { GOLD }))
+                    .on_hover_text(if st == 0 { "Vide — clic : garde la console actuelle ici (volumes, EQ, filtres, crossfader, effets)" } else { "Clic : rappelle · Maj+clic : en 4 mesures · clic droit : garde la console actuelle ici" });
+                if r.clicked() && st != 0 {
+                    acts.op(move |c, sh| {
+                        c.snap_recall(n, if shift { 4.0 } else { 0.0 }, sh);
+                    });
+                } else if r.clicked() || r.secondary_clicked() {
+                    acts.op(move |c, _| c.snap_save(n));
+                }
+            }
+            ui.separator();
+            ui.label(RichText::new("MACROS").small().strong().color(DIM));
+            if s.macros.is_empty() {
+                ui.label(RichText::new("un geste, plusieurs réglages — dans la console : macro montee filtre a 0..0.8, echo a 0..0.5").small().color(DIM));
+            }
+            for (name, value, text) in &s.macros {
+                let mut v = *value;
+                ui.label(RichText::new(name).small().strong().color(TEAL));
+                if ui.add(egui::Slider::new(&mut v, 0.0..=1.0).show_value(false)).on_hover_text(text).changed() {
+                    let name = name.clone();
+                    acts.op(move |c, _| {
+                        c.macro_set(&name, v);
+                    });
+                }
+            }
+        });
         let gap = 8.0;
         let w = ((ui.available_width() - gap * 4.0) / 5.0).max(120.0);
         let h = ui.available_height();
@@ -5146,6 +5563,88 @@ struct Editor {
     /// Le fichier a changé sur le disque pendant qu'on modifiait ici.
     conflict: Option<String>,
     polled: Instant,
+    /// Rechercher (Ctrl+F) : le texte cherché, le remplacement, l'occurrence courante.
+    find: Option<String>,
+    replace: String,
+    hit: usize,
+    find_focus: bool,
+    /// Aller à une ligne (erreur, occurrence) : ligne, sélection en caractères, donner le focus au code.
+    goto: Option<Goto>,
+    /// Fermeture demandée avec des modifications non enregistrées.
+    closing: bool,
+}
+
+/// Aller à une ligne de l'éditeur : (ligne, sélection en caractères, donner le focus au code).
+type Goto = (usize, Option<(usize, usize)>, bool);
+
+/// Les occurrences de `needle` dans `text` (octets, sans chevauchement, majuscules ignorées).
+fn find_all(text: &str, needle: &str) -> Vec<std::ops::Range<usize>> {
+    if needle.is_empty() {
+        return Vec::new();
+    }
+    let (hay, pin) = (text.to_ascii_lowercase(), needle.to_ascii_lowercase());
+    let mut out = Vec::new();
+    let mut from = 0;
+    while let Some(i) = hay[from..].find(&pin) {
+        let a = from + i;
+        out.push(a..a + pin.len());
+        from = a + pin.len();
+    }
+    out
+}
+
+/// Numéro de ligne (à partir de 1) de l'octet `at`.
+fn line_of(text: &str, at: usize) -> usize {
+    text.as_bytes()[..at.min(text.len())].iter().filter(|&&b| b == b'\n').count() + 1
+}
+
+/// Début (en octets) de la ligne `line` (à partir de 1).
+fn line_start(text: &str, line: usize) -> usize {
+    if line <= 1 {
+        return 0;
+    }
+    text.match_indices('\n').nth(line - 2).map_or(text.len(), |(i, _)| i + 1)
+}
+
+/// Surligne les occurrences dans le texte coloré (`cur` : l'occurrence courante, plus vive).
+fn highlight(job: &mut egui::text::LayoutJob, hits: &[std::ops::Range<usize>], cur: usize) {
+    use egui::text::{ByteIndex as B, LayoutSection};
+    if hits.is_empty() {
+        return;
+    }
+    let mut out: Vec<LayoutSection> = Vec::with_capacity(job.sections.len() + hits.len() * 2);
+    let mut j = 0;
+    for sec in job.sections.drain(..) {
+        let (first, end) = (sec.byte_range.start.0, sec.byte_range.end.0);
+        let mut start = first;
+        while j < hits.len() && hits[j].end <= start {
+            j += 1;
+        }
+        let mut k = j;
+        while k < hits.len() && hits[k].start < end {
+            let (a, b) = (hits[k].start.max(start), hits[k].end.min(end));
+            if a > start {
+                out.push(LayoutSection { leading_space: 0.0, byte_range: B(start)..B(a), format: sec.format.clone(), ..sec.clone() });
+            }
+            let mut f = sec.format.clone();
+            if k == cur {
+                f.background = GOLD;
+                f.color = Color32::BLACK;
+            } else {
+                f.background = Color32::from_rgba_unmultiplied(230, 190, 90, 60);
+            }
+            out.push(LayoutSection { leading_space: 0.0, byte_range: B(a)..B(b), format: f, ..sec.clone() });
+            start = b;
+            if hits[k].end > end {
+                break;
+            }
+            k += 1;
+        }
+        if start < end {
+            out.push(LayoutSection { leading_space: if start == first { sec.leading_space } else { 0.0 }, byte_range: B(start)..B(end), ..sec });
+        }
+    }
+    job.sections = out;
 }
 
 /// Coloration du code .dj : commentaires, motifs entre guillemets, nombres, noms de pistes, mots du langage.
@@ -5180,12 +5679,18 @@ fn dj_layout(text: &str, err_line: Option<usize>, track: Color32) -> egui::text:
                 put(&rest[..end], TEAL);
                 rest = &rest[end..];
                 first = false;
+            } else if c == '$' {
+                // `$nom` : une variable définie par let / preset.
+                let end = 1 + take(&rest[1..], &|ch| ch.is_alphanumeric() || ch == '_');
+                put(&rest[..end], GOLD);
+                rest = &rest[end..];
+                first = false;
             } else if c.is_alphabetic() || c == '_' {
                 let end = take(rest, &|ch| ch.is_alphanumeric() || matches!(ch, '_' | '\'' | '.'));
                 let w = &rest[..end];
                 let color = if first && !indented {
-                    if crate::lang::MASTER_KEYS.contains(&w) || matches!(w, "scene" | "map") { BLUE } else { track }
-                } else if keyword(w) || w == "every" {
+                    if crate::lang::MASTER_KEYS.contains(&w) || matches!(w, "scene" | "map" | "let" | "preset") { BLUE } else { track }
+                } else if keyword(w) || matches!(w, "every" | "preset") {
                     VIOLET
                 } else if SOUNDS.contains(&w) {
                     ORANGE
@@ -5207,6 +5712,54 @@ fn dj_layout(text: &str, err_line: Option<usize>, track: Color32) -> egui::text:
 
 impl Gui {
     /// Ouvre l'éditeur sur le set du deck `d`.
+    /// Change d'espace de travail, et prépare ce qu'il montre.
+    fn set_workspace(&mut self, ws: Workspace, s: &Snap) {
+        self.ws = ws;
+        match ws {
+            Workspace::Prep => self.tab = Tab::Tracks,
+            Workspace::Analyse => {
+                self.tab = Tab::Timeline;
+                self.diag_open = true;
+            }
+            // L'éditeur s'ouvre sur le set du deck actif (sinon le premier set chargé).
+            Workspace::Code | Workspace::Hybrid if self.editor.is_none() => {
+                let set = |d: usize| match &s.decks[d].content {
+                    Content::Set { path, name, .. } => Some((d, path.clone(), name.clone())),
+                    _ => None,
+                };
+                if let Some((d, path, name)) = set(self.focus).or_else(|| (0..DECKS).find_map(set)) {
+                    self.open_editor(d, &path, &name);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Espace LIVE CODING sans éditeur ouvert : les sets chargés, à ouvrir d'un clic.
+    fn code_home(&mut self, ui: &mut Ui, s: &Snap) {
+        let sets: Vec<(usize, PathBuf, String)> = (0..DECKS)
+            .filter_map(|d| match &s.decks[d].content {
+                Content::Set { path, name, .. } => Some((d, path.clone(), name.clone())),
+                _ => None,
+            })
+            .collect();
+        ui.add_space(40.0);
+        ui.vertical_centered(|ui| {
+            ui.label(RichText::new("LIVE CODING").size(22.0).strong().color(GOLD));
+            ui.add_space(8.0);
+            if sets.is_empty() {
+                ui.label(RichText::new("Aucun set .dj sur les decks : `load a mon-set.dj` dans la console, ou glisse un .dj sur un deck (espace PERFORMANCE DJ).").color(DIM));
+            } else {
+                ui.label(RichText::new("Quel set coder ?").color(DIM));
+            }
+            for (d, path, name) in sets {
+                if ui.add(pill(&format!("✎ {} — {name}", deck_letter(d)), false, DECK[d])).clicked() {
+                    self.open_editor(d, &path, &name);
+                }
+            }
+        });
+    }
+
     fn open_editor(&mut self, d: usize, path: &Path, name: &str) {
         let text = match std::fs::read_to_string(path) {
             Ok(t) => t,
@@ -5225,6 +5778,12 @@ impl Gui {
             checked: String::from("\u{0}"),
             conflict: None,
             polled: Instant::now(),
+            find: None,
+            replace: String::new(),
+            hit: 0,
+            find_focus: false,
+            goto: None,
+            closing: false,
         };
         self.recheck(&mut ed);
         self.editor = Some(ed);
@@ -5239,12 +5798,15 @@ impl Gui {
         ed.checked = ed.text.clone();
     }
 
-    fn editor_window(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
-        let Some(mut ed) = self.editor.take() else { return };
-        // Le set a quitté le deck : l'éditeur se ferme.
+    /// L'éditeur de code : fenêtre flottante, ou ancré (sur le côté, ou à la place des decks) selon
+    /// l'espace de travail. Rend vrai s'il s'est affiché.
+    fn editor_window(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts, dock: Dock) -> bool {
+        let ctx = &ui.ctx().clone();
+        let Some(mut ed) = self.editor.take() else { return false };
+        // Le set a quitté le deck : l'éditeur se ferme, sauf s'il reste des modifications à enregistrer.
         let still = matches!(&s.decks[ed.deck].content, Content::Set { path, .. } if *path == ed.path);
-        if !still {
-            return;
+        if !still && ed.text == ed.disk {
+            return false;
         }
         // Le fichier modifié ailleurs : repris tel quel si on n'a rien changé ici, sinon on demande.
         if ed.polled.elapsed() > Duration::from_millis(800) {
@@ -5264,17 +5826,28 @@ impl Gui {
         let d = ed.deck;
         let dirty = ed.text != ed.disk;
         let mut open = true;
+        let mut shut = false;
         let mut save = ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::S)));
+        if ctx.input_mut(|i| i.consume_shortcut(&egui::KeyboardShortcut::new(egui::Modifiers::COMMAND, egui::Key::F))) {
+            // Le texte sélectionné devient la recherche.
+            let id = egui::Id::unique(("code_edit", d));
+            let sel = egui::text_edit::TextEditState::load(ctx, id).and_then(|st| st.cursor.char_range()).and_then(|r| {
+                let (a, b) = (r.primary.index.0.min(r.secondary.index.0), r.primary.index.0.max(r.secondary.index.0));
+                let t: String = ed.text.chars().skip(a).take(b - a).collect();
+                (!t.is_empty() && !t.contains('\n')).then_some(t)
+            });
+            ed.find = Some(sel.or(ed.find.take()).unwrap_or_default());
+            ed.find_focus = true;
+        }
+        let hits = ed.find.as_deref().map(|f| find_all(&ed.text, f)).unwrap_or_default();
+        if ed.hit >= hits.len() {
+            ed.hit = 0;
+        }
         // Ouvert du côté de l'autre deck : celui qu'on code reste visible (scènes, pistes).
         let screen = ctx.content_rect();
         let x = if self.left == d { screen.center().x + 8.0 } else { screen.left() + 16.0 };
-        egui::Window::new(RichText::new(format!("Code — {} (deck {})", ed.name, deck_letter(d))).color(DECK[d]))
-            .open(&mut open)
-            .default_pos(egui::pos2(x, screen.top() + 90.0))
-            .default_size(Vec2::new(640.0, 460.0))
-            .min_size(Vec2::new(360.0, 200.0))
-            .collapsible(true)
-            .show(ctx, |ui| {
+        let title = RichText::new(format!("Code — {} (deck {})", ed.name, deck_letter(d))).color(DECK[d]);
+        let mut body = |ui: &mut Ui| {
                 ui.horizontal(|ui| {
                     match &ed.check {
                         Ok((n, w)) if w.is_empty() => {
@@ -5285,7 +5858,11 @@ impl Gui {
                             ui.label(RichText::new(format!("⚠ {}", w.join(" · "))).color(ORANGE));
                         }
                         Err((line, msg)) => {
-                            ui.label(RichText::new(format!("✗ ligne {line} : {msg}")).color(RED));
+                            let r = ui.add(egui::Label::new(RichText::new(format!("✗ ligne {line} : {msg}")).color(RED)).sense(egui::Sense::click()));
+                            if r.on_hover_text("Clic : aller à la ligne").clicked() {
+                                let at = ed.text[..line_start(&ed.text, *line)].chars().count();
+                                ed.goto = Some((*line, Some((at, at)), true));
+                            }
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -5301,8 +5878,108 @@ impl Gui {
                         if dirty && ui.add(pill("ANNULER LES MODIFS", false, DIM)).clicked() {
                             ed.text = ed.disk.clone();
                         }
+                        if ui.add(pill("🔍", ed.find.is_some(), GOLD)).on_hover_text("Rechercher et remplacer (Ctrl+F)").clicked() {
+                            if ed.find.is_some() {
+                                ed.find = None;
+                            } else {
+                                ed.find = Some(String::new());
+                                ed.find_focus = true;
+                            }
+                        }
                     });
                 });
+                if !still {
+                    egui::Frame::new().fill(Color32::from_rgb(60, 40, 10)).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                        ui.label(RichText::new("Ce set n'est plus sur le deck : enregistre tes modifications ou ferme sans les garder.").color(ORANGE));
+                    });
+                }
+                if ed.closing {
+                    egui::Frame::new().fill(Color32::from_rgb(60, 40, 10)).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.label(RichText::new("Modifications non enregistrées.").color(ORANGE));
+                            if ui.button("Enregistrer et fermer").clicked() {
+                                save = true;
+                                shut = true;
+                            }
+                            if ui.button("Fermer sans enregistrer").clicked() {
+                                ed.text = ed.disk.clone();
+                                shut = true;
+                            }
+                            if ui.button("Continuer").clicked() {
+                                ed.closing = false;
+                            }
+                        });
+                    });
+                }
+                if let Some(needle) = ed.find.as_mut() {
+                    // Recalculées ici : le texte a pu changer plus haut dans cette image.
+                    let hits = find_all(&ed.text, needle);
+                    // 0 : l'occurrence courante, 1 : la suivante, -1 : la précédente.
+                    let mut step: Option<i32> = None;
+                    let mut replace_one = false;
+                    let mut replace_all = false;
+                    let mut close = false;
+                    ui.horizontal(|ui| {
+                        let r = ui.add(egui::TextEdit::singleline(needle).hint_text("rechercher").desired_width(180.0).font(egui::TextStyle::Monospace));
+                        if ed.find_focus {
+                            r.request_focus();
+                            ed.find_focus = false;
+                        }
+                        if r.changed() {
+                            ed.hit = 0;
+                            step = Some(0);
+                        }
+                        if r.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            step = Some(if ui.input(|i| i.modifiers.shift) { -1 } else { 1 });
+                            r.request_focus();
+                        }
+                        if r.has_focus() && ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                            close = true;
+                        }
+                        let n = hits.len();
+                        ui.label(RichText::new(if needle.is_empty() { String::new() } else if n == 0 { "aucune".into() } else { format!("{}/{n}", ed.hit + 1) }).small().color(if n == 0 && !needle.is_empty() { RED } else { DIM }));
+                        if ui.small_button("▲").on_hover_text("Précédente (Maj+Entrée)").clicked() {
+                            step = Some(-1);
+                        }
+                        if ui.small_button("▼").on_hover_text("Suivante (Entrée)").clicked() {
+                            step = Some(1);
+                        }
+                        ui.add(egui::TextEdit::singleline(&mut ed.replace).hint_text("remplacer par").desired_width(140.0).font(egui::TextStyle::Monospace));
+                        if ui.add_enabled(n > 0, egui::Button::new("Remplacer").small()).clicked() {
+                            replace_one = true;
+                        }
+                        if ui.add_enabled(n > 0, egui::Button::new("Tout").small()).on_hover_text("Remplacer toutes les occurrences (Ctrl+Z pour revenir)").clicked() {
+                            replace_all = true;
+                        }
+                        if ui.small_button("✖").clicked() {
+                            close = true;
+                        }
+                    });
+                    if replace_all {
+                        let mut out = String::with_capacity(ed.text.len());
+                        let mut last = 0;
+                        for h in &hits {
+                            out.push_str(&ed.text[last..h.start]);
+                            out.push_str(&ed.replace);
+                            last = h.end;
+                        }
+                        out.push_str(&ed.text[last..]);
+                        ed.text = out;
+                    } else if replace_one && let Some(h) = hits.get(ed.hit) {
+                        ed.text.replace_range(h.clone(), &ed.replace);
+                    } else if let Some(dir) = step
+                        && !hits.is_empty()
+                    {
+                        let n = hits.len() as i32;
+                        ed.hit = ((ed.hit as i32 + dir).rem_euclid(n)) as usize;
+                        let h = &hits[ed.hit];
+                        let (a, b) = (ed.text[..h.start].chars().count(), ed.text[..h.end].chars().count());
+                        ed.goto = Some((line_of(&ed.text, h.start), Some((a, b)), false));
+                    }
+                    if close {
+                        ed.find = None;
+                    }
+                }
                 if let Some(other) = ed.conflict.clone() {
                     egui::Frame::new().fill(Color32::from_rgb(60, 40, 10)).corner_radius(CornerRadius::same(4)).inner_margin(egui::Margin::same(4)).show(ui, |ui| {
                         ui.horizontal(|ui| {
@@ -5322,35 +5999,126 @@ impl Gui {
                 let err_line = ed.check.as_ref().err().map(|(l, _)| *l);
                 let color = DECK[d];
                 // Pas de retour à la ligne : les colonnes des sets restent alignées (défilement horizontal).
+                let needle = ed.find.clone().filter(|f| !f.is_empty());
+                let cur = ed.hit;
+                let cur_line = needle.as_deref().and_then(|f| find_all(&ed.text, f).get(cur).map(|h| line_of(&ed.text, h.start)));
                 let mut layouter = |ui: &Ui, buf: &dyn egui::TextBuffer, _wrap: f32| {
                     let mut job = dj_layout(buf.as_str(), err_line, color);
+                    if let Some(f) = &needle {
+                        highlight(&mut job, &find_all(buf.as_str(), f), cur);
+                    }
                     job.wrap.max_width = f32::INFINITY;
                     ui.fonts_mut(|f| f.layout_job(job))
                 };
+                let edit_id = egui::Id::unique(("code_edit", d));
+                if let Some((_, Some((a, b)), focus)) = ed.goto {
+                    let mut st = egui::text_edit::TextEditState::load(ui.ctx(), edit_id).unwrap_or_default();
+                    st.cursor.set_char_range(Some(egui::text::CCursorRange::two(egui::text::CCursor::new(a), egui::text::CCursor::new(b))));
+                    st.store(ui.ctx(), edit_id);
+                    if focus {
+                        ui.memory_mut(|m| m.request_focus(edit_id));
+                    }
+                }
+                let font = egui::FontId::monospace(13.0);
+                let row_h = ui.fonts_mut(|f| f.row_height(&font));
                 egui::ScrollArea::both().id_salt(("code", d)).auto_shrink([false; 2]).show(ui, |ui| {
-                    ui.add(
-                        egui::TextEdit::multiline(&mut ed.text)
-                            .code_editor()
-                            .desired_width(f32::INFINITY)
-                            .desired_rows(18)
-                            .lock_focus(true)
-                            .layouter(&mut layouter),
-                    );
+                    ui.horizontal_top(|ui| {
+                        ui.spacing_mut().item_spacing.x = 2.0;
+                        // Numéros de ligne, alignés sur le code (même police, même marge).
+                        let lines = ed.text.split('\n').count().max(1);
+                        let digits = lines.to_string().len().max(2);
+                        let mut job = egui::text::LayoutJob::default();
+                        for n in 1..=lines {
+                            let col = if err_line == Some(n) {
+                                RED
+                            } else if cur_line == Some(n) {
+                                GOLD
+                            } else {
+                                Color32::from_gray(90)
+                            };
+                            job.append(&format!("{n:>digits$}{}", if n < lines { "\n" } else { "" }), 0.0, egui::text::TextFormat { font_id: font.clone(), color: col, ..Default::default() });
+                        }
+                        let g = ui.vertical(|ui| {
+                            ui.add_space(2.0);
+                            ui.add(egui::Label::new(job).selectable(false));
+                        });
+                        if let Some((line, _, _)) = ed.goto.take() {
+                            let top = g.response.rect.top() + 2.0 + (line.max(1) - 1) as f32 * row_h;
+                            ui.scroll_to_rect(Rect::from_min_size(egui::pos2(g.response.rect.left(), top), Vec2::new(1.0, row_h)), Some(egui::Align::Center));
+                        }
+                        ui.add(
+                            egui::TextEdit::multiline(&mut ed.text)
+                                .id(edit_id)
+                                .code_editor()
+                                .margin(egui::Margin::symmetric(4, 2))
+                                .desired_width(f32::INFINITY)
+                                .desired_rows(18)
+                                .lock_focus(true)
+                                .layouter(&mut layouter),
+                        );
+                    });
                 });
-            });
+            };
+        match dock {
+            Dock::Float => {
+                egui::Window::new(title)
+                    .open(&mut open)
+                    .default_pos(egui::pos2(x, screen.top() + 90.0))
+                    .default_size(Vec2::new(640.0, 460.0))
+                    .min_size(Vec2::new(360.0, 200.0))
+                    .collapsible(true)
+                    .show(ctx, body);
+            }
+            Dock::Side | Dock::Center => {
+                let frame = egui::Frame::new().fill(PANEL).inner_margin(egui::Margin::same(8));
+                let inner = |ui: &mut Ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(title.strong());
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.add(pill("✕", false, DIM)).on_hover_text("Fermer l'éditeur").clicked() {
+                                open = false;
+                            }
+                        });
+                    });
+                    body(ui);
+                };
+                if dock == Dock::Side {
+                    // Les decks gardent 1100 px si la fenêtre le permet ; on peut élargir l'éditeur à la main
+                    // (en dessous de 1060 px, un seul deck reste affiché à côté de la console de mixage).
+                    let room = screen.width() - 1100.0;
+                    egui::Panel::right("code-ancre").resizable(true).default_size(room.clamp(360.0, screen.width() * 0.42)).min_size(360.0).max_size((screen.width() - 620.0).max(360.0)).frame(frame).show(ui, inner);
+                } else {
+                    egui::CentralPanel::default().frame(frame).show(ui, inner);
+                }
+            }
+        }
         if save && ed.text != ed.disk {
             let src = ed.text.clone();
             ed.disk = src.clone();
             ed.conflict = None;
-            acts.op(move |c, _| {
-                if let Err(e) = c.save_set_src(d, &src) {
-                    crate::live::say(format!("  ✗ {e}"));
-                }
-            });
+            if still {
+                acts.op(move |c, _| {
+                    if let Err(e) = c.save_set_src(d, &src) {
+                        crate::live::say(format!("  ✗ {e}"));
+                    }
+                });
+            } else if let Err(e) = std::fs::write(&ed.path, &src) {
+                // Le set n'est plus sur le deck : on écrit seulement le fichier.
+                crate::live::say(format!("  ✗ {} : {e}", ed.path.display()));
+            }
+        }
+        if shut {
+            return true;
+        }
+        // Fermer avec des modifications : on demande d'abord.
+        if !open && ed.text != ed.disk {
+            ed.closing = true;
+            open = true;
         }
         if open {
             self.editor = Some(ed);
         }
+        true
     }
 }
 
@@ -6113,11 +6881,63 @@ mod tests {
     use super::*;
 
     #[test]
+    fn editeur_rechercher_et_lignes() {
+        let t = "bpm 120\nKick \"bd*4\"\nkick2 \"bd ~\"\n";
+        let h = find_all(t, "kick");
+        assert_eq!(h, vec![8..12, 20..24], "majuscules ignorées");
+        assert_eq!(&t[h[0].clone()], "Kick");
+        assert!(find_all(t, "").is_empty());
+        assert_eq!(find_all("aaaa", "aa").len(), 2, "sans chevauchement");
+        assert_eq!(line_of(t, 0), 1);
+        assert_eq!(line_of(t, 9), 2);
+        assert_eq!(line_of(t, 999), 4, "borné à la fin du texte");
+        assert_eq!(line_start(t, 1), 0);
+        assert_eq!(line_start(t, 2), 8);
+        assert_eq!(line_start(t, 3), 20);
+        assert_eq!(line_start(t, 50), t.len());
+        // Le texte accentué ne casse rien (octets ≠ caractères).
+        let u = "// éé\nkick";
+        let h = find_all(u, "kick");
+        assert_eq!(line_of(u, h[0].start), 2);
+    }
+
+    #[test]
+    fn editeur_surlignage_coupe_les_sections() {
+        let t = "kick \"bd*4\" // kick\n";
+        let mut job = dj_layout(t, None, TEXT);
+        let before: String = job.sections.iter().map(|s| &t[s.byte_range.start.0..s.byte_range.end.0]).collect();
+        let hits = find_all(t, "ick");
+        highlight(&mut job, &hits, 1);
+        let after: String = job.sections.iter().map(|s| &t[s.byte_range.start.0..s.byte_range.end.0]).collect();
+        assert_eq!(before, after, "le texte reste entier et dans l'ordre");
+        let lit: Vec<(&str, Color32)> = job.sections.iter().filter(|s| s.format.background != Color32::TRANSPARENT).map(|s| (&t[s.byte_range.start.0..s.byte_range.end.0], s.format.background)).collect();
+        assert_eq!(lit.len(), 2);
+        assert!(lit.iter().all(|(w, _)| *w == "ick"));
+        assert_eq!(lit[1].1, GOLD, "l'occurrence courante plus vive");
+    }
+
+    #[test]
+    fn espaces_de_travail() {
+        for w in Workspace::ALL {
+            assert_eq!(Workspace::from_key(w.key()), w);
+            let l = w.layout();
+            // Toujours quelque chose au centre, et la console de commandes.
+            assert!(l.decks || l.editor == Dock::Center, "{w:?}");
+            assert!(l.console >= 100.0);
+        }
+        assert_eq!(Workspace::from_key("inconnu"), Workspace::Performance);
+        assert_eq!(Workspace::Performance.layout(), Layout { waves: true, decks: true, library: LibSize::Normal, editor: Dock::Float, console: 104.0 }, "l'espace par défaut : la fenêtre d'avant");
+        assert_eq!(Workspace::Code.layout().library, LibSize::Hidden);
+        assert_eq!(Workspace::Hybrid.layout().editor, Dock::Side);
+        assert!(!Workspace::Analyse.layout().waves && Workspace::Prep.layout().library == LibSize::Big);
+    }
+
+    #[test]
     fn onglets_et_modes_de_pads_aller_retour() {
         for t in [Tab::Tracks, Tab::Spotify, Tab::Achats, Tab::Requests, Tab::Sampler] {
             assert!(Tab::from_key(t.key()) == t);
         }
-        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Fx, PadMode::Edit, PadMode::Accords] {
+        for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Repeat, PadMode::Fx, PadMode::Edit, PadMode::Accords] {
             assert!(PadMode::from_key(m.key()) == m);
         }
         assert_eq!([chord_human("a2'min"), chord_human("bb3'maj"), chord_human("b2'dim"), chord_human("f#3'sus4")], ["Am", "Bb", "B°", "F#sus4"]);

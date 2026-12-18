@@ -2,6 +2,7 @@
 
 mod achats;
 mod analysis;
+mod bench;
 mod bilan;
 mod clavier;
 mod demandes;
@@ -427,6 +428,8 @@ Platine — DJ live coding
   platine spotify export [historique]   tracklist de la dernière soirée → playlist privée
   platine spotify logout                oublie la connexion
 
+  platine bench [secondes]              mesure le coût du moteur audio (set dense, 64 voix, 4 decks keylock, effets) — en --release
+
 Raccourci : `platine set.dj` = `platine live set.dj`";
 
 fn main() {
@@ -442,6 +445,7 @@ fn main() {
         Some("check") => cmd_check(&args[1..]),
         Some("tuto" | "tutoriel") => cmd_tuto(&args[1..]),
         Some("devices") => live::list_devices(),
+        Some("bench") => bench::run(&args[1..]),
         Some("midi") => midi::list(),
         Some("analyse" | "analyze") => cmd_analyse(&args[1..]),
         Some("spotify") => cmd_spotify(&args[1..]),

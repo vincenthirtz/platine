@@ -88,6 +88,8 @@ pub fn op_text(op: &DeckOp) -> String {
         DeckOp::Brake(s) => format!("brake {s}"),
         DeckOp::Slip(on) => format!("slip {}", onoff(on)),
         DeckOp::Roll(b) => format!("roll {b}"),
+        DeckOp::Repeat(b) => format!("repeat {b}"),
+        DeckOp::Freeze(on) => format!("freeze {}", onoff(on)),
         DeckOp::Fx { kind, beats, amt } => format!("fx {kind} {beats} {amt}"),
         DeckOp::Spinback(s) => format!("spinback {s}"),
         DeckOp::Stem(k, g) => format!("stem {k} {g}"),
@@ -126,6 +128,8 @@ pub fn op_parse(w: &[&str]) -> Option<DeckOp> {
         "brake" => DeckOp::Brake(num(a)?),
         "slip" => DeckOp::Slip(flag(a)?),
         "roll" => DeckOp::Roll(num(a)?),
+        "repeat" => DeckOp::Repeat(num(a)?),
+        "freeze" => DeckOp::Freeze(flag(a)?),
         "fx" => DeckOp::Fx { kind: num(a)?, beats: num(b)?, amt: num(c)? },
         "spinback" => DeckOp::Spinback(num(a)?),
         "stem" => DeckOp::Stem(num(a)?, num(b)?),
@@ -140,6 +144,8 @@ fn timed_text(t: &Timed) -> String {
         Timed::Mfx { slot, on, amt, beats } => format!("mfx {slot} {} {amt} {beats}", onoff(on)),
         Timed::Bpm(b) => format!("tempo {b}"),
         Timed::BpmRamp { bpm, bars } => format!("rampe {bpm} {bars}"),
+        Timed::Eq { band, gain } => format!("meq {band} {gain}"),
+        Timed::Filter(x) => format!("mfiltre {x}"),
     }
 }
 
@@ -150,6 +156,8 @@ fn timed_parse(w: &[&str]) -> Option<Timed> {
         "mfx" => Timed::Mfx { slot: num(a)?, on: flag(b)?, amt: num(c)?, beats: num(d)? },
         "tempo" => Timed::Bpm(num(a)?),
         "rampe" => Timed::BpmRamp { bpm: num(a)?, bars: num(b)? },
+        "meq" => Timed::Eq { band: num(a)?, gain: num(b)? },
+        "mfiltre" => Timed::Filter(num(a)?),
         x => Timed::Deck(di(x)?, op_parse(&w[1..])?),
     })
 }
@@ -515,6 +523,8 @@ mod tests {
             DeckOp::Brake(2.0),
             DeckOp::Slip(true),
             DeckOp::Roll(0.25),
+            DeckOp::Repeat(0.5),
+            DeckOp::Freeze(true),
             DeckOp::Fx { kind: 2, beats: 1.0, amt: 0.7 },
             DeckOp::Spinback(1.0),
             DeckOp::Stem(0, 0.0),
@@ -528,6 +538,8 @@ mod tests {
             Cmd::Xfade { to: 0.5, bars: 8.0 },
             Cmd::At { beat: 512.0, what: Timed::Deck(2, DeckOp::Toggle) },
             Cmd::At { beat: 520.0, what: Timed::BpmRamp { bpm: 128.0, bars: 16.0 } },
+            Cmd::At { beat: 524.0, what: Timed::Eq { band: 0, gain: 0.25 } },
+            Cmd::At { beat: 524.0, what: Timed::Filter(-0.5) },
             Cmd::At { beat: 520.0, what: Timed::Mfx { slot: 1, on: true, amt: 0.5, beats: 2.0 } },
             Cmd::AtClear,
             Cmd::Bpm { bpm: 124.5, bars: 0.0 },

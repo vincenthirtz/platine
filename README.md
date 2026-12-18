@@ -58,10 +58,10 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 
 `platine live` ouvre une fenêtre de mixage avec de vrais boutons, à la souris :
 
-- **en haut** : tempo maître et TAP, vumètre et limiteur du master, Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, [ÉCRAN](#écran-public), [PILOTE](#pilote-automatique--platine-mixe-seule), DEMANDES et ⏺ REC ;
+- **en haut** : l'[espace de travail](#espaces-de-travail), tempo maître et TAP, vumètre et limiteur du master, **charge audio** (CPU %, ⚠ en rouge si un incident vient d'arriver : clic pour le [diagnostic audio](#diagnostic-audio)), Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, [ÉCRAN](#écran-public), [PILOTE](#pilote-automatique--platine-mixe-seule), DEMANDES et ⏺ REC ;
 - **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : en mode **VINYL** (par défaut) tu scratches, le son suit ta main ; mode coupé, à l'arrêt elle déplace la lecture au temps près et en lecture elle pousse ou retient le morceau (pitch bend) ;
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
-- **8 pads** par deck, en 4 modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
+- **8 pads** par deck, en plusieurs modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), REPEAT ([beat repeat, freeze et stutter](#beat-repeat-freeze-et-stutter)), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader, [transitions en un geste](#transitions-en-un-geste) et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
 - **bibliothèque** (redimensionnable), en sept onglets :
   - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
@@ -81,7 +81,7 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 
 Sur un deck synchronisé, c'est le tempo de la soirée qui change (un morceau joué à moitié tempo garde son rapport). Sur un deck libre, c'est son pitch (±50 %). Si un deck meneur joue au pitch, le chiffre du haut règle ce deck, puisque la soirée le suit. Sous horloge MIDI externe, le tempo n'est pas réglable.
 
-Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, vérifié pendant que tu tapes (la ligne fautive en rouge), enregistré avec Ctrl+S, et il entre à la prochaine mesure. **▦ PAS** ouvre le séquenceur : chaque piste au motif simple (`bd*4`, `~ cp ~ cp`, `c2 ~ eb2 ~`…) devient une grille de 16 pas à cliquer, avec le pas qui joue en surbrillance ; le motif est réécrit dans le fichier. Les motifs avancés (crochets, alternances, euclidiens) restent à modifier dans le code. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
+Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, numéros de ligne, vérifié pendant que tu tapes (la ligne fautive en rouge ; clic sur l'erreur pour y aller), enregistré avec Ctrl+S, et il entre à la prochaine mesure. **Ctrl+F** (ou 🔍) cherche — Entrée / Maj+Entrée pour la suivante / précédente — et remplace (une ou toutes, Ctrl+Z pour revenir). Fermer avec des modifications non enregistrées demande d'abord (enregistrer, jeter ou continuer) ; si le set quitte le deck pendant que tu modifies, l'éditeur reste ouvert pour que tu puisses enregistrer. **▦ PAS** ouvre le séquenceur : chaque piste au motif simple (`bd*4`, `~ cp ~ cp`, `c2 ~ eb2 ~`…) devient une grille de 16 pas à cliquer, avec le pas qui joue en surbrillance ; le motif est réécrit dans le fichier. Les motifs avancés (crochets, alternances, euclidiens) restent à modifier dans le code. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
 
 En haut du séquenceur, tu choisis où vont tes modifications :
 
@@ -95,6 +95,20 @@ Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou A
 **⚙ Réglages** : dossier de musique, **sorties audio** (salle et casque, changées en direct sans couper la musique, et retenues), casque (dosage, volume, split), gain et cues automatiques, quantize, automix, longueur des transitions MIX et des sauts, formes d'onde, apprentissage du contrôleur, moniteur MIDI, Ableton Link, page « en ce moment ».
 
 La fenêtre retient sa taille, sa position, la hauteur de la bibliothèque, l'onglet ouvert, les decks affichés, le zoom, le mode VINYL et le mode des pads (`%APPDATA%\Platine`).
+
+### Espaces de travail
+
+La liste en haut à gauche (ou `Alt+1` … `Alt+5`) range la même Platine pour ce que tu fais. Rien ne s'arrête quand tu changes d'espace : le son, les decks et la console restent les mêmes.
+
+| | |
+|---|---|
+| PERFORMANCE DJ (`Alt+1`) | la fenêtre habituelle : formes d'onde, decks, table de mixage, bibliothèque |
+| LIVE CODING (`Alt+2`) | l'éditeur de code à la place des ondes, des decks et de la bibliothèque, le journal agrandi ; il s'ouvre sur le set du deck actif |
+| HYBRIDE (`Alt+3`) | les decks et la table de mixage, l'éditeur ancré à droite (sa largeur se règle à la souris). Si la fenêtre est étroite, seul le deck actif reste affiché à côté de la table de mixage |
+| PRÉPARATION (`Alt+4`) | la bibliothèque en grand (notes, tags, listes), les decks toujours là pour caler |
+| ANALYSE (`Alt+5`) | la [timeline du mix](#timeline-du-mix) en grand, le [diagnostic audio](#diagnostic-audio) ouvert |
+
+L'espace choisi est retenu d'une fois sur l'autre. Dans PRÉPARATION et ANALYSE, la hauteur de la bibliothèque se règle à la souris, comme ailleurs.
 
 ### Interface du terminal (`--tui`)
 
@@ -299,6 +313,48 @@ Chaque ligne montre le tempo, la tonalité, la durée et le nom :
 - **nom** en orange s'il est déjà sur un deck ; grisé avec `✓` s'il est déjà passé ce soir.
 
 En console : `find acid` liste les 20 premiers résultats numérotés, puis `load b 3` charge le numéro 3. `music D:\Autre` change de dossier.
+
+**Recherche à critères** : dans `find` comme dans la barre de recherche de la fenêtre, des critères s'ajoutent aux mots.
+
+| | |
+|---|---|
+| `bpm:120-128` / `bpm:124` / `bpm:130+` | tempo dans une plage, autour d'une valeur (±0,5), ou au-dessus |
+| `ton:8A` / `ton:8A+` / `ton:8A,9A` | tonalité exacte / celles qui se mixent avec (8A, 8B, 7A, 9A) / plusieurs |
+| `energie:4+` / `etoiles:3+` / `dur:5-8` | énergie, étoiles, durée en minutes |
+| `#peak` / `-#vocal` / `-radio` | avec ce tag / sans ce tag / sans ce mot |
+| `est:doublon` / `est:douteux` / `est:nouveau` | titre en double / analyse à vérifier / pas encore analysé (`pas:…` pour l'inverse ; aussi `est:noté`, `est:tagué`) |
+
+Exemple : `find acid bpm:124-130 ton:8A+ energie:4+ -#vocal`.
+
+**Tags** : des mots à toi sur les morceaux (« peak », « warmup », « vocal »…).
+
+| | |
+|---|---|
+| `tag 3 peak vocal` | pose des tags sur le n° 3 de `find` |
+| `tag a warmup` / `tag a -warmup` | sur le morceau du deck A / retire un tag |
+| `tag 3` / `tags` | les tags d'un morceau / tous les tags, avec leur nombre de morceaux |
+
+Dans la fenêtre : clique un morceau, tape ses tags dans le champ « tags » de la barre de préparation, puis Entrée. Les tags sont gardés dans `%LOCALAPPDATA%\platine\tags.txt`, à part des analyses.
+
+**Listes intelligentes** : une recherche gardée sous un nom, recalculée à chaque fois.
+
+| | |
+|---|---|
+| `list smart warmup bpm:118-124 energie:1-3` | crée (ou remplace) la liste intelligente « warmup » |
+| `list warmup` / `@warmup` / `@warmup deep` | la voir / l'utiliser dans la recherche / l'affiner avec d'autres mots |
+| `list smart warmup off` | la retire |
+
+Dans la fenêtre : tape ta recherche, écris un nom dans « nouvelle liste… », puis clique ✦. Les listes intelligentes apparaissent avec ✦ sous tes listes (clic droit : retirer).
+
+**Santé de la bibliothèque** :
+
+| | |
+|---|---|
+| `biblio` | combien de morceaux, analysés, notés, tagués, douteux, en double |
+| `doublons` | les titres présents plusieurs fois : même titre (sans numéro de piste, « (1) », « copie », « original mix ») et même durée à 3 s près |
+| `douteux` | les analyses à vérifier, avec la raison : tempo sous 70 ou au-dessus de 185 (sans doute la moitié ou le double), tonalité introuvable, premier temps improbable |
+
+Platine ne supprime ni ne déplace aucun fichier : `doublons` numérote les copies pour que tu puisses les écouter (`load b 3`) et décider. Une grille corrigée à la main n'est plus mise en doute.
 
 **Quoi jouer ensuite ?** Le tri *suggestions* (ou `suggest` en console) classe la bibliothèque d'après le morceau qui mène :
 - le tempo compte pour un peu plus de la moitié : proche à ±6 %, ou au double / à la moitié avec une petite pénalité ;
@@ -597,6 +653,18 @@ Les effets passent après l'EQ de la tranche ; leur nom s'affiche sur la tranche
 
 Une capture de moins d'une mesure (`sample 6 1/2`) devient un coup unique. Les échantillons sont gardés dans `%LOCALAPPDATA%\platine\pads\` et reviennent aux lancements suivants. Au contrôleur : `map note 40 sample 5 4`.
 
+### Beat repeat, freeze et stutter
+
+Trois gestes de deck, sur le mode de pads **REPEAT**, en console ou au contrôleur. Ils sont toujours en slip : quand tu relâches, le morceau reprend là où il en serait.
+
+| | |
+|---|---|
+| `repeat D 1/2` / `repeat D off` | **beat repeat** : répète les derniers temps *déjà joués* (de 1/32 à 8 temps). Le roll, lui, part du temps en cours |
+| `freeze D` / `freeze D off` | **freeze** : le son se fige sur l'instant, tenu par un nuage de grains ; la lecture continue dessous |
+| `stutter D` / `stutter D 8` | **stutter** : rolls de plus en plus serrés (½, ¼, ⅛, 1/16 de temps) sur 4 (ou N) temps, à partir du prochain temps, puis retour en place |
+
+Pads REPEAT : cinq tailles de beat repeat et FREEZE se tiennent (enfoncés), STUTTER 4 et STUTTER 8 se déclenchent d'un clic. Au contrôleur : `map note 41 repeat a 1/2`, `map note 42 freeze a`.
+
 ### Transitions automatiques
 
 | | |
@@ -653,6 +721,20 @@ Trois styles : **doux** (fondus de 32 mesures, énergie stable), **équilibré**
 Les morceaux pas encore analysés sont possibles en dernier recours (ils le sont au chargement) ; une bibliothèque analysée et notée (énergie) donne de bien meilleurs choix.
 
 En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les dernières décisions), `pilote style doux|equilibre|energique`, `pilote fx 0..3`, `pilote maintenant|prolonger|autre`.
+
+**Ses règles.** Tu fixes ce qu'il ne doit jamais faire, et il s'y tient (elles restent quand tu coupes le pilote, jusqu'à la fermeture de Platine) :
+
+| | |
+|---|---|
+| `pilote interdit echo frein` / `pilote autorise echo` | transitions qu'il ne fait jamais : remplacées par la première permise de fondu, basses, filtre, boucle… |
+| `pilote seulement fondu basses` / `seulement off` | rien d'autre que celles-là |
+| `pilote bpm 120 130` / `bpm off` | tempo des morceaux qu'il choisit (le double et la moitié comptent : 64 bpm passe pour 128) ; les morceaux pas encore analysés attendent |
+| `pilote evite daft punk` / `prefere disco` / `off` | mots du nom ou du dossier à écarter, ou à faire passer devant |
+| `pilote verrou b` · `verrou tempo` · `verrou ton` / `verrou off` | il ne charge rien sur le deck B · ne fait pas glisser le tempo (ni pont de tempo) · ne transpose pas |
+| `pilote regles` / `regles off` | les voir / tout effacer |
+| `pilote simule 8` | ses 8 prochains choix avec ces règles, à partir du morceau en cours, **sans rien charger** |
+
+Ta file d'attente passe toujours avant les règles de choix (c'est toi qui l'as faite). L'onglet PILOTE affiche les règles, avec EFFACER et SIMULER.
 
 ### Le pilote apprend ton style
 
@@ -824,6 +906,30 @@ Comme sur une table de mixage, chaque deck a son volume, son EQ 3 bandes et son 
 | `assign D a` / `b` / `thru` | côté du crossfader, ou hors crossfader |
 | `cue D` | pré-écoute du deck au casque (avec `--cue`), après son EQ |
 
+### Instantanés de console et macros
+
+Un **instantané** garde toute la console : volumes, EQ, filtres et côtés des quatre decks, crossfader, isolateur et filtre du master, échos, effets rythmiques et rack d'effets du master.
+
+| | |
+|---|---|
+| `instant 1` | garde la console telle qu'elle est dans l'emplacement 1 (de 1 à 8) |
+| `rappel 1` | y revient d'un coup |
+| `rappel 1 8` | y revient en 8 mesures, à partir de la prochaine mesure : les réglages glissent, un effet qui s'allume entre à zéro, un effet qui s'éteint sort à la fin |
+| `instant` / `instant 1 off` | ce qui est gardé (● : la console y est en ce moment) / libère l'emplacement |
+
+Dans la fenêtre, onglet EFFETS : huit boutons. Clic : rappelle ; Maj+clic : en 4 mesures ; clic droit (ou clic sur un bouton vide) : garde. Pendant un rappel en fondu, les curseurs affichés montrent déjà l'arrivée ; une transition en cours (`mix`) doit d'abord se finir.
+
+Une **macro** pilote plusieurs réglages d'un seul geste. Chaque réglage a sa course : sa valeur quand la macro est à 0, et sa valeur quand elle est à 1.
+
+| | |
+|---|---|
+| `macro montee filtre a 0..0.8, echo a 0..0.5, effet reverb 0..0.6` | définit (ou remplace) la macro « montee » |
+| `macro montee 0.7` / `macro montee 70` | la règle (0 … 1, ou en pourcentage) |
+| `macro` / `macro montee off` | la liste / la retire |
+| `map cc 30 macro montee` | sur un potard du contrôleur |
+
+Réglages possibles : `vol D`, `filtre D`, `eq D low|mid|high`, `echo D`, `fxamt D`, `xf`, `effet echo|reverb|phaser|flanger|filtre`, `master filtre`, `master eq low|mid|high`. Une course peut descendre (`master eq low 1..0`). Dans la fenêtre, chaque macro a son curseur dans l'onglet EFFETS. Instantanés et macros sont gardés dans `%LOCALAPPDATA%\platine\console.txt`.
+
 ### Platine vinyle, micro, ou ce que joue le PC
 
 ```powershell
@@ -864,7 +970,7 @@ map note 12 ch 1 cuepoint a
 map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, keysync a, loop a 4, jump a -16
 map note 20 ch 1 loop a /2      // boucle ÷2 ; loop a x2 la double
 map note 21 ch 1 echo a         // écho ; aussi : echoout a, brake a
-map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : slip a, spinback a
+map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : slip a, spinback a, repeat a 1/2, freeze a
 map note 23 ch 1 fx a gate      // effet rythmique (gate ou flanger ; le même bouton le coupe)
 map cc 34 ch 1 fxamt a          // dosage de l'effet
 map note 24 ch 10 pad 1         // pads 1 à 8 (la LED s'allume pendant le son)
@@ -1218,6 +1324,26 @@ Chaque valeur peut être **animée** :
 | `degrade 0.3` | supprime 30 % des notes au hasard |
 | `duck kick 0.8` | **sidechain** : la piste baisse à chaque coup de `kick` (pompage house/techno) |
 
+Un motif est évalué à chaque mesure sur le fil audio : sa densité est bornée à 2048 coups ou pas par mesure (`bd*1000000` est refusé avec un message, l'ancien set continue de jouer).
+
+### Variables et presets
+
+Écris une fois, réutilise partout. Une définition sert aux lignes qui la suivent :
+
+```
+let groove = "bd ~ [~ bd] ~"     // un motif
+let riff   = "c2 ~ eb2 ~"
+let coupe  = 800                 // un nombre
+preset dub = lpf 400 res 0.6 verb 0.3   // des paramètres
+
+kick  $groove gain 1.1           // le motif entier
+kick2 "$groove hh"               // dans un motif : un seul pas, comme [bd ~ [~ bd] ~]
+bass  saw "$riff" lpf $coupe     // comme valeur
+pad   supersaw "c3'min7" preset dub    // ou $dub
+```
+
+`let` et `preset` sont la même chose (`preset nom` sur une piste est plus lisible que `$nom` pour des paramètres). Une variable inconnue, définie deux fois ou utilisée avant sa définition est une erreur claire. Le `=` est obligatoire : une piste peut toujours s'appeler `let`. Le séquenceur ▦ PAS ignore les définitions ; une piste dont le motif est `$nom` y reste modifiable dans le code.
+
 ### Contrôleur MIDI
 
 Les affectations s'écrivent dans le set, donc elles se rechargent avec lui. Lance `platine live set.dj --midi-ctl "nom"`, puis `midi monitor` pour voir les numéros envoyés par ton contrôleur.
@@ -1230,6 +1356,7 @@ map cc 24 bpm 118 132     // tempo dans une plage
 map cc 25 xfade           // crossfader
 map note 36 mute kick     // bouton : bascule
 map note 37 kill low      // aussi : solo PISTE, tap, back, play, nudge 10, scene NOM, cue b
+map cc 30 macro montee    // potard : une macro de console (plusieurs réglages d'un geste)
 ```
 
 Si le même port sert d'horloge (`--midi-in`) et de contrôleur (`--midi-ctl`), une seule connexion fait les deux.
@@ -1248,6 +1375,34 @@ Certaines lignes sont valides mais louches : Platine les joue quand même et l'a
 - deux `map` sur le même bouton.
 
 ## Son
+
+### Diagnostic audio
+
+Le **CPU %** en haut de la fenêtre est la charge audio : la part du temps de chaque tampon passée à calculer le son (100 % = décrochage). Clic dessus, ou `diag` en console :
+
+- **chaîne** : sortie et casque, fréquence, taille du tampon de sortie (échantillons et ms), entrée audio, synchro (interne, Ableton Link, horloge MIDI), transport ;
+- **charge** : crête et valeur actuelle, voix, réduction du limiteur ;
+- **incidents**, depuis le lancement et depuis ta dernière remise à zéro : rappels en retard de la carte son, blocs trop longs à calculer, blocs muets (moteur occupé), pertes de l'enregistreur et de l'entrée audio, coups non joués (mesure trop chargée), actions datées perdues, libérations sur le fil audio ;
+- un **conseil** quand un incident arrive (tampon plus grand, applications à fermer, disque plus rapide…).
+
+La latence totale ajoute celle du pilote de la carte son, que Platine ne peut pas mesurer : le diagnostic affiche honnêtement la durée du tampon de sortie.
+
+### Banc d'essai
+
+`platine bench` mesure le moteur sans carte son : il calcule des blocs de 512 images à 48 kHz dans cinq scénarios (moteur au repos, set dense, 64 voix, 4 decks avec keylock, soirée chargée) et affiche le temps moyen, le 99ᵉ centile, le pire bloc et la charge (temps de calcul / durée du bloc).
+
+```powershell
+platine bench            # 20 s par scénario
+platine bench 5 decks    # 5 s, seulement les scénarios dont le nom contient « decks »
+```
+
+Utile pour savoir quelle marge ta machine a avant une soirée : au-delà de 50 % de charge environ, il n'en reste plus. À lancer sur le binaire installé (ou `cargo run --release -- bench`) : un binaire de débogage donne des chiffres 10 à 50 fois trop hauts.
+
+### Périphériques débranchés
+
+Si la sortie principale, le casque ou l'entrée audio se coupe (câble débranché, carte son qui redémarre), Platine la rouvre toute seule : elle réessaie chaque seconde et l'annonce dans le journal. Le moteur continue de tourner pendant ce temps, donc le mix reprend en place.
+
+### Chaîne de sortie
 
 La chaîne de sortie limite la crête à -1 dBFS : un set trop fort est compressé au lieu de saturer. Viennent avant elle :
 - un **limiteur** à anticipation de 1,5 ms ;
@@ -1301,10 +1456,22 @@ node test-lib.js     # tests de la logique de l'extension
 ```
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
-  live.rs     sortie et entrée audio (cpal, reconnexion, changement de sortie à chaud), decks et fichiers surveillés (notify), historique, commandes, contrôleur (learn, LED), session
-  gui.rs      fenêtre graphique (egui) : decks, platines, pads, table de mixage, formes d'onde, bibliothèque, ligne de commande
+  bench.rs    banc d'essai du moteur (`platine bench`) : cinq scénarios, temps par bloc
+  live/       le contrôleur, un fichier par sujet :
+    mod.rs          l'état (`Control`), chargement des decks, fichiers surveillés (notify), bibliothèque, session
+    audio.rs        sorties et entrée audio (cpal), gardien qui les rouvre (sortie, casque, entrée), enregistreur
+    lancement.rs    démarrage, boucles de fond (LED, Link, session), console texte
+    commandes.rs    toutes les commandes de la console, l'aide
+    console.rs      tranches de console, transport, boucles, roll, beat repeat, freeze, stutter
+    instantanes.rs  instantanés de console (rappel immédiat ou en fondu) et macros
+    biblio.rs       tags, listes intelligentes, doublons, analyses douteuses
+    transitions.rs  transitions, répétition au casque, automix
+    pilote.rs       pilote automatique, règles, plan de soirée
+    remix.rs · jeu.rs · pads.rs · reglages.rs · generatif.rs · diffusion.rs · file.rs · diag.rs   remix et stems, clavier et harmonie, pads et effets, réglages et MIDI, variations et montée, enregistrement et diffusion, file d'attente, diagnostic
+    tests.rs        les tests du contrôleur
+  gui.rs      fenêtre graphique (egui) : espaces de travail, decks, platines, pads, table de mixage, formes d'onde, bibliothèque, éditeur de code (flottant ou ancré), ligne de commande
   tui.rs      interface du terminal (ratatui, `--tui`), bibliothèque, raccourcis du deck actif
-  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents, tris, suggestions (tempo + Camelot), listes m3u8, notes (étoiles, énergie)
+  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents et à critères, tris, suggestions (tempo + Camelot), listes m3u8 et listes intelligentes, notes (étoiles, énergie), tags, doublons, analyses douteuses
   spotify.rs  Spotify (OAuth PKCE, API Web) : playlists et titres likés → listes associées à tes fichiers, synchro, playlist de la soirée en direct, recherche pour le public, tracklist → playlist
   structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses, cues automatiques
   now.rs      page « en ce moment » (petit serveur HTTP local, lecture seule) pour OBS ou un écran
@@ -1327,7 +1494,7 @@ src/
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split, répétition d'une transition), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, scratch, Hermite
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, beat repeat, freeze (grains), scratch, Hermite
   media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)

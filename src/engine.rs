@@ -6,7 +6,7 @@
 //! autre thread pour y être libérés.
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::SeqCst};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed, Ordering::SeqCst};
 use std::sync::mpsc::SyncSender;
 use std::time::Instant;
 
@@ -114,10 +114,56 @@ pub enum Timed {
     Bpm(f32),
     /// Tempo maître amené en douceur sur N mesures (pont de tempo entre deux morceaux).
     BpmRamp { bpm: f32, bars: f32 },
+    /// Isolateur du master (rappel d'un instantané en fondu).
+    Eq { band: usize, gain: f32 },
+    /// Filtre du master.
+    Filter(f32),
 }
 
 /// Actions datées en attente (tableau fixe : pas d'allocation dans le thread audio).
 pub const AT_MAX: usize = 256;
+/// Échantillons perdus par l'entrée audio (son callback n'a pas accès à `Shared`).
+pub static INPUT_DROPS: AtomicU32 = AtomicU32::new(0);
+
+/// Places de la corbeille de secours du moteur (voir `Engine::dispose`).
+const SPILL: usize = 64;
+
+/// Incidents comptés pour le diagnostic audio (depuis le lancement).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Diag {
+    /// La carte son a rappelé en retard (un bloc probablement manqué : craquement).
+    LateCallback,
+    /// Le calcul d'un bloc a pris plus que sa durée.
+    Overload,
+    /// Bloc rendu muet : le moteur était pris par un autre fil (changement de casque…).
+    SilentBlock,
+    /// Échantillons perdus par l'enregistreur (disque trop lent).
+    RecDrop,
+    /// Échantillons perdus de l'entrée audio (le moteur ne suivait pas).
+    InputDrop,
+    /// Coups non joués : trop d'évènements sur une mesure, tous decks confondus.
+    EventsDropped,
+    /// Action datée perdue : la table des actions était pleine.
+    AtFull,
+    /// Objet libéré sur le fil audio faute de place dans la corbeille.
+    FreedOnAudio,
+}
+
+impl Diag {
+    pub const ALL: [Diag; 8] = [Diag::LateCallback, Diag::Overload, Diag::SilentBlock, Diag::RecDrop, Diag::InputDrop, Diag::EventsDropped, Diag::AtFull, Diag::FreedOnAudio];
+    pub fn label(self) -> &'static str {
+        match self {
+            Diag::LateCallback => "rappels en retard de la carte son",
+            Diag::Overload => "blocs trop longs à calculer",
+            Diag::SilentBlock => "blocs muets (moteur occupé)",
+            Diag::RecDrop => "pertes de l'enregistreur",
+            Diag::InputDrop => "pertes de l'entrée audio",
+            Diag::EventsDropped => "coups non joués (mesure trop chargée)",
+            Diag::AtFull => "actions datées perdues",
+            Diag::FreedOnAudio => "libérations sur le fil audio",
+        }
+    }
+}
 
 /// Ce qu'on fait sur un deck.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,6 +218,10 @@ pub enum DeckOp {
     Slip(bool),
     /// Roll de N temps tant qu'on tient (0 = relâché).
     Roll(f64),
+    /// Beat repeat : les N derniers temps répétés tant qu'on tient (0 = relâché).
+    Repeat(f64),
+    /// Freeze : le son figé sur l'instant, la lecture continue dessous.
+    Freeze(bool),
     /// Effet rythmique de la tranche : 0 = aucun, 1 = gate, 2 = flanger ; période en temps, dosage.
     Fx { kind: u8, beats: f32, amt: f32 },
     /// Spinback sur N temps.
@@ -194,6 +244,7 @@ pub enum Garbage {
     Audio(#[allow(dead_code)] Arc<crate::media::Audio>),
     Stems(#[allow(dead_code)] Arc<crate::media::Stems>),
     Buffer(#[allow(dead_code)] Vec<f32>),
+    Sample(#[allow(dead_code)] Arc<crate::samples::SampleData>),
 }
 
 /// Mutes en attente de la prochaine mesure (tableau fixe : pas d'allocation dans le thread audio).
@@ -225,6 +276,8 @@ pub struct DeckView {
     pub loop_beats: f32,
     pub slip: bool,
     pub rolling: bool,
+    /// Freeze en cours (le son est figé, la lecture continue dessous).
+    pub frozen: bool,
     /// Décalage des temps du morceau sur ceux du maître, en temps (-0.5 … 0.5) ; NaN s'il ne joue pas.
     pub phase: f32,
     /// Stems prêts : niveau de la voix, de la batterie, de la basse et de la mélodie.
@@ -242,10 +295,13 @@ const F_KEYLOCK: u32 = 128;
 const F_SLIP: u32 = 256;
 const F_ROLL: u32 = 512;
 const F_STEMS: u32 = 1024;
+const F_FREEZE: u32 = 2048;
 
 /// État lisible depuis les autres threads (interface, horloge MIDI, Link).
 pub struct Shared {
     epoch: Instant,
+    /// Horloge imposée (ns depuis `epoch`) pour les tests ; u64::MAX : l'horloge réelle.
+    fake_ns: AtomicU64,
     bpm: AtomicU32,
     peak_l: AtomicU32,
     peak_r: AtomicU32,
@@ -292,6 +348,11 @@ pub struct Shared {
     /// Écoute de l'entrée (pour `follow`) : échantillons poussés, et position du maître au dernier.
     tap_count: AtomicU64,
     tap_pos: AtomicU64,
+    /// Incidents du diagnostic (index : `Diag as usize`), cumulés depuis le lancement.
+    diag: [AtomicU32; 8],
+    /// Charge audio pour le diagnostic : crête depuis sa dernière lecture, et dernière valeur.
+    cpu_diag: AtomicU32,
+    cpu_last: AtomicU32,
 }
 
 impl Default for Shared {
@@ -304,6 +365,7 @@ impl Shared {
     pub fn new() -> Self {
         Shared {
             epoch: Instant::now(),
+            fake_ns: AtomicU64::new(u64::MAX),
             bpm: AtomicU32::new(120f32.to_bits()),
             peak_l: AtomicU32::new(0),
             peak_r: AtomicU32::new(0),
@@ -335,7 +397,25 @@ impl Shared {
             deck_phase: std::array::from_fn(|_| AtomicU32::new(f32::NAN.to_bits())),
             tap_count: AtomicU64::new(0),
             tap_pos: AtomicU64::new(0),
+            diag: std::array::from_fn(|_| AtomicU32::new(0)),
+            cpu_diag: AtomicU32::new(0),
+            cpu_last: AtomicU32::new(0),
         }
+    }
+    /// Compte un incident (sans allocation : appelable depuis le fil audio).
+    pub fn diag_count(&self, d: Diag) {
+        self.diag[d as usize].fetch_add(1, Relaxed);
+    }
+    /// Les incidents cumulés, dans l'ordre de `Diag::ALL`.
+    pub fn diag_counts(&self) -> [u32; 8] {
+        let mut v: [u32; 8] = std::array::from_fn(|i| self.diag[i].load(Relaxed));
+        v[Diag::InputDrop as usize] += INPUT_DROPS.load(Relaxed);
+        v
+    }
+    /// Charge audio : (dernier bloc, crête récente). La crête retombe d'elle-même (demi-vie de
+    /// ~140 blocs) : la lire ne la remet pas à zéro, la fenêtre et la console voient la même.
+    pub fn cpu_diag(&self) -> (f32, f32) {
+        (f32::from_bits(self.cpu_last.load(Relaxed)), f32::from_bits(self.cpu_diag.load(Relaxed)))
     }
     /// Charge audio : 1.0 = le calcul prend tout le temps du tampon (décrochages).
     pub fn take_cpu(&self) -> f32 {
@@ -343,6 +423,13 @@ impl Shared {
     }
     pub fn report_cpu(&self, load: f32) {
         Shared::hold_max(&self.cpu, load);
+        // Un seul écrivain (le fil audio) : lire puis écrire suffit.
+        let peak = (f32::from_bits(self.cpu_diag.load(Relaxed)) * 0.995).max(load);
+        self.cpu_diag.store(peak.to_bits(), Relaxed);
+        self.cpu_last.store(load.to_bits(), Relaxed);
+        if load > 1.0 {
+            self.diag_count(Diag::Overload);
+        }
     }
     /// Réduction du limiteur en dB (0 = n'agit pas).
     pub fn take_limiter_db(&self) -> f32 {
@@ -370,7 +457,10 @@ impl Shared {
         self.epoch
     }
     pub fn now_ns(&self) -> u64 {
-        self.epoch.elapsed().as_nanos() as u64
+        match self.fake_ns.load(Relaxed) {
+            u64::MAX => self.epoch.elapsed().as_nanos() as u64,
+            t => t,
+        }
     }
     /// Instant (même horloge que `now_ns`) d'un `Instant`.
     pub fn ns_of(&self, t: Instant) -> u64 {
@@ -437,6 +527,7 @@ impl Shared {
             loop_beats: f32::from_bits(self.deck_loop[d].load(SeqCst)),
             slip: f & F_SLIP != 0,
             rolling: f & F_ROLL != 0,
+            frozen: f & F_FREEZE != 0,
             phase: f32::from_bits(self.deck_phase[d].load(SeqCst)),
             stems: (f & F_STEMS != 0).then(|| {
                 let g = self.deck_stems[d].load(SeqCst);
@@ -473,6 +564,16 @@ impl Shared {
     pub fn test_pos(&self, pos: f64) {
         self.publish_pos(pos);
     }
+    /// Tests : l'horloge ne bouge plus que sur demande (`test_advance`), quelle que soit la charge de la machine.
+    #[cfg(test)]
+    pub fn test_freeze_clock(&self) {
+        self.fake_ns.store(self.epoch.elapsed().as_nanos() as u64, Relaxed);
+    }
+    #[cfg(test)]
+    pub fn test_advance(&self, secs: f64) {
+        let t = self.now_ns();
+        self.fake_ns.store(t + (secs * 1e9) as u64, Relaxed);
+    }
     /// Écoute de l'entrée : (échantillons poussés au total, position du maître au dernier).
     pub fn tap_state(&self) -> (u64, f64) {
         let n = self.tap_count.load(SeqCst);
@@ -481,6 +582,24 @@ impl Shared {
     fn hold_max(a: &AtomicU32, v: f32) {
         if v > f32::from_bits(a.load(SeqCst)) {
             a.store(v.to_bits(), SeqCst);
+        }
+    }
+}
+
+/// Les nombres dénormalisés (queues de filtres et de reverb qui s'éteignent) sont calculés
+/// jusqu'à 100 fois plus lentement : le processeur les ramène à zéro (FTZ + DAZ) sur ce fil.
+/// Appelé à chaque bloc (quelques nanosecondes) : vaut aussi pour un flux rouvert sur un autre fil.
+#[inline]
+pub fn flush_denormals() {
+    #[cfg(target_arch = "x86_64")]
+    // SAFETY : lit puis écrit le registre de contrôle SSE du fil courant ; seuls les bits FTZ
+    // (15) et DAZ (6) changent, ce qui n'affecte que les valeurs plus petites que 1e-38.
+    unsafe {
+        let mut csr: u32 = 0;
+        std::arch::asm!("stmxcsr [{}]", in(reg) &mut csr, options(nostack, preserves_flags));
+        let want = csr | 0x8040;
+        if want != csr {
+            std::arch::asm!("ldmxcsr [{}]", in(reg) &want, options(nostack, preserves_flags, readonly));
         }
     }
 }
@@ -583,6 +702,12 @@ pub struct Engine {
     capture: Option<(usize, f64, f32, Vec<f32>)>,
     at: [Option<(f64, Timed)>; AT_MAX],
     at_n: usize,
+    /// Plus proche échéance des actions datées (temps du maître) : la table n'est parcourue
+    /// qu'à partir de là, pas à chaque échantillon.
+    at_next: f64,
+    /// Corbeille de secours préallouée : ce qui n'a pas pu partir au fil de libération (canal
+    /// plein) attend ici le bloc suivant, au lieu d'être libéré sur le fil audio.
+    spill: Vec<Garbage>,
     // Entrée audio (platine vinyle, autre table…).
     input: Option<rtrb::Consumer<f32>>,
     input_deck: Option<usize>,
@@ -724,6 +849,8 @@ impl Engine {
             capture: None,
             at: [None; AT_MAX],
             at_n: 0,
+            at_next: f64::INFINITY,
+            spill: Vec::with_capacity(SPILL),
             input: None,
             input_deck: None,
             tap: None,
@@ -858,6 +985,11 @@ impl Engine {
         self.tap = tap;
     }
 
+    /// Entrée rouverte après une coupure : nouveau tampon, même écoute pour le tempo.
+    pub fn replace_input(&mut self, input: rtrb::Consumer<f32>) {
+        self.input = Some(input);
+    }
+
     fn apply_mute(&mut self, hash: u64, on: bool) {
         for s in self.set.iter_mut().chain(self.pending.iter_mut()).flatten() {
             for t in s.tracks.iter_mut().filter(|t| t.hash == hash) {
@@ -901,9 +1033,45 @@ impl Engine {
             .and_then(|d| self.set[d].as_deref())
     }
 
-    fn dispose(&self, g: Garbage) {
-        if let Some(tx) = &self.trash {
-            let _ = tx.try_send(g); // si le canal est plein, libéré ici (rare)
+    /// Envoie au fil de libération ce que le moteur remplace (jamais libéré sur le fil audio,
+    /// sauf si la corbeille de secours est elle aussi pleine : compté dans le diagnostic).
+    fn dispose(&mut self, g: Garbage) {
+        let Some(tx) = &self.trash else { return };
+        if let Err(std::sync::mpsc::TrySendError::Full(g)) = tx.try_send(g) {
+            if self.spill.len() < SPILL {
+                self.spill.push(g);
+            } else {
+                self.shared.diag_count(Diag::FreedOnAudio);
+                drop(g);
+            }
+        }
+    }
+
+    /// Un sample lâché par une voix : s'il n'appartient plus à personne d'autre (son set a été
+    /// remplacé), il part au fil de libération ; sinon on rend seulement la référence.
+    fn retire(&mut self, s: Arc<crate::samples::SampleData>) {
+        if Arc::strong_count(&s) == 1 {
+            self.dispose(Garbage::Sample(s));
+        }
+    }
+
+    /// Fin de bloc : reprend les samples des voix éteintes.
+    fn collect_samples(&mut self) {
+        for i in 0..self.voices.len() {
+            if let Some(s) = self.voices[i].take_sample() {
+                self.retire(s);
+            }
+        }
+    }
+
+    /// Renvoie au fil de libération ce qui attendait dans la corbeille de secours.
+    fn flush_spill(&mut self) {
+        let Some(tx) = &self.trash else { return };
+        while let Some(g) = self.spill.pop() {
+            if let Err(std::sync::mpsc::TrySendError::Full(g)) = tx.try_send(g) {
+                self.spill.push(g);
+                break;
+            }
         }
     }
 
@@ -1006,11 +1174,15 @@ impl Engine {
                 if let Some(slot) = self.at.iter_mut().find(|s| s.is_none()) {
                     *slot = Some((beat, what));
                     self.at_n += 1;
+                    self.at_next = self.at_next.min(beat);
+                } else {
+                    self.shared.diag_count(Diag::AtFull);
                 }
             }
             Cmd::AtClear => {
                 self.at = [None; AT_MAX];
                 self.at_n = 0;
+                self.at_next = f64::INFINITY;
             }
             Cmd::Xfade { to, bars } => {
                 self.xf_goal = to.clamp(0.0, 1.0);
@@ -1199,7 +1371,14 @@ impl Engine {
     /// Joue les actions datées arrivées à échéance.
     fn run_due(&mut self) {
         let now = self.pos * 4.0;
+        let mut next = f64::INFINITY;
         for i in 0..AT_MAX {
+            if let Some((beat, _)) = self.at[i]
+                && now < beat
+            {
+                next = next.min(beat);
+                continue;
+            }
             if let Some((beat, what)) = self.at[i]
                 && now >= beat
             {
@@ -1212,9 +1391,12 @@ impl Engine {
                     Timed::Mfx { slot, on, amt, beats } => self.handle(Cmd::MasterFx { slot, on, amt, beats }),
                     Timed::Bpm(bpm) => self.handle(Cmd::Bpm { bpm, bars: 0.0 }),
                     Timed::BpmRamp { bpm, bars } => self.handle(Cmd::Bpm { bpm, bars }),
+                    Timed::Eq { band, gain } => self.handle(Cmd::Eq { band, gain }),
+                    Timed::Filter(x) => self.handle(Cmd::Filter(x)),
                 }
             }
         }
+        self.at_next = next;
     }
 
     fn deck_op(&mut self, d: usize, op: DeckOp) {
@@ -1306,6 +1488,8 @@ impl Engine {
                     DeckOp::Slip(on) => p.set_slip(on),
                     DeckOp::Spinback(beats) => p.spinback(beats.clamp(0.25, 8.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
                     DeckOp::Roll(b) => p.roll(b.clamp(0.0, 4.0)),
+                    DeckOp::Repeat(b) => p.beat_repeat(b.clamp(0.0, 8.0)),
+                    DeckOp::Freeze(on) => p.freeze(on),
                     DeckOp::Brake(beats) => p.brake(beats.clamp(0.25, 16.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
                     DeckOp::Stem(k, g) if k < 4 => p.stem_gain[k] = g.clamp(0.0, 1.0),
                     _ => {}
@@ -1348,6 +1532,11 @@ impl Engine {
 
     /// Remplit un buffer stéréo entrelacé [g, d, g, d, …].
     pub fn process(&mut self, out: &mut [f32]) {
+        flush_denormals();
+        if !self.spill.is_empty() {
+            self.flush_spill();
+        }
+        self.collect_samples();
         let running = self.playing && self.any_source();
         self.shared.publish_pos(self.pos);
         self.shared.running.store(running, SeqCst);
@@ -1360,7 +1549,7 @@ impl Engine {
         }
         let (mut pl, mut pr, mut gmin, mut ss) = (0f32, 0f32, 1f32, 0f32);
         for fr in out.as_chunks_mut::<2>().0 {
-            if running && self.at_n > 0 {
+            if running && self.at_n > 0 && self.pos * 4.0 >= self.at_next {
                 self.run_due();
             }
             if running {
@@ -1419,6 +1608,7 @@ impl Engine {
                 let g = p.stem_gain.map(|x| (x.clamp(0.0, 1.0) * 255.0).round() as u32);
                 self.shared.deck_stems[d].store(g[0] | g[1] << 8 | g[2] << 16 | g[3] << 24, SeqCst);
                 f |= if p.rolling() { F_ROLL } else { 0 };
+                f |= if p.frozen() { F_FREEZE } else { 0 };
                 let phase = if self.playing && p.playing { ((p.beat() - self.pos * 4.0 + 0.5).rem_euclid(1.0) - 0.5) as f32 } else { f32::NAN };
                 self.shared.deck_phase[d].store(phase.to_bits(), SeqCst);
                 self.shared.deck_secs[d].store(p.secs().to_bits(), SeqCst);
@@ -1543,7 +1733,12 @@ impl Engine {
                             ev.t += set.swing as f64 / 16.0;
                         }
                     }
-                    self.events.push((d * MAX_TRACKS + ti, ev));
+                    // Jamais au-delà de la place réservée : pas d'allocation sur le fil audio.
+                    if self.events.len() < self.events.capacity() {
+                        self.events.push((d * MAX_TRACKS + ti, ev));
+                    } else {
+                        self.shared.diag_count(Diag::EventsDropped);
+                    }
                 }
             }
         }
@@ -1657,6 +1852,11 @@ impl Engine {
             None => (0..self.voices.len()).min_by_key(|&i| self.voices[i].age).unwrap_or(0),
         };
         self.age += 1;
+        // La voix réutilisée lâche son ancien sample : pas sur le fil audio s'il était le dernier.
+        let old = self.voices[idx].force_take_sample();
+        if let Some(s) = old {
+            self.retire(s);
+        }
         self.voices[idx].start(kind, sample, slot, self.age, freq, vp);
         self.voices[idx].cue_only = cue_only;
     }
@@ -2458,6 +2658,133 @@ mod tests {
         e.handle(Cmd::AtClear);
         assert_eq!(e.at_n, 0);
         assert!(e.at.iter().all(Option::is_none));
+    }
+
+    #[test]
+    fn actions_datees_prochaine_echeance() {
+        let _cpu = crate::heavy_test();
+        let (mut e, _) = engine("bpm 120\nkick \"bd*4\"");
+        assert_eq!(e.at_next, f64::INFINITY);
+        run(&mut e, 0.1);
+        let now = e.pos * 4.0;
+        e.handle(Cmd::At { beat: now + 8.0, what: Timed::Deck(1, DeckOp::Vol(0.5)) });
+        e.handle(Cmd::At { beat: now + 2.0, what: Timed::Deck(1, DeckOp::Vol(0.25)) });
+        assert_eq!(e.at_next, now + 2.0, "la plus proche des deux");
+        run(&mut e, 1.1);
+        assert_eq!(e.vol[1], 0.25);
+        assert_eq!(e.at_next, now + 8.0, "recalculée après l'échéance");
+        e.handle(Cmd::AtClear);
+        assert_eq!(e.at_next, f64::INFINITY);
+        // Une action déjà passée part au bloc suivant.
+        e.handle(Cmd::At { beat: 0.0, what: Timed::Deck(1, DeckOp::Vol(0.75)) });
+        run(&mut e, 0.02);
+        assert_eq!(e.vol[1], 0.75);
+        assert_eq!(e.at_n, 0);
+    }
+
+    #[test]
+    fn table_des_actions_pleine_comptee() {
+        let (mut e, sh) = engine("bpm 120\nkick \"bd*4\"");
+        for i in 0..AT_MAX + 3 {
+            e.handle(Cmd::At { beat: 1000.0 + i as f64, what: Timed::Deck(1, DeckOp::Vol(0.5)) });
+        }
+        assert_eq!(e.at_n, AT_MAX);
+        assert_eq!(sh.diag_counts()[Diag::AtFull as usize], 3);
+    }
+
+    #[test]
+    fn corbeille_de_secours_sans_liberer_sur_le_fil_audio() {
+        let shared = Arc::new(Shared::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let mut e = Engine::new(48000.0, shared.clone(), Some(tx), None);
+        // Fil de libération bloqué : la première part, les suivantes attendent dans la réserve.
+        for _ in 0..SPILL + 1 {
+            e.dispose(Garbage::Buffer(vec![0.0; 8]));
+        }
+        assert_eq!(e.spill.len(), SPILL);
+        assert_eq!(shared.diag_counts()[Diag::FreedOnAudio as usize], 0, "rien libéré sur le fil audio");
+        // Encore une : réserve pleine, libérée sur place mais comptée.
+        e.dispose(Garbage::Buffer(vec![0.0; 8]));
+        assert_eq!(shared.diag_counts()[Diag::FreedOnAudio as usize], 1);
+        // Le fil de libération reprend : la réserve se vide au fil des blocs.
+        let mut buf = vec![0f32; 1024];
+        for _ in 0..SPILL + 2 {
+            while rx.try_recv().is_ok() {}
+            e.process(&mut buf);
+        }
+        assert!(e.spill.is_empty(), "réserve vidée : {}", e.spill.len());
+        assert_eq!(e.spill.capacity(), SPILL, "jamais réallouée");
+    }
+
+    #[test]
+    fn sample_libere_hors_du_fil_audio() {
+        let _cpu = crate::heavy_test();
+        let shared = Arc::new(Shared::new());
+        let (tx, rx) = std::sync::mpsc::sync_channel(64);
+        let mut e = Engine::new(48000.0, shared.clone(), Some(tx), None);
+        let mut bank = SampleBank::default();
+        bank.list.push(Arc::new(crate::samples::SampleData { data: vec![0.2; 48000 * 4], sr: 48000.0 }));
+        bank.names.insert("vox".into(), vec![0]);
+        let weak = Arc::downgrade(&bank.list[0]);
+        let set = crate::lang::parse("bpm 120\nv \"vox\"", Arc::new(bank)).unwrap();
+        e.handle(Cmd::Load { deck: 0, set: Box::new(set) });
+        run(&mut e, 0.05);
+        assert_eq!(e.voices.iter().filter(|v| v.active).count(), 1, "le sample joue");
+        // Le set est remplacé (à la mesure suivante, 2 s) pendant que la voix (4 s) joue :
+        // le fil de libération (ici le test) jette l'ancien set.
+        let other = crate::lang::parse("bpm 120\nk \"~\"", Arc::new(SampleBank::default())).unwrap();
+        e.handle(Cmd::Load { deck: 0, set: Box::new(other) });
+        run(&mut e, 2.1);
+        while rx.try_recv().is_ok() {}
+        assert!(weak.upgrade().is_some(), "la voix le tient encore");
+        // La voix finit : le sample revient au fil de libération, jamais libéré dans le moteur.
+        run(&mut e, 2.2);
+        let got: Vec<Garbage> = rx.try_iter().collect();
+        assert!(got.iter().any(|g| matches!(g, Garbage::Sample(_))), "rendu au fil de libération");
+        assert!(weak.upgrade().is_some(), "toujours vivant tant que le fil ne l'a pas jeté");
+        drop(got);
+        assert!(weak.upgrade().is_none(), "libéré par le fil de libération");
+        assert_eq!(shared.diag_counts()[Diag::FreedOnAudio as usize], 0);
+    }
+
+    #[test]
+    fn mesure_trop_chargee_comptee_sans_allouer() {
+        let _cpu = crate::heavy_test();
+        let (mut e, sh) = engine("bpm 120\na \"bd*2048\"\nb \"bd*2048\"\nc \"bd*2048\"");
+        let cap = e.events.capacity();
+        run(&mut e, 0.05);
+        assert_eq!(e.events.capacity(), cap, "pas de réallocation sur le fil audio");
+        assert!(sh.diag_counts()[Diag::EventsDropped as usize] >= 6144 - cap as u32);
+    }
+
+    #[test]
+    fn horloge_imposee_pour_les_tests() {
+        let sh = Shared::new();
+        sh.test_freeze_clock();
+        sh.test_deck(0, 120.0, true, true);
+        sh.running.store(true, SeqCst);
+        sh.test_pos(2.0);
+        std::thread::sleep(std::time::Duration::from_millis(30));
+        assert_eq!(sh.pos_now(), 2.0, "le temps réel ne compte plus");
+        sh.test_advance(2.0); // 120 bpm : 2 s = 1 mesure
+        assert!((sh.pos_now() - 3.0).abs() < 1e-9, "{}", sh.pos_now());
+    }
+
+    #[test]
+    fn surcharge_comptee() {
+        let sh = Shared::new();
+        sh.report_cpu(0.4);
+        sh.report_cpu(1.3);
+        sh.report_cpu(0.2);
+        assert_eq!(sh.diag_counts()[Diag::Overload as usize], 1);
+        let (last, peak) = sh.cpu_diag();
+        assert_eq!(last, 0.2);
+        assert!((peak - 1.3 * 0.995).abs() < 1e-6, "{peak}");
+        assert_eq!(sh.cpu_diag().1, peak, "la lire ne la remet pas à zéro");
+        for _ in 0..1000 {
+            sh.report_cpu(0.1);
+        }
+        assert!((sh.cpu_diag().1 - 0.1).abs() < 0.01, "elle retombe : {}", sh.cpu_diag().1);
     }
 
     #[test]

@@ -13,6 +13,7 @@ const KIND = {
   drum: vscode.CompletionItemKind.Value,
   sample: vscode.CompletionItemKind.File,
   track: vscode.CompletionItemKind.Variable,
+  variable: vscode.CompletionItemKind.Variable,
   scale: vscode.CompletionItemKind.EnumMember,
   chord: vscode.CompletionItemKind.EnumMember,
   function: vscode.CompletionItemKind.Function,
@@ -83,7 +84,7 @@ function activate(context) {
           return it;
         });
       },
-    }, ' ', "'", '"'),
+    }, ' ', "'", '"', '$'),
     vscode.languages.registerHoverProvider('platine', {
       provideHover(doc, pos) {
         const range = doc.getWordRangeAtPosition(pos, /[A-Za-z0-9#_'-]+/);

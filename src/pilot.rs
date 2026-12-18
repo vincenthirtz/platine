@@ -75,6 +75,119 @@ pub struct Cand<'a> {
     pub energy: f32,
     /// Votes du public s'il est demandé (0 : pas demandé).
     pub votes: Option<u32>,
+    /// Bonus des règles (`pilote prefere …`).
+    pub bonus: f32,
+}
+
+/// Les règles que tu donnes au pilote : ce qu'il ne doit jamais faire, ce qu'il doit préférer,
+/// ce qu'il ne doit pas toucher. Vides par défaut : le pilote fait comme avant.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Rules {
+    /// Transitions interdites (`pilote interdit echo frein`).
+    pub banned: Vec<String>,
+    /// Si non vide : seules ces transitions (`pilote seulement fondu basses`).
+    pub only: Vec<String>,
+    /// Tempo des morceaux choisis (le double et la moitié comptent : 64 bpm = 128).
+    pub bpm: Option<(f64, f64)>,
+    /// Mots (artiste, titre, dossier) à éviter / à préférer.
+    pub avoid: Vec<String>,
+    pub prefer: Vec<String>,
+    /// Verrous : decks que le pilote ne charge pas, tempo qu'il ne fait pas glisser, ton qu'il ne transpose pas.
+    pub decks: [bool; 4],
+    pub tempo: bool,
+    pub key: bool,
+}
+
+/// Transitions de repli, dans l'ordre, quand celle prévue est interdite.
+const FALLBACK: [&str; 14] = ["fondu", "basses", "filtre", "boucle", "echo", "reverb", "coupure", "drop", "roll", "hachage", "jet", "frein", "spinback", "pont"];
+
+impl Rules {
+    /// Le morceau respecte-t-il les règles (tempo, mots évités) ?
+    pub fn allows(&self, e: &Entry) -> Result<(), String> {
+        let hay = crate::library::fold(&format!("{} {}", e.folder, e.name));
+        if let Some(w) = self.avoid.iter().find(|w| hay.contains(w.as_str())) {
+            return Err(format!("évité (« {w} »)"));
+        }
+        if let Some((lo, hi)) = self.bpm {
+            let Some(b) = e.bpm() else { return Err("tempo inconnu (pas encore analysé)".into()) };
+            if ![b, b * 2.0, b / 2.0].iter().any(|x| (lo - 0.05..=hi + 0.05).contains(x)) {
+                return Err(format!("{b:.1} bpm hors de {lo:.0}–{hi:.0}"));
+            }
+        }
+        Ok(())
+    }
+
+    /// Bonus de choix : un mot préféré dans le nom ou le dossier.
+    pub fn bonus(&self, e: &Entry) -> f32 {
+        let hay = crate::library::fold(&format!("{} {}", e.folder, e.name));
+        if self.prefer.iter().any(|w| hay.contains(w.as_str())) { 0.25 } else { 0.0 }
+    }
+
+    pub fn transition_ok(&self, kind: &str) -> bool {
+        !self.banned.iter().any(|b| b == kind) && (self.only.is_empty() || self.only.iter().any(|o| o == kind)) && !(self.tempo && kind == "pont")
+    }
+
+    /// La transition prévue si elle est permise, sinon la première permise des replis (None : aucune).
+    pub fn transition(&self, kind: &'static str) -> Option<&'static str> {
+        if self.transition_ok(kind) {
+            return Some(kind);
+        }
+        FALLBACK.into_iter().find(|k| self.transition_ok(k))
+    }
+
+    /// Une ligne par règle (pour `pilote regles`).
+    pub fn describe(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if !self.banned.is_empty() {
+            out.push(format!("transitions interdites : {}", self.banned.join(", ")));
+        }
+        if !self.only.is_empty() {
+            out.push(format!("seulement : {}", self.only.join(", ")));
+        }
+        if let Some((lo, hi)) = self.bpm {
+            out.push(format!("tempo des morceaux : {lo:.0}–{hi:.0} bpm (double et moitié compris)"));
+        }
+        if !self.avoid.is_empty() {
+            out.push(format!("évite : {}", self.avoid.join(", ")));
+        }
+        if !self.prefer.is_empty() {
+            out.push(format!("préfère : {}", self.prefer.join(", ")));
+        }
+        let decks: Vec<String> = (0..4).filter(|&d| self.decks[d]).map(|d| ["A", "B", "C", "D"][d].to_string()).collect();
+        let mut locks = decks.iter().map(|d| format!("deck {d}")).collect::<Vec<_>>();
+        if self.tempo {
+            locks.push("tempo".into());
+        }
+        if self.key {
+            locks.push("ton".into());
+        }
+        if !locks.is_empty() {
+            out.push(format!("verrous : {}", locks.join(", ")));
+        }
+        out
+    }
+}
+
+/// `pilote simule N` : les N prochains choix du pilote à partir du morceau en cours, sans rien charger
+/// (index dans `lib`, raison). Chaque choix devient le point de départ du suivant.
+pub fn simulate(lib: &[&Entry], energy: &dyn Fn(&Entry) -> f32, start: Option<Target>, start_energy: f32, style: Style, rules: &Rules, n: usize) -> Vec<(usize, String)> {
+    let mut out: Vec<(usize, String)> = Vec::new();
+    let mut cur = start;
+    let mut cur_energy = start_energy;
+    let mut recent = Recent::default();
+    for _ in 0..n {
+        let want = if cur.is_none() { 2.0 } else { style.next_energy(cur_energy) };
+        let idx: Vec<usize> = (0..lib.len()).filter(|i| !out.iter().any(|(j, _)| j == i) && rules.allows(lib[*i]).is_ok()).collect();
+        let cands: Vec<Cand> = idx.iter().map(|&i| Cand { entry: lib[i], energy: energy(lib[i]), votes: None, bonus: rules.bonus(lib[i]) }).collect();
+        let Some((k, why)) = pick(&cands, cur.as_ref(), want, &recent) else { break };
+        let e = lib[idx[k]];
+        cur = Some(Target { bpm: e.bpm().unwrap_or(cur.as_ref().map_or(120.0, |t| t.bpm)), key: e.key().and_then(Key::parse) });
+        cur_energy = cands[k].energy;
+        recent.artists.extend(artist_of(&e.name));
+        recent.folders.push(e.folder.clone());
+        out.push((idx[k], why));
+    }
+    out
 }
 
 /// Ce qui vient de passer : artistes et dossiers récents (le plus récent en dernier).
@@ -88,7 +201,7 @@ pub struct Recent {
 pub fn rank(c: &Cand, cur: Option<&Target>, want: f32, recent: &Recent) -> (f32, String) {
     let mix = cur.map_or(0.6, |t| score(c.entry, t).unwrap_or(0.0));
     let fit = 1.0 - (c.energy - want).abs() / 4.0;
-    let mut s = 0.45 * mix + 0.35 * fit + 0.01 * c.entry.note.stars as f32;
+    let mut s = 0.45 * mix + 0.35 * fit + 0.01 * c.entry.note.stars as f32 + c.bonus;
     // Pas encore analysé : tempo et tonalité inconnus, en dernier recours.
     if c.entry.meta.is_none() {
         s -= 0.15;
@@ -111,6 +224,9 @@ pub fn rank(c: &Cand, cur: Option<&Target>, want: f32, recent: &Recent) -> (f32,
     }
     let same_folder = recent.folders.iter().rev().take(2).filter(|f| **f == c.entry.folder && !f.is_empty()).count();
     s -= 0.04 * same_folder as f32;
+    if c.bonus > 0.0 {
+        why.push("dans tes préférences".into());
+    }
     if why.is_empty() {
         why.push("le meilleur compromis".into());
     }
@@ -367,7 +483,7 @@ mod tests {
         };
         let lib = [entry("DJ X - Un", 124.0, "8A"), entry("Autre - Deux", 124.5, "8A"), entry("Loin - Trois", 140.0, "3B")];
         let cur = Target { bpm: 124.0, key: Key::from_camelot("8A") };
-        let cands: Vec<Cand> = lib.iter().map(|e| Cand { entry: e, energy: 3.0, votes: None }).collect();
+        let cands: Vec<Cand> = lib.iter().map(|e| Cand { entry: e, energy: 3.0, votes: None, bonus: 0.0 }).collect();
         assert_eq!(pick(&cands, Some(&cur), 3.0, &Recent::default()).unwrap().0, 0);
         // Le même artiste vient de passer : on varie.
         let recent = Recent { artists: vec!["dj x".into()], folders: vec![] };
@@ -383,6 +499,62 @@ mod tests {
         assert_eq!(artist_of("Sans tiret"), None);
         assert_eq!(Style::from_key("énergique"), Some(Style::Energique));
     }
+    #[test]
+    fn regles_du_pilote() {
+        let root = Path::new("C:/m");
+        let entry = |name: &str, folder: &str, bpm: Option<f64>| {
+            let mut e = Entry::new(root, root.join(folder).join(format!("{name}.mp3")));
+            e.meta = bpm.map(|bpm| Meta { bpm, key: Some("8A".into()), ..Default::default() });
+            e
+        };
+        let mut r = Rules::default();
+        assert!(r.allows(&entry("X - Y", "", None)).is_ok(), "sans règle : tout passe");
+        r.bpm = Some((120.0, 130.0));
+        assert!(r.allows(&entry("X - Y", "", Some(124.0))).is_ok());
+        assert!(r.allows(&entry("X - Y", "", Some(64.0))).is_ok(), "la moitié compte");
+        assert!(r.allows(&entry("X - Y", "", Some(140.0))).is_err());
+        assert!(r.allows(&entry("X - Y", "", None)).is_err(), "tempo inconnu : attend l'analyse");
+        r.avoid = vec!["daft punk".into()];
+        assert!(r.allows(&entry("Daft Punk - Da Funk", "", Some(124.0))).unwrap_err().contains("daft punk"));
+        r.prefer = vec!["disco".into()];
+        assert_eq!(r.bonus(&entry("A - B", "Disco", Some(124.0))), 0.25, "le dossier compte");
+        // Transitions : interdites, seulement, et le verrou de tempo qui exclut le pont.
+        r.banned = vec!["echo".into(), "fondu".into()];
+        assert_eq!(r.transition("basses"), Some("basses"));
+        assert_eq!(r.transition("echo"), Some("basses"), "repli");
+        r.only = vec!["jet".into()];
+        assert_eq!(r.transition("fondu"), Some("jet"));
+        r.only.clear();
+        r.tempo = true;
+        assert!(!r.transition_ok("pont"));
+        assert!(r.describe().iter().any(|l| l.contains("tempo")));
+    }
+
+    #[test]
+    fn simulation_du_pilote() {
+        let root = Path::new("C:/m");
+        let entry = |name: &str, bpm: f64, key: &str| {
+            let mut e = Entry::new(root, root.join(format!("{name}.mp3")));
+            e.meta = Some(Meta { bpm, key: Some(key.into()), ..Default::default() });
+            e
+        };
+        let lib = [entry("A - Un", 124.0, "8A"), entry("B - Deux", 124.0, "9A"), entry("C - Trois", 150.0, "3B"), entry("D - Quatre", 125.0, "8A")];
+        let refs: Vec<&Entry> = lib.iter().collect();
+        let start = Some(Target { bpm: 124.0, key: Key::from_camelot("8A") });
+        let picks = simulate(&refs, &|_| 3.0, start, 3.0, Style::Equilibre, &Rules::default(), 10);
+        assert_eq!(picks.len(), 4, "jamais deux fois le même");
+        let mut idx: Vec<usize> = picks.iter().map(|p| p.0).collect();
+        assert_eq!(idx.last(), Some(&2), "le moins mixable en dernier");
+        idx.sort();
+        idx.dedup();
+        assert_eq!(idx.len(), 4);
+        let rules = Rules { bpm: Some((120.0, 130.0)), ..Default::default() };
+        let picks = simulate(&refs, &|_| 3.0, start, 3.0, Style::Equilibre, &rules, 10);
+        assert!(picks.iter().all(|p| p.0 != 2), "hors tempo : écarté");
+        let rules = Rules { prefer: vec!["quatre".into()], ..Default::default() };
+        assert_eq!(simulate(&refs, &|_| 3.0, start, 3.0, Style::Equilibre, &rules, 1)[0].0, 3, "préféré d'abord");
+    }
+
     #[test]
     fn transition_auto() {
         let club = st(&[(Part::Intro, 16), (Part::Main, 32), (Part::Drop, 16), (Part::Outro, 16)]);

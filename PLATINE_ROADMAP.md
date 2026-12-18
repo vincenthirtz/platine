@@ -1,0 +1,188 @@
+# Platine — feuille de route technique
+
+Dernière mise à jour : 2026-12-18 (version 0.25.0).
+
+Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
+
+---
+
+## 1. Cartographie
+
+### 1.1 Chiffres
+
+Au moment de l'audit (0.24.0) :
+
+- **Taille** : 39 500 lignes de Rust en 40 modules.
+- **Tests** : 227. La couverture est très inégale : `live.rs` en a 43 et `engine.rs` 30, mais `gui.rs` (6 100 lignes) n'en a que 2.
+- **Concentration** : deux fichiers font 44 % du code. `live.rs` (11 300 lignes) contient le contrôleur, les commandes, les transitions, le pilote, les sorties audio et la session ; `gui.rs` (6 100 lignes) contient toute l'interface.
+
+Aujourd'hui (après les deux incréments) :
+
+- **Taille** : 43 600 lignes de Rust en 58 fichiers.
+- **Tests** : 256 (dont 51 pour le contrôleur, 37 pour le moteur, 15 pour le lecteur, 6 pour la bibliothèque, 5 pour la fenêtre).
+- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 250 lignes. `gui.rs` (6 960 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
+
+### 1.2 Fils d'exécution
+
+| Fil | Rôle | Fichiers |
+|---|---|---|
+| **Callback audio** (cpal) | `Engine::process` par bloc de 512, `mix` par échantillon, `new_cycle` à chaque mesure | `live/audio.rs` (`build`), `engine.rs`, `player.rs`, `voice.rs`, `dsp.rs` |
+| **Contrôle** | `Control` sous `Mutex` : commandes, `tick` (transitions, pilote, variations…), rechargement des sets | `live/` |
+| **Interface** | egui à environ 60 images/s, un instantané (`Snap`) de `Control` par image, actions différées (`Acts`) | `gui.rs` |
+| **Fils de fond** | décodage et analyse, stems (ONNX), rendus hors ligne, corbeille (`Garbage`), enregistreur, gardien des sorties audio, Link, MIDI, HTTP (demandes, page « en ce moment ») | divers |
+
+### 1.3 Communication avec le moteur
+
+- **Commandes** : un `mpsc` non borné vers le moteur, vidé avec `try_recv` à chaque callback.
+- **Données temps réel** : anneaux `rtrb` pour l'entrée audio, le casque, l'enregistreur et l'écoute de l'entrée.
+- **Lecture de l'état** : atomiques de `Shared`, et un seqlock pour la position.
+- **Libération des objets** : le moteur envoie les objets remplacés (set, morceau, stems, samples) à un fil corbeille, pour ne pas les libérer sur le fil audio.
+- **Nombres dénormalisés** : le fil audio les ramène à zéro (FTZ/DAZ) à chaque bloc ; sans cela, les traînes d'effets coûtaient dix fois plus cher à l'arrêt qu'en lecture.
+
+### 1.4 Le langage `.dj`
+
+- **Lexique** (`lang.rs:542`) : trois sortes de jetons, `Word`, `Str` et `Angle`.
+- **Analyse** (`lang.rs:572`) : distribution sur le premier mot de chaque ligne (`scene`, `map`, réglages globaux, sinon une piste).
+- **Motifs** (`pattern.rs`) : un arbre `Node<T>` évalué par `query`, sans allocation propre.
+- **Déjà présent** :
+  - probabilité par pas (`bd?0.3`), choix au hasard `|`, polymétrie `{…}%N` ;
+  - `every N op`, valeurs par mesure `<…>`, LFO, `rand`.
+- **Ajouté depuis l'audit** : variables (`let`) et presets.
+- **Absent** : `sometimes`, `ply`, `off`, plusieurs `every` par piste.
+
+---
+
+## 2. Constats de l'audit (vérifiés dans le code)
+
+### 2.1 Temps réel audio — priorité absolue
+
+| # | Constat | Gravité | État |
+|---|---|---|---|
+| A1 | `*N` sans borne dans les motifs (`pattern.rs`, `Node::Fast`) : `~*1000000000` fige le fil audio à la mesure suivante. `[hh*64]*128` fait grossir `events` et `scratch` (allocation dans le callback) | **critique**, déclenché par le code de l'utilisateur | **fait** (§4) |
+| A2 | `run_due` balaie les 256 actions datées **à chaque échantillon** dès qu'une seule est en attente (environ 12 millions de tests par seconde pendant une transition) | coût CPU constant | **fait** (§4) |
+| A3 | `dispose` : si la corbeille (16 places) est pleine, l'objet (un set entier, un morceau) est libéré **sur le fil audio** | rare, mais pic de latence | **fait** (§4) |
+| A4 | Aucun décrochage n'est compté : un bloc rendu muet quand le verrou est pris, un callback en retard, un débordement de l'enregistreur ou de l'entrée passent tous inaperçus | observabilité nulle | **fait** (§4) |
+| A5 | La latence affichée vaut `bloc / fréquence` ; les horodatages de cpal sont ignorés | mesure approximative | à faire |
+| A6 | Une voix peut tenir la dernière référence d'un sample après un rechargement : le sample est alors libéré sur le fil audio (`voice.rs`) | rare | **fait** (§4) |
+| A7 | Le canal `mpsc` libère ses blocs internes côté récepteur (environ une libération toutes les 31 commandes) | mineur | à faire (passer à `rtrb` ou à un canal borné préalloué) |
+| A8 | Les sorties casque et entrée ne se reconnectent pas après une erreur (seule la sortie principale le fait) | fiabilité | **fait** (§4) — logique testée ; le débranchement réel d'un périphérique reste à essayer à la main |
+| A9 | Le limiteur cherche un minimum sur 72 valeurs à chaque échantillon ; le ducking parcourt 128 pistes à chaque échantillon | mineur | mesuré (§2.6) : pas un goulot, rien à faire pour l'instant |
+| A10 | Trouvé par le banc d'essai : moteur à l'arrêt plus coûteux qu'un set dense (nombres dénormalisés dans les traînes d'effets) | coût CPU | **fait** (§4) : 8,5 % → 0,9 % |
+
+### 2.2 Interface
+
+| # | Constat | État |
+|---|---|---|
+| U1 | Aucune information de diagnostic audio dans la fenêtre (fréquence, bloc, latence, CPU, décrochages, périphériques) : le CPU n'apparaît que dans le terminal et la commande `status` | **fait** (§4) |
+| U2 | Éditeur de code : pas de numéros de ligne, pas de recherche, pas de saut à l'erreur ; les modifications non enregistrées sont perdues sans prévenir à la fermeture | numéros, saut à l'erreur, recherche et confirmation **faits** (§4) |
+| U3 | Raccourcis codés en dur, non personnalisables ; l'aide F1 en oublie certains | à faire |
+| U4 | Erreurs affichées seulement dans le journal (pas de bandeau ni de notification) | à faire |
+| U5 | `Gui` a environ 100 champs ; dix fonctions dépassent 130 lignes (`pads` 262, `snapshot` 251, `track_deck` 225…) ; tailles en dur (46, 104, 168, 220…) | dette, à traiter par espace de travail |
+| U6 | Pas d'espaces de travail : une seule disposition fixe | **fait** (§4) : cinq espaces, éditeur ancrable |
+
+### 2.3 Langage et live coding
+
+| # | Constat | État |
+|---|---|---|
+| L1 | Pas de variables ni de presets : un motif ou un jeu de paramètres répété doit être recopié | **fait** (§4) |
+| L2 | `every` : un seul par piste, sans décalage | à faire |
+| L3 | Manquent `sometimes`, `ply`, `off`, multiplication fractionnaire (`*1.5`) | à faire |
+| L4 | Pas de test sur `every`, `degrade`, `fast`/`slow`/`rev` en clé de piste, `Param::Seq`/`Rand` | tests ajoutés pour les nouveautés ; le reste est à faire |
+
+### 2.4 Pilote, automix, bibliothèque
+
+| # | Constat | État |
+|---|---|---|
+| P1 | Aucune règle utilisateur : pas de transitions interdites ou imposées, pas de plage de tempo, pas de liste « à éviter » | **fait** en partie (§4) |
+| P2 | Le pilote touche la console sans demander (gain automatique, keylock, transposition, volume, crossfader) ; aucune notion de verrou | **fait** en partie (§4) |
+| P3 | Les décisions du pilote ne sont pas notées dans le script `.mix` (seulement dans son journal) | à faire |
+| P4 | Pas de simulation de la transition que le pilote a prévue (`essai` existe pour les transitions manuelles) | à faire, en réutilisant `rehearse` |
+| B1 | Recherche par parcours linéaire à chaque frappe (le terminal la refait à chaque image) | en partie : le texte cherché est préparé une fois par morceau et la fenêtre met le résultat en cache 2 s ; pas d'index inversé (inutile en dessous de quelques dizaines de milliers de morceaux) |
+| B2 | Ni doublons, ni morceaux mal analysés, ni étiquettes, ni listes dynamiques | **fait** (§4) |
+
+### 2.5 Architecture et tests
+
+- **Concentration** : `live.rs` concentrait tout. **Fait** : il est découpé en `src/live/` (un `impl Control` par fichier, même comportement, mêmes tests) : `mod`, `console`, `transitions`, `pilote`, `file`, `diffusion`, `remix`, `jeu`, `pads`, `reglages`, `commandes`, `generatif`, `diag`, `instantanes`, `biblio`, `lancement`, `audio`, `tests`.
+- **Tests difficiles à fiabiliser** : `capture_mashup_et_transcription` dépendait de l'horloge réelle et échouait quand la machine était chargée. **Fait** : `Shared` accepte une horloge imposée pour les tests ; la suite complète passe sur tous les cœurs, trois fois de suite.
+- **Benchmarks** : **fait** (`platine bench`, §2.6).
+- **Absent** : aucun test de longue durée (une soirée de 6 h simulée).
+
+### 2.6 Mesures (`platine bench`)
+
+Blocs de 512 images à 48 kHz (10,7 ms de son par bloc), version optimisée, sur la machine de développement. La charge est le temps moyen de calcul divisé par la durée du bloc.
+
+| Scénario | Moyenne | 99 % | Pire | Charge |
+|---|---|---|---|---|
+| moteur au repos | 100 µs | 139 µs | 236 µs | 0,9 % |
+| set dense (8 pistes, sidechain, LFO) | 375 µs | 506 µs | 594 µs | 3,5 % |
+| 64 voix (supersaw, fm, longues queues) | 1 112 µs | 1 705 µs | 2 196 µs | 10,4 % |
+| 4 decks audio, sync + keylock | 536 µs | 854 µs | 1 229 µs | 5,0 % |
+| soirée chargée : 2 decks keylock + set dense + 5 effets master | 687 µs | 1 072 µs | 1 163 µs | 6,4 % |
+
+Lecture : même le pire bloc mesuré (2,2 ms) reste cinq fois sous la durée du bloc. Avant la correction des nombres dénormalisés, le moteur au repos coûtait 909 µs (8,5 %).
+
+---
+
+## 3. Feuille de route
+
+Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix de la stabilité audio**.
+
+### Phase 2 — Fondations (en cours)
+
+- [x] Motifs bornés à l'analyse ; plus d'allocation à la mesure (A1)
+- [x] Actions datées : on ne balaie la table que quand la prochaine échéance arrive (A2)
+- [x] Corbeille de secours préallouée dans le moteur (A3)
+- [x] Compteurs de décrochages et de pertes (A4), sans fausse alerte pendant les 2 premières secondes d'un flux
+- [x] Samples libérés hors du fil audio (A6)
+- [x] Reconnexion du casque et de l'entrée (A8) — à essayer à la main en débranchant un vrai périphérique
+- [x] Benchmarks : `platine bench [secondes] [filtre]`, cinq scénarios (A9) ; nombres dénormalisés neutralisés (A10)
+- [x] Horloge imposée pour fiabiliser les tests temps réel
+- [x] Découpage de `live.rs` (même comportement, mêmes tests)
+- [ ] Échéances par horodatage cpal pour la latence réelle (A5)
+- [ ] Canal de commandes sans allocation (A7)
+- [ ] Test de longue durée (une soirée simulée)
+
+### Phase 3 — Expérience utilisateur
+
+- [x] Fenêtre **Diagnostic audio** et CPU dans la barre du haut (U1)
+- [x] Éditeur : numéros de ligne, saut à l'erreur, recherche, confirmation avant de perdre des modifications (U2)
+- [ ] Raccourcis personnalisables (`raccourcis.txt`) et aide générée depuis la même table (U3)
+- [ ] Notifications d'erreur visibles (bandeau temporaire) (U4)
+- [x] Espaces de travail : PERFORMANCE DJ · LIVE CODING · HYBRIDE · PRÉPARATION · ANALYSE (Alt+1 … 5). Mêmes `Control` et `Snap`, dispositions différentes ; l'éditeur de code peut être flottant, ancré à droite ou au centre (U6)
+- [ ] Découper `gui.rs` en un fichier par panneau (U5) ; dispositions enregistrables par l'utilisateur
+
+### Phase 4 — Live coding
+
+- [x] Variables de motif (`let groove = "…"`, puis `$groove`) et presets de paramètres (`preset dub = lpf 400 res 0.6`) (L1), coloration dans la fenêtre et dans VS Code, complétion de `$nom`
+- [ ] Plusieurs `every` par piste, avec décalage ; `sometimes`, `ply`, `off` (L2, L3)
+- [ ] Verrouiller des pistes pendant `varie` et `morph`
+- [ ] Différence visuelle entre le code qui joue et le code proposé (variations, morphing)
+- [ ] Aperçu des évènements à venir dans l'éditeur
+
+### Phase 5 — Performance
+
+- [x] Instantanés de console (`instant 1` / `rappel 1`, ou `rappel 1 8` en 8 mesures) : volumes, EQ, filtres, côtés, crossfader, échos, effets des decks et du master
+- [x] Macros de performance : une commande, un curseur ou un potard MIDI pilote jusqu'à 16 réglages
+- [x] Gestes de deck : beat repeat, freeze, stutter (console, pads REPEAT, MIDI)
+- [ ] Reverse instantané (censor)
+- [ ] Un fondu d'instantané suivi par les curseurs affichés (aujourd'hui ils sautent à l'arrivée) et annulable seul
+- [ ] Profils de contrôleur exportables, banques et pages
+
+### Phase 6 — DJing et automatisation
+
+- [x] Règles du pilote : transitions interdites ou seules permises, plage de tempo, mots à éviter ou à préférer, verrous de deck, de tempo et de ton (P1, P2)
+- [x] Simulation des prochains choix du pilote avec ses règles, sans rien charger (`pilote simule N`) (P4, en partie)
+- [ ] Règles du pilote retenues d'une session à l'autre (aujourd'hui : jusqu'à la fermeture)
+- [ ] Simulation de la transition elle-même au casque (P4) ; décisions du pilote notées dans le script (P3)
+- [x] Bibliothèque : recherche à critères (`bpm:`, `ton:`, `energie:`, `etoiles:`, `dur:`, `#tag`, `est:`), tags, listes intelligentes, doublons, analyses douteuses, résumé `biblio` (B2)
+- [ ] Bibliothèque : tags lus dans les fichiers (ID3, Vorbis), correction d'analyse en un geste (×2, ÷2) depuis la liste, index inversé si la bibliothèque dépasse quelques dizaines de milliers de morceaux (B1)
+
+### Phase 7 — Validation (à chaque incrément)
+
+`cargo build`, `cargo test`, `cargo clippy --all-targets`, vérification de la fenêtre sur une instance isolée, `CHANGELOG.md` et README à jour.
+
+---
+
+## 4. Journal des incréments
+
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), version 0.25.0.

@@ -22,6 +22,10 @@ const SEEK: f64 = 0.012;
 /// Keylock : longueur comparée pour trouver ce raccord.
 const MATCH: f64 = 0.015;
 
+/// Freeze : longueur d'un grain (s) et écart aléatoire autour de l'instant figé (s).
+const FRZ_GRAIN: f64 = 0.085;
+const FRZ_SPREAD: f64 = 0.02;
+
 /// Un grain du keylock : lu à vitesse normale (donc à la bonne hauteur) depuis `s`.
 #[derive(Clone, Copy, Default)]
 struct Grain {
@@ -93,6 +97,14 @@ pub struct Player {
     svel: f64,
     /// Position fantôme posée par le scratch (slip) : on y revient au lâcher.
     scratch_shadow: bool,
+    /// Freeze : l'instant figé (trames), le dosage (lissé) et ses deux grains superposés.
+    /// La lecture continue dessous : au relâchement, on entend le morceau là où il en est.
+    frz: bool,
+    frz_c: f64,
+    frz_mix: f32,
+    frz_g: [Grain; 2],
+    frz_n: u32,
+    frz_rng: u32,
 }
 
 impl Player {
@@ -134,6 +146,12 @@ impl Player {
             scratch: None,
             svel: 0.0,
             scratch_shadow: false,
+            frz: false,
+            frz_c: 0.0,
+            frz_mix: 0.0,
+            frz_g: [Grain::default(); 2],
+            frz_n: 0,
+            frz_rng: 0x9E37_79B9,
         }
     }
 
@@ -293,6 +311,75 @@ impl Player {
 
     pub fn rolling(&self) -> bool {
         self.rolling
+    }
+
+    /// Beat repeat : répète les `beats` derniers temps déjà joués (le roll, lui, part du temps
+    /// en cours), tant qu'on tient ; au relâchement (0), retour là où le morceau en serait.
+    pub fn beat_repeat(&mut self, beats: f64) {
+        if beats <= 0.0 {
+            self.roll(0.0);
+            return;
+        }
+        if self.shadow.is_none() {
+            self.shadow = Some(self.pos);
+        }
+        let end = (self.beat() / beats).floor() * beats;
+        let start = (end - beats).max(-self.first_beat * self.bpm / 60.0);
+        let (a, b) = (self.frame_of_beat(start).max(0.0), self.frame_of_beat(end));
+        if b - a < 64.0 {
+            return;
+        }
+        self.looping = Some((a, b));
+        // Le premier passage repart du début de la fenêtre, en fondu.
+        self.jump_to(a + (self.pos - b).max(0.0));
+        self.rolling = true;
+    }
+
+    /// Freeze : le son se fige sur l'instant présent (nuage de grains), la lecture continue dessous.
+    pub fn freeze(&mut self, on: bool) {
+        if on {
+            self.frz = true;
+            self.frz_c = self.pos;
+            self.frz_n = 0;
+        } else {
+            self.frz = false;
+        }
+    }
+
+    pub fn frozen(&self) -> bool {
+        self.frz
+    }
+
+    /// Un échantillon du nuage figé : deux grains de Hann à moitié superposés, chacun pris un peu
+    /// avant ou après l'instant figé (au hasard), pour un son tenu sans bourdonnement.
+    fn frozen_sample(&mut self, out_sr: f64) -> (f32, f32) {
+        let c = self.frz_c;
+        if self.frz_n == 0 {
+            self.frz_n = ((out_sr * FRZ_GRAIN) as u32).max(64) & !1;
+            let h = self.frz_n / 2;
+            self.frz_g = [Grain { s: c, k: h, st: self.step }, Grain { s: c, k: 0, st: self.step }];
+        }
+        let (n, h) = (self.frz_n, self.frz_n / 2);
+        if self.frz_g[1].k >= h {
+            self.frz_rng ^= self.frz_rng << 13;
+            self.frz_rng ^= self.frz_rng >> 17;
+            self.frz_rng ^= self.frz_rng << 5;
+            let jitter = (self.frz_rng as f64 / u32::MAX as f64 * 2.0 - 1.0) * FRZ_SPREAD * self.sr();
+            let s = (c + jitter - h as f64 * self.step).max(0.0);
+            self.frz_g = [self.frz_g[1], Grain { s, k: 0, st: self.step }];
+        }
+        let (mut l, mut r) = (0.0, 0.0);
+        for i in 0..2 {
+            let g = self.frz_g[i];
+            if g.k < n {
+                let w = 0.5 - 0.5 * (std::f32::consts::TAU * g.k as f32 / n as f32).cos();
+                let (a, b) = self.src(g.s + g.k as f64 * g.st);
+                l += a * w;
+                r += b * w;
+            }
+            self.frz_g[i].k += 1;
+        }
+        (l, r)
     }
 
     /// Mode slip : coupé pendant une boucle, la boucle continue mais n'y revient plus en sortant.
@@ -515,6 +602,18 @@ impl Player {
         if self.pos >= end {
             self.pos = end.max(0.0);
             self.playing = false;
+        }
+        // Freeze : fondu de 5 ms vers le nuage figé (et retour), la lecture a continué dessous.
+        let want = if self.frz { 1.0 } else { 0.0 };
+        self.frz_mix += (want - self.frz_mix) * 0.005;
+        if self.frz_mix > 1e-4 {
+            let (fl, fr) = self.frozen_sample(out_sr);
+            let m = self.frz_mix;
+            l = l * (1.0 - m) + fl * m;
+            r = r * (1.0 - m) + fr * m;
+        } else if !self.frz {
+            self.frz_mix = 0.0;
+            self.frz_n = 0;
         }
         self.gain_cur += (self.gain - self.gain_cur) * 0.001; // ≈ 20 ms : pas de saut
         // Freinage : le niveau baisse avec la vitesse (comme la sortie d'une cellule de platine).
@@ -828,6 +927,69 @@ mod tests {
         p.roll(0.0);
         assert!(!p.rolling() && p.looping.is_none());
         assert!((p.secs() - (t0 + 1.0)).abs() < 0.01, "retour en place : {}", p.secs());
+    }
+
+    #[test]
+    fn beat_repeat_rejoue_le_passe() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        let run = |p: &mut Player, secs: f64| {
+            for _ in 0..(secs * sr) as usize {
+                p.render(120.0, None, sr);
+            }
+        };
+        let mut p = Player::new(clicks(120.0, 0.0, 30.0, 48000.0), 120.0, 0.0, 0.0);
+        p.sync = false;
+        p.play();
+        run(&mut p, 2.2); // temps 4,4
+        let t0 = p.secs();
+        p.beat_repeat(1.0); // fenêtre : temps 3 à 4 (1,5 s à 2 s), déjà entendue
+        let (a, b) = p.looping.unwrap();
+        assert!((a / sr - 1.5).abs() < 1e-6 && (b / sr - 2.0).abs() < 1e-6, "{a} {b}");
+        assert!((p.secs() - (t0 - 0.5)).abs() < 1e-6, "même phase dans la mesure : {}", p.secs());
+        run(&mut p, 1.0);
+        assert!((1.5..2.0).contains(&p.secs()), "reste dans la fenêtre : {}", p.secs());
+        p.beat_repeat(0.0);
+        assert!(p.looping.is_none() && !p.rolling());
+        assert!((p.secs() - (t0 + 1.0)).abs() < 0.01, "retour en place : {}", p.secs());
+        // Trop tôt (rien d'entendu avant) : pas de répétition.
+        let mut p = Player::new(clicks(120.0, 0.0, 30.0, 48000.0), 120.0, 0.0, 0.0);
+        p.play();
+        p.beat_repeat(1.0);
+        assert!(p.looping.is_none());
+    }
+
+    #[test]
+    fn freeze_tient_le_son_et_rend_la_place() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        let mut p = Player::new(sine(440.0, 10.0, sr as f32), 120.0, 0.0, 5.0);
+        p.sync = false;
+        p.play();
+        for _ in 0..4800 {
+            p.render(120.0, None, sr);
+        }
+        let t0 = p.secs();
+        p.freeze(true);
+        assert!(p.frozen());
+        // Le son reste présent (énergie stable, pas de trou) et sans claquement.
+        let (mut e, mut jump, mut last) = (0.0f64, 0.0f32, 0.0f32);
+        for _ in 0..48000 {
+            let (l, _) = p.render(120.0, None, sr);
+            e += (l * l) as f64;
+            jump = jump.max((l - last).abs());
+            last = l;
+        }
+        let rms = (e / 48000.0).sqrt();
+        assert!(rms > 0.2, "nuage audible : {rms}");
+        assert!(jump < 0.2, "pas de claquement : {jump}");
+        // La lecture a continué dessous.
+        assert!((p.secs() - (t0 + 1.0)).abs() < 0.01, "{}", p.secs());
+        p.freeze(false);
+        for _ in 0..4800 {
+            p.render(120.0, None, sr);
+        }
+        assert!(!p.frozen() && p.frz_mix < 1e-3);
     }
 
     #[test]

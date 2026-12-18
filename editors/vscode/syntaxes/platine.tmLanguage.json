@@ -7,6 +7,12 @@
       "include": "#comment"
     },
     {
+      "include": "#definition"
+    },
+    {
+      "include": "#variable"
+    },
+    {
       "include": "#map"
     },
     {
@@ -69,7 +75,7 @@
           "name": "support.function.lfo.platine"
         },
         {
-          "match": "\\b(fast|slow|rev|every|degrade|duck|scale|root|mute|sample|slice|arp)\\b",
+          "match": "\\b(fast|slow|rev|every|degrade|duck|scale|root|mute|sample|slice|arp|preset)\\b",
           "name": "keyword.other.transform.platine"
         },
         {
@@ -129,6 +135,9 @@
         }
       },
       "patterns": [
+        {
+          "include": "#variable"
+        },
         {
           "match": "~",
           "name": "constant.language.rest.platine"
@@ -254,7 +263,7 @@
       ]
     },
     "map": {
-      "begin": "^(map)\\s+(cc|note|bend)\\s+([0-9]+\\s+)?(?:ch\\s+[0-9]+\\s+)?(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge|scene|cue|vol|pitch|jog|cuepoint|sync|keylock|hot|loop|jump|echo|echoout|brake|cuemix|cuevol|roll|slip|keysync|pad|sample|spinback|fx|fxamt)\\b",
+      "begin": "^(map)\\s+(cc|note|bend)\\s+([0-9]+\\s+)?(?:ch\\s+[0-9]+\\s+)?(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge|scene|cue|vol|pitch|jog|cuepoint|sync|keylock|hot|loop|jump|echo|echoout|brake|cuemix|cuevol|roll|repeat|freeze|slip|keysync|pad|sample|spinback|fx|fxamt|macro)\\b",
       "end": "$",
       "beginCaptures": {
         "1": {
@@ -308,6 +317,24 @@
           "name": "entity.name.function.track.platine"
         }
       ]
+    },
+    "definition": {
+      "match": "^(let|preset)\\s+([A-Za-z_][A-Za-z0-9_]*)\\s*(=)",
+      "captures": {
+        "1": {
+          "name": "storage.type.definition.platine"
+        },
+        "2": {
+          "name": "variable.other.definition.platine"
+        },
+        "3": {
+          "name": "keyword.operator.assignment.platine"
+        }
+      }
+    },
+    "variable": {
+      "match": "\\$[A-Za-z_][A-Za-z0-9_]*",
+      "name": "variable.other.reference.platine"
     }
   }
 }

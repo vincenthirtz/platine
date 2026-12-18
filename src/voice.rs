@@ -222,6 +222,16 @@ impl Voice {
         }
     }
 
+    /// Le sample de la voix, quelle que soit son état (la voix va être réutilisée).
+    pub fn force_take_sample(&mut self) -> Option<Arc<SampleData>> {
+        self.sample.take()
+    }
+
+    /// Le sample d'une voix éteinte, rendu au moteur (qui le fait libérer hors du fil audio).
+    pub fn take_sample(&mut self) -> Option<Arc<SampleData>> {
+        if self.active { None } else { self.sample.take() }
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub fn start(&mut self, kind: Kind, sample: Option<Arc<SampleData>>, track: usize, age: u64, freq: f32, mut p: VoiceParams) {
         p.att = p.att.max(0.001);
@@ -335,8 +345,9 @@ impl Voice {
             Kind::Synth(w) => self.synth(w),
         };
         if done {
+            // Le sample reste accroché à la voix éteinte : le moteur le reprend en fin de bloc
+            // pour qu'il ne soit jamais libéré sur le fil audio.
             self.active = false;
-            self.sample = None;
             return 0.0;
         }
         let mut fc = self.p.lpf;
@@ -373,7 +384,6 @@ impl Voice {
             self.kill_gain -= self.dt / 0.004;
             if self.kill_gain <= 0.0 {
                 self.active = false;
-                self.sample = None;
                 return 0.0;
             }
             x *= self.kill_gain;

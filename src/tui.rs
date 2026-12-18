@@ -995,6 +995,9 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                 if v.keylock {
                     spans.push(Span::styled("KEY ", Style::new().fg(Color::LightCyan)));
                 }
+                if v.frozen {
+                    spans.push(Span::styled("FREEZE ", Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD)));
+                }
                 if v.rolling {
                     spans.push(Span::styled("ROLL ", Style::new().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)));
                 } else if v.slip {

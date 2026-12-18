@@ -35,6 +35,10 @@ pub fn rows(src: &str) -> Vec<Row> {
         if NOT_TRACKS.contains(&name) || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             continue;
         }
+        // `let nom = "…"` / `preset nom = …` : une définition, pas une piste.
+        if matches!(name, "let" | "preset") && code.split_whitespace().nth(2) == Some("=") {
+            continue;
+        }
         let Some(q0) = code.find('"') else { continue };
         let Some(len) = code[q0 + 1..].find('"') else { continue };
         let at = base + q0 + 1..base + q0 + 1 + len;
@@ -107,6 +111,13 @@ pub fn replace(src: &str, row: &Row, pattern: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn definitions_pas_des_pistes() {
+        let src = "let groove = \"bd ~ bd ~\"\npreset dub = lpf 400\nkick \"bd*4\"\nlet \"hh*8\"\n";
+        let names: Vec<String> = rows(src).into_iter().map(|r| r.name).collect();
+        assert_eq!(names, vec!["kick", "let"], "une piste nommée let reste une piste");
+    }
 
     #[test]
     fn motifs_simples_sur_16_pas() {

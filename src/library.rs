@@ -1,7 +1,7 @@
 //! Bibliothèque de morceaux : un dossier de musique parcouru récursivement, avec ce que
 //! Platine sait déjà de chaque morceau (tempo, tonalité, durée, gardés en cache).
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use crate::key::Key;
@@ -22,6 +22,8 @@ pub struct Entry {
     pub meta: Option<media::Meta>,
     /// Étoiles et énergie données à la main (préparation).
     pub note: Note,
+    /// Tags donnés à la main (« peak », « warmup », « vocal »…), en minuscules sans accents.
+    pub tags: Vec<String>,
     /// Texte de recherche : nom et dossier, en minuscules et sans accents.
     hay: String,
 }
@@ -34,7 +36,22 @@ impl Entry {
         // L'ambiance et le style estimés se cherchent aussi (« find hypnotique », « find techno »).
         let vibe = meta.as_ref().map(|m| format!("{} {}", m.mood.as_deref().unwrap_or(""), m.style.as_deref().unwrap_or(""))).unwrap_or_default();
         let hay = fold(&format!("{folder} {name} {vibe}"));
-        Entry { path, name, folder, meta, note: Note::default(), hay }
+        Entry { path, name, folder, meta, note: Note::default(), tags: Vec::new(), hay }
+    }
+    /// Pose les tags (ils se cherchent aussi comme des mots).
+    pub fn set_tags(&mut self, tags: Vec<String>) {
+        if let Some(i) = self.hay.find(" #") {
+            self.hay.truncate(i);
+        }
+        for t in &tags {
+            self.hay.push_str(" #");
+            self.hay.push_str(t);
+        }
+        self.tags = tags;
+    }
+    /// Durée en minutes, si elle est connue.
+    pub fn mins(&self) -> Option<f64> {
+        self.meta.as_ref().and_then(|m| m.secs).map(|s| s / 60.0)
     }
     pub fn bpm(&self) -> Option<f64> {
         self.meta.as_ref().map(|m| m.bpm)
@@ -172,7 +189,7 @@ pub fn score(e: &Entry, t: &Target) -> Option<f32> {
 
 /// Ce qu'on cherche dans la bibliothèque.
 pub struct Filter<'a> {
-    /// Mots à trouver dans le nom ou le dossier.
+    /// Mots à trouver dans le nom ou le dossier, et critères (`bpm:120-128`, `#tag`… voir `Query`).
     pub query: &'a str,
     pub sort: Sort,
     /// Référence des suggestions (sans elle, le tri « suggestions » revient au nom).
@@ -191,9 +208,11 @@ impl<'a> Filter<'a> {
 
 /// Indices des morceaux dont le nom (ou le dossier) contient tous les mots cherchés, triés.
 pub fn search(entries: &[Entry], f: &Filter) -> Vec<usize> {
-    let words: Vec<String> = fold(f.query).split_whitespace().map(str::to_string).collect();
+    let q = Query::parse(f.query);
+    // Les doublons se cherchent sur toute la bibliothèque, pas seulement sur ce qui correspond.
+    let dups: HashSet<usize> = if q.is.iter().any(|(k, _)| *k == Is::Dup) { duplicates(entries).into_iter().flatten().collect() } else { HashSet::new() };
     let mut v: Vec<usize> = (0..entries.len())
-        .filter(|&i| words.iter().all(|w| entries[i].hay.contains(w.as_str())))
+        .filter(|&i| q.matches(&entries[i], dups.contains(&i)))
         .filter(|&i| f.only.is_none_or(|o| o.contains(&entries[i].path)))
         .collect();
     // Clé Camelot « 8A » → (8, A) : la roue dans l'ordre.
@@ -224,6 +243,299 @@ pub fn search(entries: &[Entry], f: &Filter) -> Vec<usize> {
         }
     }
     v
+}
+
+/// Un état qu'on peut demander avec `est:` (ou refuser avec `pas:`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Is {
+    /// Le même titre existe ailleurs dans la bibliothèque.
+    Dup,
+    /// L'analyse a l'air fausse (voir `doubt`).
+    Doubt,
+    /// Pas encore analysé.
+    New,
+    /// Noté (étoiles).
+    Rated,
+    /// Au moins un tag.
+    Tagged,
+}
+
+/// Une recherche : des mots, et des critères.
+///
+/// `bpm:120-128` · `ton:8A` (`ton:8A+` : les tonalités qui se mixent avec) · `energie:4+` ·
+/// `etoiles:3+` · `dur:5-8` (minutes) · `#peak` · `-mot` et `-#tag` excluent ·
+/// `est:doublon`, `est:douteux`, `est:nouveau`, `est:noté`, `est:tagué` (et `pas:…`).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Query {
+    pub words: Vec<String>,
+    pub not: Vec<String>,
+    pub bpm: Option<(f64, f64)>,
+    pub keys: Vec<String>,
+    pub energy: Option<(f64, f64)>,
+    pub stars: Option<(f64, f64)>,
+    pub mins: Option<(f64, f64)>,
+    pub tags: Vec<String>,
+    pub not_tags: Vec<String>,
+    pub is: Vec<(Is, bool)>,
+}
+
+/// `120-128`, `4+`, `>6`, `<3`, `124` (à `slack` près).
+fn range(v: &str, slack: f64) -> Option<(f64, f64)> {
+    let num = |s: &str| s.replace(',', ".").parse::<f64>().ok().filter(|x| x.is_finite() && *x >= 0.0);
+    if let Some(a) = v.strip_suffix('+') {
+        return Some((num(a)?, f64::MAX));
+    }
+    if let Some(a) = v.strip_prefix(">=").or_else(|| v.strip_prefix('>')) {
+        return Some((num(a)?, f64::MAX));
+    }
+    if let Some(a) = v.strip_prefix("<=").or_else(|| v.strip_prefix('<')) {
+        return Some((0.0, num(a)?));
+    }
+    if let Some((a, b)) = v.split_once('-') {
+        let (a, b) = (num(a)?, num(b)?);
+        return Some((a.min(b), a.max(b)));
+    }
+    let a = num(v)?;
+    Some((a - slack, a + slack))
+}
+
+/// `8a` → [8A] ; `8a+` → [8A, 8B, 7A, 9A] (la roue de Camelot) ; `8a,9a` → les deux.
+fn keys(v: &str) -> Option<Vec<String>> {
+    let mut out = Vec::new();
+    for k in v.split(',').filter(|k| !k.is_empty()) {
+        let (k, wide) = match k.strip_suffix('+') {
+            Some(k) => (k, true),
+            None => (k, false),
+        };
+        let letter = k.chars().last().filter(|c| matches!(c, 'a' | 'b'))?.to_ascii_uppercase();
+        let n: u32 = k[..k.len() - 1].parse().ok().filter(|n| (1..=12).contains(n))?;
+        out.push(format!("{n}{letter}"));
+        if wide {
+            out.push(format!("{n}{}", if letter == 'A' { 'B' } else { 'A' }));
+            out.push(format!("{}{letter}", (n + 10) % 12 + 1));
+            out.push(format!("{}{letter}", n % 12 + 1));
+        }
+    }
+    (!out.is_empty()).then_some(out)
+}
+
+impl Query {
+    pub fn parse(text: &str) -> Query {
+        let mut q = Query::default();
+        for raw in text.split_whitespace() {
+            let w = fold(raw);
+            let (neg, body) = match w.strip_prefix('-') {
+                Some(b) if !b.is_empty() => (true, b),
+                _ => (false, w.as_str()),
+            };
+            if let Some(t) = body.strip_prefix('#').and_then(clean_tag) {
+                if neg { q.not_tags.push(t) } else { q.tags.push(t) }
+                continue;
+            }
+            // Un critère reconnu ; sinon c'est un mot comme un autre (un titre avec « : »).
+            let known = !neg
+                && body.split_once(':').is_some_and(|(k, v)| match k {
+                    "bpm" | "tempo" => range(v, 0.5).map(|r| q.bpm = Some(r)).is_some(),
+                    "ton" | "key" | "cle" | "tonalite" => keys(v).map(|k| q.keys = k).is_some(),
+                    "energie" | "energy" | "e" => range(v, 0.0).map(|r| q.energy = Some(r)).is_some(),
+                    "etoiles" | "stars" | "note" => range(v, 0.0).map(|r| q.stars = Some(r)).is_some(),
+                    "dur" | "duree" | "min" => range(v, 0.5).map(|r| q.mins = Some(r)).is_some(),
+                    "tag" => clean_tag(v).map(|t| q.tags.push(t)).is_some(),
+                    "est" | "is" | "pas" | "sauf" => {
+                        let is = match v {
+                            "doublon" | "doublons" | "dup" => Some(Is::Dup),
+                            "douteux" | "suspect" => Some(Is::Doubt),
+                            "nouveau" | "inconnu" | "nonanalyse" => Some(Is::New),
+                            "note" | "notes" => Some(Is::Rated),
+                            "tague" | "tag" | "tagues" => Some(Is::Tagged),
+                            _ => None,
+                        };
+                        is.map(|i| q.is.push((i, matches!(k, "est" | "is")))).is_some()
+                    }
+                    _ => false,
+                });
+            if known {
+                continue;
+            }
+            if neg { q.not.push(body.to_string()) } else { q.words.push(w) }
+        }
+        q
+    }
+
+    /// Le morceau correspond-il ? `dup` : il a un doublon dans la bibliothèque.
+    pub fn matches(&self, e: &Entry, dup: bool) -> bool {
+        let within = |r: Option<(f64, f64)>, v: Option<f64>| r.is_none_or(|(a, b)| v.is_some_and(|v| v >= a - 1e-9 && v <= b + 1e-9));
+        self.words.iter().all(|w| e.hay.contains(w.as_str()))
+            && !self.not.iter().any(|w| e.hay.contains(w.as_str()))
+            && within(self.bpm, e.bpm())
+            && (self.keys.is_empty() || e.key().is_some_and(|k| self.keys.iter().any(|x| x.eq_ignore_ascii_case(k))))
+            && within(self.energy, Some(e.energy_level() as f64).filter(|l| *l > 0.0))
+            && within(self.stars, Some(e.note.stars as f64))
+            && within(self.mins, e.mins())
+            && self.tags.iter().all(|t| e.tags.contains(t))
+            && !self.not_tags.iter().any(|t| e.tags.contains(t))
+            && self.is.iter().all(|(k, want)| {
+                *want
+                    == match k {
+                        Is::Dup => dup,
+                        Is::Doubt => doubt(e).is_some(),
+                        Is::New => e.meta.is_none(),
+                        Is::Rated => e.note.stars > 0,
+                        Is::Tagged => !e.tags.is_empty(),
+                    }
+            })
+    }
+}
+
+/// Un tag propre : minuscules sans accents, lettres, chiffres, « - » et « _ » (24 au plus).
+pub fn clean_tag(s: &str) -> Option<String> {
+    let t: String = fold(s.trim_start_matches('#')).chars().filter(|c| c.is_alphanumeric() || matches!(c, '-' | '_')).take(24).collect();
+    (!t.is_empty()).then_some(t)
+}
+
+/// Pourquoi l'analyse d'un morceau a l'air fausse (None : rien à signaler, ou pas encore analysé).
+/// Une grille corrigée à la main n'est jamais mise en doute.
+pub fn doubt(e: &Entry) -> Option<&'static str> {
+    let m = e.meta.as_ref()?;
+    if m.manual {
+        return None;
+    }
+    if m.bpm < 70.0 {
+        Some("tempo très lent : peut-être la moitié du vrai")
+    } else if m.bpm > 185.0 {
+        Some("tempo très rapide : peut-être le double du vrai")
+    } else if m.secs.is_some_and(|s| s > 60.0) && m.key.is_none() {
+        Some("tonalité introuvable")
+    } else if m.first_beat < 0.0 || m.first_beat > 30.0 {
+        Some("premier temps improbable")
+    } else {
+        None
+    }
+}
+
+/// Le titre ramené à l'essentiel, pour reconnaître deux copies du même morceau :
+/// sans numéro de piste, sans « (1) », « copie », « original mix », ponctuation ni accents.
+pub fn dup_key(name: &str) -> String {
+    let f = fold(name);
+    let mut t: Vec<&str> = f.split(|c: char| !c.is_alphanumeric()).filter(|w| !w.is_empty()).collect();
+    // « 01 - Artiste - Titre » : le numéro de piste (2 chiffres au plus) ne compte pas.
+    if t.len() > 2 && t[0].len() <= 2 && t[0].chars().all(|c| c.is_ascii_digit()) {
+        t.remove(0);
+    }
+    // « Titre (1) », « Titre - Copie ».
+    while t.len() > 1 && (matches!(*t.last().unwrap(), "copie" | "copy") || (t.last().unwrap().len() == 1 && t.last().unwrap().chars().all(|c| c.is_ascii_digit()))) {
+        t.pop();
+    }
+    let mut out: Vec<&str> = Vec::with_capacity(t.len());
+    let mut i = 0;
+    while i < t.len() {
+        if t[i] == "original" && t.get(i + 1) == Some(&"mix") {
+            i += 2;
+            continue;
+        }
+        out.push(t[i]);
+        i += 1;
+    }
+    out.join(" ")
+}
+
+/// Groupes de doublons : même titre (voir `dup_key`) et même durée à 3 s près (quand on la connaît).
+pub fn duplicates(entries: &[Entry]) -> Vec<Vec<usize>> {
+    let mut by: HashMap<String, Vec<usize>> = HashMap::new();
+    for (i, e) in entries.iter().enumerate() {
+        let k = dup_key(&e.name);
+        if k.len() >= 4 {
+            by.entry(k).or_default().push(i);
+        }
+    }
+    let secs = |i: usize| entries[i].meta.as_ref().and_then(|m| m.secs);
+    let mut out = Vec::new();
+    for (_, mut g) in by {
+        if g.len() < 2 {
+            continue;
+        }
+        // Les durées connues, dans l'ordre : un écart de plus de 3 s sépare deux versions.
+        g.sort_by(|&a, &b| secs(a).unwrap_or(f64::MAX).total_cmp(&secs(b).unwrap_or(f64::MAX)));
+        let mut cur: Vec<usize> = Vec::new();
+        let mut groups: Vec<Vec<usize>> = Vec::new();
+        for i in g {
+            let split = match (cur.last().and_then(|&l| secs(l)), secs(i)) {
+                (Some(a), Some(b)) => b - a > 3.0,
+                _ => false,
+            };
+            if split {
+                groups.push(std::mem::take(&mut cur));
+            }
+            cur.push(i);
+        }
+        groups.push(cur);
+        for mut g in groups.into_iter().filter(|g| g.len() >= 2) {
+            g.sort_unstable();
+            out.push(g);
+        }
+    }
+    out.sort();
+    out
+}
+
+/// Fichier des tags (à part, comme les notes).
+pub fn tags_file() -> PathBuf {
+    media::data_dir().join("tags.txt")
+}
+
+/// Une ligne par morceau : « tag1 tag2<TAB>chemin ».
+pub fn parse_tags(t: &str) -> HashMap<PathBuf, Vec<String>> {
+    t.lines()
+        .filter_map(|l| {
+            let (tags, path) = l.split_once('\t')?;
+            let mut tags: Vec<String> = tags.split_whitespace().filter_map(clean_tag).collect();
+            tags.sort();
+            tags.dedup();
+            (!tags.is_empty() && !path.trim().is_empty()).then(|| (PathBuf::from(path.trim()), tags))
+        })
+        .collect()
+}
+
+pub fn tags_text(tags: &HashMap<PathBuf, Vec<String>>) -> String {
+    let mut v: Vec<(&PathBuf, &Vec<String>)> = tags.iter().filter(|(_, t)| !t.is_empty()).collect();
+    v.sort_by(|a, b| a.0.cmp(b.0));
+    v.iter().map(|(p, t)| format!("{}\t{}\n", t.join(" "), p.display())).collect()
+}
+
+pub fn load_tags(file: &Path) -> HashMap<PathBuf, Vec<String>> {
+    std::fs::read_to_string(file).map(|t| parse_tags(&t)).unwrap_or_default()
+}
+
+pub fn save_tags(file: &Path, tags: &HashMap<PathBuf, Vec<String>>) -> Result<(), String> {
+    if let Some(dir) = file.parent() {
+        let _ = std::fs::create_dir_all(dir);
+    }
+    std::fs::write(file, tags_text(tags)).map_err(|e| format!("tags non enregistrés : {e}"))
+}
+
+/// Une liste intelligente : un nom et une recherche, recalculée à chaque fois (`@nom`).
+#[derive(Clone, Debug, PartialEq)]
+pub struct Smart {
+    pub name: String,
+    pub query: String,
+}
+
+pub fn smart_file() -> PathBuf {
+    media::data_dir().join("listes-intelligentes.txt")
+}
+
+/// Une ligne par liste : « nom<TAB>recherche ».
+pub fn parse_smart(t: &str) -> Vec<Smart> {
+    t.lines()
+        .filter_map(|l| {
+            let (name, query) = l.split_once('\t')?;
+            (!name.trim().is_empty() && !query.trim().is_empty()).then(|| Smart { name: name.trim().to_string(), query: query.trim().to_string() })
+        })
+        .collect()
+}
+
+pub fn smart_text(v: &[Smart]) -> String {
+    v.iter().map(|s| format!("{}\t{}\n", s.name, s.query)).collect()
 }
 
 /// Note donnée à la main pendant la préparation : étoiles et énergie, de 1 à 5 (0 : pas noté).
@@ -373,9 +685,101 @@ mod tests {
     }
 
     fn fake(name: &str, bpm: f64, key: &str) -> Entry {
-        let mut e = Entry { path: PathBuf::from(format!("C:/m/{name}.mp3")), name: name.into(), folder: String::new(), meta: None, note: Note::default(), hay: fold(name) };
+        let mut e = Entry { path: PathBuf::from(format!("C:/m/{name}.mp3")), name: name.into(), folder: String::new(), meta: None, note: Note::default(), tags: Vec::new(), hay: fold(name) };
         e.meta = Some(media::Meta { bpm, key: Some(key.into()), ..Default::default() });
         e
+    }
+
+    #[test]
+    fn recherche_a_criteres() {
+        let q = Query::parse("Acid bpm:120-128 ton:8a+ energie:4+ etoiles:3 dur:5-8 #Peak -#vocal -radio est:doublon pas:douteux titre:bizarre");
+        assert_eq!(q.words, ["acid", "titre:bizarre"], "un critère inconnu reste un mot");
+        assert_eq!(q.not, ["radio"]);
+        assert_eq!(q.bpm, Some((120.0, 128.0)));
+        assert_eq!(q.keys, ["8A", "8B", "7A", "9A"]);
+        assert_eq!(q.energy, Some((4.0, f64::MAX)));
+        assert_eq!(q.stars, Some((3.0, 3.0)));
+        assert_eq!(q.mins, Some((5.0, 8.0)));
+        assert_eq!((q.tags.as_slice(), q.not_tags.as_slice()), (["peak".to_string()].as_slice(), ["vocal".to_string()].as_slice()));
+        assert_eq!(q.is, [(Is::Dup, true), (Is::Doubt, false)]);
+        assert_eq!(Query::parse("ton:12b+").keys, ["12B", "12A", "11B", "1B"], "la roue se referme");
+        assert_eq!(Query::parse("bpm:124").bpm, Some((123.5, 124.5)));
+        assert_eq!(Query::parse("bpm:>130 dur:<4").mins, Some((0.0, 4.0)));
+        assert_eq!(Query::parse("bpm:vite ton:13a").words, ["bpm:vite", "ton:13a"], "valeurs invalides : des mots");
+
+        let mut lib = vec![fake("Acid Peak", 126.0, "8A"), fake("Acid Vocal", 126.0, "8B"), fake("Lent", 62.0, "8A"), fake("Acid Loin", 140.0, "3B")];
+        lib[0].set_tags(vec!["peak".into()]);
+        lib[1].set_tags(vec!["peak".into(), "vocal".into()]);
+        lib[0].note = Note { stars: 4, energy: 5 };
+        lib[1].note = Note { stars: 2, energy: 2 };
+        lib.push(Entry { meta: None, ..fake("Pas analysé", 0.0, "1A") });
+        let names = |q: &str| search(&lib, &Filter::new(q, Sort::Name)).into_iter().map(|i| lib[i].name.as_str()).collect::<Vec<_>>();
+        assert_eq!(names("acid bpm:120-128"), ["Acid Peak", "Acid Vocal"]);
+        assert_eq!(names("ton:8a"), ["Acid Peak", "Lent"]);
+        assert_eq!(names("ton:8a+ bpm:100+"), ["Acid Peak", "Acid Vocal"]);
+        assert_eq!(names("#peak -#vocal"), ["Acid Peak"]);
+        assert_eq!(names("peak"), ["Acid Peak", "Acid Vocal"], "un tag se trouve aussi comme un mot");
+        assert_eq!(names("etoiles:3+"), ["Acid Peak"]);
+        assert_eq!(names("energie:1-3"), ["Acid Vocal"]);
+        assert_eq!(names("-acid"), ["Lent", "Pas analysé"]);
+        assert_eq!(names("est:nouveau"), ["Pas analysé"]);
+        assert_eq!(names("est:douteux"), ["Lent"], "62 bpm : sans doute la moitié");
+        assert_eq!(names("pas:nouveau pas:douteux est:tagué"), ["Acid Peak", "Acid Vocal"]);
+        assert_eq!(names("bpm:120-128 est:nouveau"), Vec::<&str>::new(), "un morceau pas analysé n'a pas de tempo");
+        // Retirer les tags les retire aussi de la recherche.
+        lib[1].set_tags(Vec::new());
+        assert!(search(&lib, &Filter::new("vocal #peak", Sort::Name)).is_empty());
+    }
+
+    #[test]
+    fn doublons_et_analyses_douteuses() {
+        assert_eq!(dup_key("01 - Daft Punk - Around The World (Original Mix)"), "daft punk around the world");
+        assert_eq!(dup_key("Daft Punk – Around the World (1)"), "daft punk around the world");
+        assert_eq!(dup_key("daft_punk-around_the_world - Copie"), "daft punk around the world");
+        assert_ne!(dup_key("Daft Punk - Around The World (Remix)"), dup_key("Daft Punk - Around The World"));
+        assert_eq!(dup_key("808 State - Pacific 202"), "808 state pacific 202", "un nombre de 3 chiffres n'est pas un numéro de piste");
+        let with = |name: &str, secs: Option<f64>| {
+            let mut e = fake(name, 124.0, "8A");
+            e.meta.as_mut().unwrap().secs = secs;
+            e
+        };
+        let lib = vec![
+            with("01 - Artiste - Titre (Original Mix)", Some(300.0)),
+            with("Artiste - Titre", Some(301.5)),
+            with("Artiste - Titre (1)", None),
+            with("Artiste - Titre", Some(420.0)), // même titre, 2 min de plus : une autre version
+            with("Autre - Chose", Some(300.0)),
+            with("Abc", Some(10.0)),
+            with("ABC", Some(10.0)), // titre trop court pour juger
+        ];
+        assert_eq!(duplicates(&lib), [vec![0, 1], vec![2, 3]], "à 3 s près ; la durée inconnue va avec le groupe voisin");
+        assert_eq!(search(&lib, &Filter::new("est:doublon", Sort::Name)), [0, 1, 2, 3]);
+        assert_eq!(search(&lib, &Filter::new("pas:doublon", Sort::Name)), [4, 5, 6]);
+        // Analyses douteuses.
+        let mut e = fake("x", 200.0, "8A");
+        assert!(doubt(&e).unwrap().contains("double"));
+        e.meta.as_mut().unwrap().manual = true;
+        assert_eq!(doubt(&e), None, "une grille corrigée à la main n'est plus mise en doute");
+        let mut e = fake("x", 124.0, "8A");
+        assert_eq!(doubt(&e), None);
+        e.meta.as_mut().unwrap().key = None;
+        e.meta.as_mut().unwrap().secs = Some(300.0);
+        assert_eq!(doubt(&e), Some("tonalité introuvable"));
+        e.meta = None;
+        assert_eq!(doubt(&e), None, "pas analysé : rien à mettre en doute");
+    }
+
+    #[test]
+    fn tags_et_listes_intelligentes_en_fichier() {
+        let tags = parse_tags("Peak  vocal peak\tC:/m/a.mp3\n\tC:/m/vide.mp3\nsans tabulation\nÉté_2024 #b-side\tC:/m/b.mp3\n");
+        assert_eq!(tags.len(), 2);
+        assert_eq!(tags[Path::new("C:/m/a.mp3")], ["peak", "vocal"], "triés, sans doublon, en minuscules");
+        assert_eq!(tags[Path::new("C:/m/b.mp3")], ["b-side", "ete_2024"]);
+        assert_eq!(parse_tags(&tags_text(&tags)), tags);
+        assert_eq!(clean_tag("#  "), None);
+        let smart = parse_smart("warmup\tbpm:118-124 energie:1-3\nvide\t\n\tsans nom\npeak\t#peak etoiles:4+\n");
+        assert_eq!(smart, [Smart { name: "warmup".into(), query: "bpm:118-124 energie:1-3".into() }, Smart { name: "peak".into(), query: "#peak etoiles:4+".into() }]);
+        assert_eq!(parse_smart(&smart_text(&smart)), smart);
     }
 
     #[test]

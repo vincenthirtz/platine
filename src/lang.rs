@@ -5,6 +5,9 @@
 //! kick  "bd*4"         gain 1.1   // piste de batterie
 //! bass  saw "c2(3,8)"  lpf 400 env 0.6 duck kick 0.8
 //!       res 0.7                   // une ligne indentée continue la piste
+//! let groove = "bd ~ [~ bd] ~"    // une variable : motif, nombre ou paramètres
+//! preset dub = lpf 400 res 0.6    // un réglage réutilisable
+//! kick2 $groove gain 0.9          // `$nom` partout, `preset nom` sur une piste
 //! ```
 
 use std::fmt;
@@ -259,6 +262,10 @@ pub enum MapAction {
     Brake(usize),
     /// Roll de N temps tant qu'on tient le bouton.
     Roll(usize, f32),
+    /// Beat repeat des N derniers temps tant qu'on tient le bouton.
+    Repeat(usize, f32),
+    /// Freeze tant qu'on tient le bouton.
+    Freeze(usize),
     /// Mode slip : marche / arrêt.
     Slip(usize),
     /// Key sync : s'accorde au morceau qui joue (encore : tonalité d'origine).
@@ -272,6 +279,8 @@ pub enum MapAction {
     Fx(usize, u8),
     /// Dosage de l'effet rythmique (potard).
     FxAmt(usize),
+    /// Potard sur une macro de console (`macro NOM …`).
+    Macro(String),
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -337,6 +346,8 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::EchoOut(d) => format!("echoout {}", l(*d)),
         MapAction::Brake(d) => format!("brake {}", l(*d)),
         MapAction::Roll(d, b) => format!("roll {} {}", l(*d), if *b < 1.0 { format!("1/{}", (1.0 / b).round()) } else { b.to_string() }),
+        MapAction::Repeat(d, b) => format!("repeat {} {}", l(*d), if *b < 1.0 { format!("1/{}", (1.0 / b).round()) } else { b.to_string() }),
+        MapAction::Freeze(d) => format!("freeze {}", l(*d)),
         MapAction::Slip(d) => format!("slip {}", l(*d)),
         MapAction::Pad(n) => format!("pad {n}"),
         MapAction::Sample(n, b) => format!("sample {n} {b}"),
@@ -344,6 +355,7 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::KeySync(d) => format!("keysync {}", l(*d)),
         MapAction::Fx(d, k) => format!("fx {} {}", l(*d), if *k == 1 { "gate" } else { "flanger" }),
         MapAction::FxAmt(d) => format!("fxamt {}", l(*d)),
+        MapAction::Macro(n) => format!("macro {n}"),
     };
     format!("map {src}{ch} {act}")
 }
@@ -532,7 +544,7 @@ pub fn name_hash(s: &str) -> u64 {
     h
 }
 
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 enum Tok {
     Word(String),
     Str { text: String, line: usize, col: usize },
@@ -568,6 +580,94 @@ fn tokenize(raw: &str, ln: usize, out: &mut Vec<Tok>) -> Result<(), LangError> {
     Ok(())
 }
 
+/// `let NOM = …` ou `preset NOM = …` : une définition (le `=` évite toute confusion avec une piste nommée `let`).
+fn definition(toks: &[Tok]) -> Option<(&'static str, &str)> {
+    let (Some(Tok::Word(k)), Some(Tok::Word(name)), Some(Tok::Word(eq))) = (toks.first(), toks.get(1), toks.get(2)) else { return None };
+    let kind = match k.to_lowercase().as_str() {
+        "let" => "let",
+        "preset" => "preset",
+        _ => return None,
+    };
+    (eq == "=").then_some((kind, name.as_str()))
+}
+
+/// Les variables s'emboîtent (`let b = "$a $a"`) : borne contre une explosion de taille.
+const MAX_EXPANSION: usize = 64 * 1024;
+
+fn var_name_ok(n: &str) -> bool {
+    n.chars().next().is_some_and(|c| c.is_alphabetic() || c == '_') && n.chars().all(|c| c.is_alphanumeric() || c == '_')
+}
+
+/// Remplace `$nom` (et `preset nom` sur une piste) par ce que `let`/`preset` a défini plus haut.
+fn expand(toks: Vec<Tok>, vars: &[(String, Vec<Tok>)], ln: usize) -> Result<Vec<Tok>, LangError> {
+    let find = |name: &str| -> Result<&Vec<Tok>, LangError> {
+        vars.iter().find(|(n, _)| n == name).map(|(_, v)| v).ok_or_else(|| LangError {
+            line: ln,
+            msg: format!("variable '{name}' inconnue (définis-la plus haut : let {name} = \"…\"){}", did_you_mean(name, vars.iter().map(|(n, _)| n.as_str()))),
+        })
+    };
+    // Dans un motif : un motif devient un groupe `[…]` (il garde la place d'un pas), des mots restent des mots.
+    let inline = |text: &str| -> Result<String, LangError> {
+        if !text.contains('$') {
+            return Ok(text.to_string());
+        }
+        let cs: Vec<char> = text.chars().collect();
+        let mut out = String::with_capacity(text.len());
+        let mut i = 0;
+        while i < cs.len() {
+            if cs[i] != '$' {
+                out.push(cs[i]);
+                i += 1;
+                continue;
+            }
+            let st = i + 1;
+            let mut e = st;
+            while e < cs.len() && (cs[e].is_alphanumeric() || cs[e] == '_') {
+                e += 1;
+            }
+            let name: String = cs[st..e].iter().collect();
+            if name.is_empty() {
+                return err(ln, "'$' seul dans un motif : écris $nom d'une variable définie par let");
+            }
+            let parts: Vec<String> = find(&name)?
+                .iter()
+                .map(|t| match t {
+                    Tok::Str { text, .. } => format!("[{text}]"),
+                    Tok::Angle(text) => format!("<{text}>"),
+                    Tok::Word(w) => w.clone(),
+                })
+                .collect();
+            out.push_str(&parts.join(" "));
+            if out.len() > MAX_EXPANSION {
+                return err(ln, format!("motif trop long une fois les variables remplacées (plus de {MAX_EXPANSION} caractères)"));
+            }
+            i = e;
+        }
+        Ok(out)
+    };
+    let mut out = Vec::with_capacity(toks.len());
+    let mut it = toks.into_iter().peekable();
+    let mut first = true;
+    while let Some(t) = it.next() {
+        match t {
+            Tok::Word(w) if w.starts_with('$') && w.len() > 1 => out.extend(find(&w[1..])?.iter().cloned()),
+            // `preset nom` après le nom de la piste (jamais en tête : une piste peut s'appeler preset).
+            Tok::Word(w) if !first && w.eq_ignore_ascii_case("preset") && matches!(it.peek(), Some(Tok::Word(_))) => {
+                let Some(Tok::Word(name)) = it.next() else { unreachable!() };
+                out.extend(find(&name)?.iter().cloned());
+            }
+            Tok::Str { text, line, col } => out.push(Tok::Str { text: inline(&text)?, line, col }),
+            Tok::Angle(text) => out.push(Tok::Angle(inline(&text)?)),
+            t => out.push(t),
+        }
+        first = false;
+        if out.len() > MAX_EXPANSION / 16 {
+            return err(ln, "ligne trop longue une fois les variables remplacées");
+        }
+    }
+    Ok(out)
+}
+
 /// Compile un set complet. Ne touche à rien en cas d'erreur : l'ancien set continue de jouer.
 pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     let mut stmts: Vec<(usize, Vec<Tok>)> = Vec::new();
@@ -601,8 +701,26 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     let mut scene_lines: Vec<usize> = Vec::new();
     let mut ducks: Vec<(usize, String, f32, usize)> = Vec::new();
     let mut map_lines: Vec<usize> = Vec::new();
+    // Variables et presets, dans l'ordre du fichier : une définition sert aux lignes qui suivent.
+    let mut vars: Vec<(String, Vec<Tok>)> = Vec::new();
 
     for (ln, toks) in stmts {
+        if let Some((kind, name)) = definition(&toks) {
+            if !var_name_ok(name) {
+                return err(ln, format!("{kind} : nom invalide '{name}' (lettres, chiffres et _)"));
+            }
+            if vars.iter().any(|(n, _)| n == name) {
+                return err(ln, format!("{kind} : '{name}' est défini deux fois"));
+            }
+            let name = name.to_string();
+            let value = expand(toks[3..].to_vec(), &vars, ln)?;
+            if value.is_empty() {
+                return err(ln, format!("{kind} {name} = … : valeur manquante (un motif entre guillemets, un nombre ou des paramètres)"));
+            }
+            vars.push((name, value));
+            continue;
+        }
+        let toks = expand(toks, &vars, ln)?;
         let first = match &toks[0] {
             Tok::Word(w) => w.to_lowercase(),
             _ => return err(ln, "une ligne commence par un nom de piste ou un réglage (bpm, swing…)"),
@@ -731,7 +849,7 @@ pub fn parse(src: &str, bank: Arc<SampleBank>) -> Result<Set, LangError> {
     Ok(set)
 }
 
-const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | cuemix | cuevol | fxamt D | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | loop D /2 | loop D x2 | jump D -16 | echo D | echoout D | brake D | roll D 1/4 | slip D | pad 1..8 | sample 1..8 [4] | keysync D | spinback D | fx D gate|flanger ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
+const MAP_HELP: &str = "map cc N [ch C] filter [D] | fader PISTE | eq [D] low|mid|high | bpm MIN MAX | xfade | cuemix | cuevol | fxamt D | macro NOM | vol D | pitch D 8 | jog D ; map note N [ch C] mute PISTE | solo PISTE | kill low|mid|high | tap | back | play [D] | nudge MS | scene NOM | cue a|b|c|d|PISTE|off | cuepoint D | sync D | keylock D | hot D 1..8 | loop D 4 | loop D /2 | loop D x2 | jump D -16 | echo D | echoout D | brake D | roll D 1/4 | repeat D 1/2 | freeze D | slip D | pad 1..8 | sample 1..8 [4] | keysync D | spinback D | fx D gate|flanger ; map bend [ch C] pitch D 8   (D = deck a, b, c ou d)";
 
 fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
     let mut i = 1;
@@ -881,7 +999,9 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
             }
         }
         (MidiSrc::Cc(_), "fxamt") => MapAction::FxAmt(deck(&mut i)?),
-        (MidiSrc::Note(_), "roll") => {
+        (MidiSrc::Cc(_), "macro") => MapAction::Macro(word_at(toks, &mut i, ln, "macro")?),
+        (MidiSrc::Note(_), "freeze") => MapAction::Freeze(deck(&mut i)?),
+        (MidiSrc::Note(_), w @ ("roll" | "repeat")) => {
             let d = deck(&mut i)?;
             let b = match toks.get(i) {
                 Some(Tok::Word(w)) if w.contains('/') => {
@@ -889,15 +1009,16 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
                     let (a, b) = w.split_once('/').unwrap_or(("1", "4"));
                     match (a.parse::<f32>(), b.parse::<f32>()) {
                         (Ok(a), Ok(b)) if b > 0.0 => a / b,
-                        _ => return err(ln, "map roll : taille en temps, ex. 1/4"),
+                        _ => return err(ln, format!("map {w} : taille en temps, ex. 1/4")),
                     }
                 }
-                _ => num_at(toks, &mut i, ln, "roll")?,
+                _ => num_at(toks, &mut i, ln, w)?,
             };
-            if !(1.0 / 32.0..=4.0).contains(&b) {
-                return err(ln, "map roll : de 1/32 à 4 temps");
+            let max = if w == "roll" { 4.0 } else { 8.0 };
+            if !(1.0 / 32.0..=max).contains(&b) {
+                return err(ln, format!("map {w} : de 1/32 à {max} temps"));
             }
-            MapAction::Roll(d, b)
+            if w == "roll" { MapAction::Roll(d, b) } else { MapAction::Repeat(d, b) }
         }
         (MidiSrc::Note(_), "jump") => {
             let d = deck(&mut i)?;
@@ -1177,6 +1298,11 @@ fn parse_track(name: &str, toks: &[Tok], ln: usize, bank: &SampleBank, warns: &m
         base = Node::Degrade(Box::new(base), degrade, 0xDE6);
     }
     let every = every.map(|(n, op)| (n, op.apply(base.clone())));
+    // Le motif est évalué sur le fil audio à chaque mesure : sa densité doit rester bornée.
+    let cost = every.as_ref().map_or(0.0, |(_, alt)| alt.cost()).max(base.cost());
+    if cost > pattern::MAX_COST {
+        return err(pline, format!("piste '{name}' : motif trop dense ({cost:.0} coups ou pas par mesure, au plus {:.0}) — réduis les `*N` imbriqués", pattern::MAX_COST));
+    }
     let hash = name_hash(&name);
     let track = Track { name, hash, kind, pattern: base, every, params, duck: None, muted: false, fader: 1.0, arp };
     if arp.is_some() && !matches!(kind, TrackKind::Synth(_)) {
@@ -1348,6 +1474,56 @@ mod tests {
     }
 
     #[test]
+    fn variables_et_presets() {
+        let s = p("let groove = \"bd ~ [~ bd] ~\"\nlet riff = \"c2 ~ eb2\"\nlet coupe = 800\npreset dub = lpf 400 res 0.6\nkick $groove\nbass saw \"g1 $riff\" lpf $coupe\nsub sine \"c1\" preset dub gain 0.8").unwrap();
+        assert_eq!(s.tracks.len(), 3);
+        let same = p("kick \"bd ~ [~ bd] ~\"").unwrap();
+        let ev = |s: &Set, t: usize| {
+            let mut v = Vec::new();
+            s.tracks[t].query(0, &mut v);
+            v.len()
+        };
+        assert_eq!(ev(&s, 0), ev(&same, 0), "$groove = le motif lui-même");
+        // Dans un motif, la variable garde la place d'un seul pas.
+        let two = p("bass saw \"g1 [c2 ~ eb2]\"").unwrap();
+        assert_eq!(ev(&s, 1), ev(&two, 0));
+        assert_eq!(s.tracks[1].params.lpf.at(0.0), 800.0);
+        assert_eq!(s.tracks[2].params.lpf.at(0.0), 400.0);
+        assert_eq!(s.tracks[2].params.res.at(0.0), 0.6);
+        assert_eq!(s.tracks[2].params.gain.at(0.0), 0.8);
+        // Une piste peut toujours s'appeler let ou preset.
+        assert!(p("let \"bd*4\"\npreset \"hh*8\"").is_ok());
+        // Erreurs claires.
+        let e = p("kick $grove").err().unwrap();
+        assert!(e.msg.contains("inconnue"), "{}", e.msg);
+        let e = p("let groove = \"bd\"\nkick $grove").err().unwrap();
+        assert!(e.msg.contains("groove"), "suggestion : {}", e.msg);
+        assert!(p("kick $a\nlet a = \"bd\"").is_err(), "définie avant usage");
+        assert!(p("let a = \"bd\"\nlet a = \"sd\"").is_err(), "deux fois");
+        assert!(p("let 9a = \"bd\"").is_err());
+        assert!(p("let a =").is_err());
+        // Emboîtement : borné.
+        let mut src = String::from("let a0 = \"bd bd\"\n");
+        for i in 1..40 {
+            src.push_str(&format!("let a{i} = \"$a{} $a{}\"\n", i - 1, i - 1));
+        }
+        assert!(p(&src).is_err());
+    }
+
+    #[test]
+    fn motif_trop_dense_refuse() {
+        let e = p("kick \"bd*1000000000\"").err().expect("refusé");
+        assert!(e.msg.contains("trop dense"), "{}", e.msg);
+        let e = p("hats \"[hh*64]*64\"").err().expect("refusé");
+        assert!(e.msg.contains("trop dense"), "{}", e.msg);
+        assert!(p("hats \"[hh*16]*4\"").is_ok());
+        assert!(p("hats \"hh*2048\"").is_ok());
+        assert!(p("kick \"bd*1024\" every 2 fast 4").is_err(), "la variante compte aussi");
+        assert!(p("kick \"bd*1024\" every 2 rev").is_ok());
+        assert!(p("kick \"bd\" fast 100000").is_err(), "fast de piste compris");
+    }
+
+    #[test]
     fn set_complet() {
         let s = p("bpm 128\nkick \"bd*4\" gain 1.1\nbass saw \"c2 ~ eb2\" lpf sin 200 2000 8\n  duck kick 0.8 // commentaire\n").unwrap();
         assert_eq!(s.bpm, 128.0);
@@ -1445,7 +1621,7 @@ mod tests {
         let s = p("kick \"bd\"\nmap cc 21 filter\nmap cc 22 fader kick\nmap note 36 kill low\nmap cc 7 bpm 100 140").unwrap();
         assert_eq!(s.maps.len(), 4);
         assert_eq!(s.maps[1], Mapping { src: MidiSrc::Cc(22), ch: None, action: MapAction::Fader("kick".into()) });
-        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b\nmap note 6 loop a /2\nmap note 7 loop b x2\nmap note 8 loop a 8\nmap note 9 echo b\nmap note 10 echoout a\nmap note 12 brake b\nmap note 13 roll a 1/8\nmap note 14 slip b\nmap note 15 pad 2\nmap note 16 fx a flanger\nmap cc 17 fxamt a\nmap note 18 spinback b\nmap note 19 sample 5\nmap note 20 sample 6 2\nmap note 21 keysync b").unwrap();
+        let d = p("map cc 19 ch 2 vol b\nmap note 11 ch 1 play a\nmap bend ch 1 pitch a 8\nmap cc 33 jog c\nmap note 2 hot d 3\nmap cc 4 eq b low\nmap note 5 keylock b\nmap note 6 loop a /2\nmap note 7 loop b x2\nmap note 8 loop a 8\nmap note 9 echo b\nmap note 10 echoout a\nmap note 12 brake b\nmap note 13 roll a 1/8\nmap note 14 slip b\nmap note 15 pad 2\nmap note 16 fx a flanger\nmap cc 17 fxamt a\nmap note 18 spinback b\nmap note 19 sample 5\nmap note 20 sample 6 2\nmap note 21 keysync b\nmap note 22 repeat a 1/2\nmap note 23 freeze b\nmap cc 24 macro montee").unwrap();
         assert_eq!(d.maps[0], Mapping { src: MidiSrc::Cc(19), ch: Some(2), action: MapAction::Vol(1) });
         assert_eq!(d.maps[1].action, MapAction::DeckPlay(0));
         assert_eq!(d.maps[2], Mapping { src: MidiSrc::Bend, ch: Some(1), action: MapAction::Pitch(0, 8.0) });
@@ -1466,6 +1642,9 @@ mod tests {
         assert_eq!(d.maps[19].action, MapAction::Sample(5, 4));
         assert_eq!(d.maps[20].action, MapAction::Sample(6, 2));
         assert_eq!(d.maps[21].action, MapAction::KeySync(1));
+        assert_eq!(d.maps[22].action, MapAction::Repeat(0, 0.5));
+        assert_eq!(d.maps[23].action, MapAction::Freeze(1));
+        assert_eq!(d.maps[24].action, MapAction::Macro("montee".into()));
         // Réécriture fidèle (pour `learn`).
         let again = p(&d.maps.iter().map(map_line).collect::<Vec<_>>().join("\n")).unwrap();
         assert_eq!(again.maps, d.maps);

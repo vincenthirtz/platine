@@ -146,7 +146,27 @@ impl<T: Copy> Node<T> {
     }
 }
 
+/// Travail maximal d'un motif par mesure (coups et pas parcourus) : au-delà, le motif est
+/// refusé à la lecture du fichier. Le moteur évalue les motifs sur le fil audio, à chaque
+/// mesure, dans des tampons préalloués : un motif sans limite (`~*1000000000`) le figerait.
+pub const MAX_COST: f64 = 2048.0;
+
 impl<T> Node<T> {
+    /// Borne haute du travail de `query` sur une mesure : feuilles et silences parcourus,
+    /// répétitions comprises (`[hh*16]*4` coûte 64).
+    pub fn cost(&self) -> f64 {
+        match self {
+            Node::Rest | Node::Leaf(_) => 1.0,
+            Node::Seq(steps) => steps.iter().map(|(n, _)| n.cost()).sum(),
+            Node::Stack(v) => v.iter().map(Node::cost).sum(),
+            Node::Alt(v) | Node::Choose(v, _) => v.iter().map(Node::cost).fold(0.0, f64::max),
+            Node::Fast(n, k) => n.cost() * *k as f64,
+            Node::Slow(n, _) | Node::Degrade(n, _, _) | Node::Rev(n) => n.cost(),
+            Node::Euclid(n, hits) => hits.len() as f64 + n.cost() * hits.iter().filter(|h| **h).count() as f64,
+            Node::Poly(v, k) => v.iter().map(Node::cost).fold(0.0, f64::max) * *k as f64,
+        }
+    }
+
     /// Transforme chaque feuille (ex. mot → son), en s'arrêtant à la première erreur.
     /// Comme `try_map`, mais une feuille peut devenir plusieurs valeurs jouées
     /// ensemble (un accord nommé, `c3'min7`).
