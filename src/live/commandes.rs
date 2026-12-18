@@ -112,6 +112,7 @@ Morceaux
   tag N|D mot… | tags      tags d'un morceau (n° de `find` ou deck ; `-mot` retire) ; `tags` les compte
   list smart NOM recherche…   liste intelligente : une recherche gardée, recalculée à chaque fois (`@NOM`, `list NOM`)
   biblio | doublons | douteux   état de la bibliothèque, titres en double, analyses à vérifier
+  tempo N x2 | tempo N /2 | tempo N 127.5   corrige le tempo d'un morceau de la liste sans le charger (N : n° de `find`)
   macro NOM filtre a 0..0.8, echo a 0..0.5   un geste, plusieurs réglages : `macro NOM 0.7` la règle (ou `map cc N macro NOM`) ; `macro` les liste, `macro NOM off`
   quantize on|off          cues et hot cues posés sur le temps le plus proche (actif)
   sync D [on|off]          calé sur le tempo et la phase du maître (ou joue au pitch)
@@ -174,6 +175,10 @@ Synchro
   link | link off          Ableton Link : Rekordbox, Traktor, Serato, Ableton… sur le même réseau
 Contrôleur
   learn | skip | learn stop   apprend ton contrôleur bouton par bouton (écrit controleur.map)
+  controleur               le fichier d'affectations en service et les profils gardés
+  controleur garde nom     garde les affectations en vigueur comme profil (repris aux prochains lancements)
+  controleur nom           met un profil en service
+  controleur exporte nom [dossier] | controleur importe fichier [nom]   donner un profil, en recevoir un
   midi monitor             affiche les messages MIDI reçus (pour écrire ses « map »)
 Divers
   solo bass | unsolo       n'écouter qu'une piste
@@ -575,6 +580,41 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
         ["skip" | "passer"] if c.learn.is_some() => c.learn_skip(),
         ["learn"] => c.learn_start(),
         ["learn", "stop"] => c.learn_finish(),
+        ["controleur" | "contrôleur" | "controleurs" | "contrôleurs" | "profil" | "profils"] => c.profiles_show(),
+        ["controleur" | "contrôleur" | "profil", "garde" | "garder" | "sauve" | "save", name @ ..] if !name.is_empty() => {
+            if let Err(e) = c.profile_save(&name.join(" ")) {
+                say(format!("  ✗ {e}"));
+            }
+        }
+        ["controleur" | "contrôleur" | "profil", "exporte" | "exporter" | "export", name, to @ ..] => {
+            let to = (!to.is_empty()).then(|| PathBuf::from(to.join(" ").trim_matches('"')));
+            if let Err(e) = c.profile_export(name, to.as_deref()) {
+                say(format!("  ✗ {e}"));
+            }
+        }
+        ["controleur" | "contrôleur" | "profil", "importe" | "importer" | "import", rest @ ..] if !rest.is_empty() => {
+            // Le chemin peut contenir des espaces : entre guillemets, le nom du profil vient après.
+            let line = rest.join(" ");
+            let (file, name) = match line.strip_prefix('"').and_then(|l| l.split_once('"')) {
+                Some((f, n)) => (f.to_string(), n.trim().to_string()),
+                None if Path::new(&line).exists() => (line.clone(), String::new()),
+                None => match line.rsplit_once(' ') {
+                    Some((f, n)) => (f.to_string(), n.to_string()),
+                    None => (line.clone(), String::new()),
+                },
+            };
+            if let Err(e) = c.profile_import(Path::new(&file), (!name.is_empty()).then_some(name.as_str())) {
+                say(format!("  ✗ {e}"));
+            }
+        }
+        ["controleur" | "contrôleur" | "profil", "charge" | "charger" | "load", name] | ["controleur" | "contrôleur" | "profil", name]
+            if !matches!(*name, "garde" | "garder" | "sauve" | "save" | "exporte" | "exporter" | "export" | "importe" | "importer" | "import" | "charge" | "charger" | "load") =>
+        {
+            if let Err(e) = c.profile_load(name) {
+                say(format!("  ✗ {e}"));
+            }
+        }
+        ["controleur" | "contrôleur" | "profil", ..] => say("  usage : controleur (liste) | controleur nom | controleur garde nom | controleur exporte nom [dossier] | controleur importe fichier [nom]"),
         ["music" | "musique"] => match &c.music_root {
             Some(r) => say(format!("  bibliothèque : {} morceau(x) dans {}{}", c.library.len(), r.display().to_string().trim_start_matches(r"\\?\"), if c.scanning { " (lecture en cours…)" } else { "" })),
             None => say("  pas de dossier de musique : `music <dossier>`"),
@@ -1184,6 +1224,13 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             Some(p) => c.tag_cmd(&p, words),
             None => say("  usage : tag N mot… | tag D mot…  (N : n° de `find` ; D : deck ; `-mot` retire) — ex. `tag 3 peak vocal`"),
         },
+        ["tempo", what, how] => match list_target(&c, &[what], shared) {
+            Some(p) => {
+                c.fix_tempo(&p, how);
+            }
+            None => say("  usage : tempo N x2 | tempo N /2 | tempo N 127.5  (N : n° de `find` ; ou la lettre d'un deck)"),
+        },
+        ["tempo", ..] => say("  usage : tempo N x2 | tempo N /2 | tempo N 127.5  (N : n° de `find` ; ou la lettre d'un deck)"),
         ["doublons" | "doublon"] => c.show_duplicates(),
         ["douteux"] => c.show_doubts(),
         ["biblio" | "bibliotheque" | "bibliothèque"] => c.show_library(),
@@ -1400,10 +1447,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 130] = [
+            const CMDS: [&str; 132] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "repeat", "freeze", "reverse", "stutter", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai", "montee", "varie", "morph", "style", "diag", "instant", "rappel", "macro", "tag", "tags", "doublons", "douteux", "biblio",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "repeat", "freeze", "reverse", "stutter", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai", "montee", "varie", "morph", "style", "diag", "instant", "rappel", "macro", "tag", "tags", "doublons", "douteux", "biblio", "controleur", "tempo",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),

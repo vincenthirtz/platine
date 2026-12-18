@@ -1,6 +1,6 @@
 # Platine — feuille de route technique
 
-Dernière mise à jour : 2026-12-18 (version 0.29.0).
+Dernière mise à jour : 2026-12-18 (version 0.30.0).
 
 Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
 
@@ -16,11 +16,11 @@ Au moment de l'audit (0.24.0) :
 - **Tests** : 227. La couverture est très inégale : `live.rs` en a 43 et `engine.rs` 30, mais `gui.rs` (6 100 lignes) n'en a que 2.
 - **Concentration** : deux fichiers font 44 % du code. `live.rs` (11 300 lignes) contient le contrôleur, les commandes, les transitions, le pilote, les sorties audio et la session ; `gui.rs` (6 100 lignes) contient toute l'interface.
 
-Aujourd'hui (après les trois incréments) :
+Aujourd'hui (version 0.30.0) :
 
-- **Taille** : 46 970 lignes de Rust en 62 fichiers, et 36 sets tout faits compilés dans le programme.
-- **Tests** : 284 (dont 56 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 6 pour la bibliothèque, 6 pour la fenêtre).
-- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 290 lignes. `gui.rs` (7 380 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
+- **Taille** : 49 230 lignes de Rust en 84 fichiers, et 36 sets tout faits compilés dans le programme.
+- **Tests** : 295 (dont 58 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 7 pour la bibliothèque, 7 pour la fenêtre, 5 pour les raccourcis).
+- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 340 lignes. `gui.rs` est découpé à son tour en 21 fichiers sous `src/gui/`, un par panneau ; le plus gros (`mod.rs` : l'état, l'instantané, la boucle d'affichage) fait 1 390 lignes.
 
 ### 1.2 Fils d'exécution
 
@@ -28,7 +28,7 @@ Aujourd'hui (après les trois incréments) :
 |---|---|---|
 | **Callback audio** (cpal) | `Engine::process` par bloc de 512, `mix` par échantillon, `new_cycle` à chaque mesure | `live/audio.rs` (`build`), `engine.rs`, `player.rs`, `voice.rs`, `dsp.rs` |
 | **Contrôle** | `Control` sous `Mutex` : commandes, `tick` (transitions, pilote, variations…), rechargement des sets | `live/` |
-| **Interface** | egui à environ 60 images/s, un instantané (`Snap`) de `Control` par image, actions différées (`Acts`) | `gui.rs` |
+| **Interface** | egui à environ 60 images/s, un instantané (`Snap`) de `Control` par image, actions différées (`Acts`) | `gui/` |
 | **Fils de fond** | décodage et analyse, stems (ONNX), rendus hors ligne, corbeille (`Garbage`), enregistreur, gardien des sorties audio, Link, MIDI, HTTP (demandes, page « en ce moment ») | divers |
 
 ### 1.3 Communication avec le moteur
@@ -75,9 +75,9 @@ Aujourd'hui (après les trois incréments) :
 |---|---|---|
 | U1 | Aucune information de diagnostic audio dans la fenêtre (fréquence, bloc, latence, CPU, décrochages, périphériques) : le CPU n'apparaît que dans le terminal et la commande `status` | **fait** (§4) |
 | U2 | Éditeur de code : pas de numéros de ligne, pas de recherche, pas de saut à l'erreur ; les modifications non enregistrées sont perdues sans prévenir à la fermeture | numéros, saut à l'erreur, recherche et confirmation **faits** (§4) |
-| U3 | Raccourcis codés en dur, non personnalisables ; l'aide F1 en oublie certains | à faire |
+| U3 | Raccourcis codés en dur, non personnalisables ; l'aide F1 en oublie certains | **fait** : une table (`raccourcis.rs`) lit le clavier et écrit l'aide ; `raccourcis.txt` change les touches, pose une commande sur une touche, se relit par F5. En passant : `Alt+1` … `Alt+5` ne marchaient pas depuis la 0.25.0. Vérifié par les tests de la table et l'aide vue à l'écran ; aucune touche pressée à la main |
 | U4 | Erreurs affichées seulement dans le journal (pas de bandeau ni de notification) | **fait** : bandeau temporaire (`alertes.rs`), erreurs regroupées et bornées ; vérifié à l'écran |
-| U5 | `Gui` a environ 100 champs ; dix fonctions dépassent 130 lignes (`pads` 262, `snapshot` 251, `track_deck` 225…) ; tailles en dur (46, 104, 168, 220…) | dette, à traiter par espace de travail |
+| U5 | `Gui` a environ 100 champs ; dix fonctions dépassent 130 lignes (`pads` 262, `snapshot` 251, `track_deck` 225…) ; tailles en dur (46, 104, 168, 220…) | en partie : `gui.rs` est découpé en un fichier par panneau (`src/gui/`), et la disposition de la fenêtre se règle et se garde. Restent le nombre de champs de `Gui` et les fonctions longues (`pads`, `snapshot`, `track_deck`), déplacées telles quelles |
 | U6 | Pas d'espaces de travail : une seule disposition fixe | **fait** (§4) : cinq espaces, éditeur ancrable |
 
 ### 2.3 Langage et live coding
@@ -97,7 +97,7 @@ Aujourd'hui (après les trois incréments) :
 | P2 | Le pilote touche la console sans demander (gain automatique, keylock, transposition, volume, crossfader) ; aucune notion de verrou | **fait** en partie (§4) |
 | P3 | Les décisions du pilote ne sont pas notées dans le script `.mix` (seulement dans son journal) | **fait** : lignes datées `// pilote : …`, ignorées par le rendu et la timeline (test `pilote_automatique`) |
 | P4 | Pas de simulation de la transition que le pilote a prévue (`essai` existe pour les transitions manuelles) | **fait** : `pilote essai` rend la transition prévue et la joue au casque, le morceau qui sort pris à sa mesure de sortie, celui qui entre à sa mesure d'entrée (test `pilote_essaie_sa_transition`). Le script est vérifié ; l'écoute au casque elle-même n'a pas été essayée |
-| B1 | Recherche par parcours linéaire à chaque frappe (le terminal la refait à chaque image) | en partie : le texte cherché est préparé une fois par morceau et la fenêtre met le résultat en cache 2 s ; pas d'index inversé (inutile en dessous de quelques dizaines de milliers de morceaux) |
+| B1 | Recherche par parcours linéaire à chaque frappe (le terminal la refait à chaque image) | en partie : le texte cherché (tags des fichiers compris) est préparé une fois par morceau et la fenêtre met le résultat en cache 2 s ; pas d'index inversé (inutile en dessous de quelques dizaines de milliers de morceaux) |
 | B2 | Ni doublons, ni morceaux mal analysés, ni étiquettes, ni listes dynamiques | **fait** (§4) |
 
 ### 2.5 Architecture et tests
@@ -170,11 +170,13 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 - [x] Fenêtre **Diagnostic audio** et CPU dans la barre du haut (U1)
 - [x] Éditeur : numéros de ligne, saut à l'erreur, recherche, confirmation avant de perdre des modifications (U2)
-- [ ] Raccourcis personnalisables (`raccourcis.txt`) et aide générée depuis la même table (U3)
+- [x] Raccourcis personnalisables (`raccourcis.txt`) et aide générée depuis la même table (U3) ; `platine raccourcis` les affiche. L'interface du terminal garde ses touches fixes
 - [x] Notifications d'erreur visibles : bandeau temporaire sous la barre du haut (U4). Dans la fenêtre seulement ; l'interface du terminal garde son journal
 - [x] Espaces de travail : PERFORMANCE DJ · LIVE CODING · HYBRIDE · PRÉPARATION · ANALYSE (Alt+1 … 5). Mêmes `Control` et `Snap`, dispositions différentes ; l'éditeur de code peut être flottant, ancré à droite ou au centre (U6)
 - [x] Sets tout faits posés sur un deck en un geste : bouton SETS de chaque deck, onglet SETS (glisser, double-clic, clic droit), `load b jungle`. Le catalogue (36 sets, par famille) est dans `catalogue.rs` ; un set posé est écrit à côté de ceux de l'utilisateur, sans jamais rien écraser (test `set_tout_fait_sur_un_deck`). Vérifié à l'écran sur une instance muette ; le glisser-déposer lui-même n'a pas pu être simulé
-- [ ] Découper `gui.rs` en un fichier par panneau (U5) ; dispositions enregistrables par l'utilisateur
+- [x] `gui.rs` découpé en un fichier par panneau (U5) : 21 fichiers sous `src/gui/`, même comportement, mêmes tests
+- [x] Dispositions enregistrables : « Personnaliser » dans la liste des espaces, `dispositions.txt`, `Alt+6` … `Alt+9` (test `dispositions_gardees`) ; vu à l'écran
+- [ ] Réduire l'état de `Gui` et les fonctions de plus de 130 lignes (U5, suite)
 
 ### Phase 4 — Live coding
 
@@ -182,8 +184,8 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] 25 sets tout faits de plus (36 en tout), chacun vérifié par `check` (aucune remarque) et par un rendu de chaque scène ; le test `sets_d_exemple_sans_erreur_ni_remarque` vérifie aussi que chaque scène ne nomme que des pistes qui existent et que chaque piste sert. Aucun n'a été écouté
 - [x] Plusieurs `every` par piste, avec décalage (`every 4 last`, `every 8+6`) ; `sometimes`, `ply`, `off`, vitesses à virgule (L2, L3, L4). Vérifié par `check` et un rendu de 16 mesures d'un set d'essai ; pas écouté
 - [x] Pistes verrouillées pendant `varie` et `morph` : `varie c verrou kick bass`, `varie c libre`, clic droit sur une piste dans la fenêtre. Une piste verrouillée reste celle du deck pendant tout le morphing, arrivée comprise
-- [ ] Différence visuelle entre le code qui joue et le code proposé (variations, morphing)
-- [ ] Aperçu des évènements à venir dans l'éditeur
+- [x] Différence visuelle entre le code qui joue et le code du fichier (variations, morphing) : en-tête, lignes teintées, vues CE QUI JOUE / FICHIER, gestes limités aux lignes du fichier (tests `variations_et_morphing_en_direct`, `lignes_qui_different`) ; vu à l'écran pour une variation, pas pour un morphing
+- [x] Aperçu des évènements à venir dans l'éditeur : les coups de chaque piste sur les 4 prochaines mesures, depuis le texte en cours de frappe ; lignes pas encore jouées marquées. Calculé par le fil de l'interface, rien ne passe par le fil audio
 
 ### Phase 5 — Performance
 
@@ -192,7 +194,8 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Gestes de deck : beat repeat, freeze, stutter (console, pads REPEAT, MIDI)
 - [x] Reverse instantané (censor) : `reverse a`, Alt+V tenu, pad REVERSE, `map note N reverse a`. Tenu, le morceau est lu à l'envers ; relâché, il reprend là où il en serait. Vérifié par un rendu de script (la lecture recule une seconde, puis retombe à 7 s) ; pas écouté
 - [x] Fondu d'instantané suivi par les curseurs affichés, et annulable seul : `rappel stop` (il s'arrête où il en est), `rappel annule` (retour au départ). Le moteur a des actions datées « de groupe » qu'on oublie sans toucher aux autres
-- [ ] Profils de contrôleur exportables, banques et pages
+- [x] Profils de contrôleur : gardés, mis en service, exportés, importés (`controleur …`), retenus d'un lancement à l'autre (test `profils_de_controleur`). Aucun contrôleur n'a été branché pour l'essayer
+- [ ] Banques et pages de contrôleur
 
 ### Phase 6 — DJing et automatisation
 
@@ -202,7 +205,8 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Décisions du pilote notées dans le script, à leur instant et avec leur raison (P3)
 - [x] Essai au casque de la transition prévue par le pilote : `pilote essai`, bouton 🎧 ESSAI de l'onglet PILOTE (P4)
 - [x] Bibliothèque : recherche à critères (`bpm:`, `ton:`, `energie:`, `etoiles:`, `dur:`, `#tag`, `est:`), tags, listes intelligentes, doublons, analyses douteuses, résumé `biblio` (B2)
-- [ ] Bibliothèque : tags lus dans les fichiers (ID3, Vorbis), correction d'analyse en un geste (×2, ÷2) depuis la liste, index inversé si la bibliothèque dépasse quelques dizaines de milliers de morceaux (B1)
+- [x] Bibliothèque : tags lus dans les fichiers (ID3, Vorbis) en arrière-plan, affichés, cherchés, comparés au tempo analysé ; correction ×2 / ÷2 depuis la liste (`tempo N x2`, clic droit). Tests `tags_lus_dans_les_fichiers`, `tags_des_fichiers`, `tags_des_fichiers_et_tempo_depuis_la_liste` ; lu sur de vrais MP3, pas sur des M4A ni des OGG
+- [ ] Index inversé si la bibliothèque dépasse quelques dizaines de milliers de morceaux (B1)
 
 ### Phase 7 — Validation (à chaque incrément)
 
@@ -212,4 +216,4 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 ## 4. Journal des incréments
 
-Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.29.0.
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.30.0.

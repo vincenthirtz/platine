@@ -246,8 +246,9 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
             c.load_input(d);
             c.center_for_input(d);
         }
-        // Contrôleur : fichier donné, sinon controleur.map à côté du set.
-        let map = opts.map.clone().or_else(|| path.parent().map(|p| p.join("controleur.map")).filter(|p| p.exists()));
+        // Contrôleur : fichier donné, sinon controleur.map à côté du set, sinon le dernier profil mis en service.
+        c.profiles_refresh();
+        let map = opts.map.clone().or_else(|| path.parent().map(|p| p.join("controleur.map")).filter(|p| p.exists())).or_else(|| c.profile_remembered());
         if let Some(m) = map {
             match c.load_map_file(&m) {
                 Ok(n) => say(format!("  contrôleur : {n} affectation(s) lues dans {}", m.display())),

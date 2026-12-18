@@ -291,6 +291,64 @@ impl Meta {
     }
 }
 
+/// Les tags du fichier (ID3 des MP3, commentaires Vorbis des FLAC et OGG, atomes des M4A) : seul
+/// l'en-tête est lu, rien n'est décodé. Vide si le fichier ne se lit pas ou n'en porte pas.
+pub fn read_tags(path: &Path) -> crate::library::FileTags {
+    use symphonia::core::meta::{RawValue, StandardTag};
+    let mut out = crate::library::FileTags::default();
+    let Ok(file) = std::fs::File::open(path) else { return out };
+    let mss = MediaSourceStream::new(Box::new(file), Default::default());
+    let mut hint = Hint::new();
+    if let Some(ext) = path.extension().and_then(|e| e.to_str()) {
+        hint.with_extension(ext);
+    }
+    let Ok(mut format) = symphonia::default::get_probe().probe(&hint, mss, FormatOptions::default(), MetadataOptions::default()) else { return out };
+    let clean = |s: &str| {
+        let t: String = s.chars().map(|c| if c.is_control() { ' ' } else { c }).collect();
+        let t = t.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    };
+    let mut md = format.metadata();
+    loop {
+        if let Some(rev) = md.current() {
+            for tag in rev.media.tags.iter().chain(rev.per_track.iter().flat_map(|t| t.metadata.tags.iter())) {
+                let raw = match &tag.raw.value {
+                    RawValue::String(s) => Some(s.to_string()),
+                    RawValue::StringList(l) => l.first().cloned(),
+                    RawValue::UnsignedInt(n) => Some(n.to_string()),
+                    RawValue::SignedInt(n) => Some(n.to_string()),
+                    RawValue::Float(x) => Some(x.to_string()),
+                    _ => None,
+                };
+                match &tag.std {
+                    Some(StandardTag::Artist(s)) => out.artist = out.artist.take().or_else(|| clean(s)),
+                    Some(StandardTag::TrackTitle(s)) => out.title = out.title.take().or_else(|| clean(s)),
+                    Some(StandardTag::Album(s)) => out.album = out.album.take().or_else(|| clean(s)),
+                    Some(StandardTag::Genre(s)) => out.genre = out.genre.take().or_else(|| clean(s)),
+                    Some(StandardTag::InitialKey(s)) => out.key = out.key.take().or_else(|| clean(s)),
+                    Some(StandardTag::Bpm(n)) => out.bpm = out.bpm.or(Some(*n as f64)),
+                    _ => {}
+                }
+                // Tempo à virgule (« 127.5 ») et tonalité : selon le format, seulement dans le tag brut.
+                let key = tag.raw.key.to_ascii_uppercase();
+                if let Some(v) = raw {
+                    if matches!(key.as_str(), "TBPM" | "BPM" | "TEMPO" | "TMPO") {
+                        out.bpm = out.bpm.or_else(|| v.trim().replace(',', ".").parse::<f64>().ok());
+                    } else if matches!(key.as_str(), "TKEY" | "KEY" | "INITIALKEY" | "INITIAL KEY") {
+                        out.key = out.key.take().or_else(|| clean(&v));
+                    }
+                }
+            }
+        }
+        if md.is_latest() {
+            break;
+        }
+        md.pop();
+    }
+    out.bpm = out.bpm.filter(|b| *b > 20.0 && *b < 400.0);
+    out
+}
+
 /// Dossier de données de Platine (analyses, réglages).
 pub fn data_dir() -> PathBuf {
     let base = std::env::var_os("LOCALAPPDATA")
@@ -303,6 +361,10 @@ pub fn data_dir() -> PathBuf {
 
 /// Dossier où Platine range ses analyses (rien n'est écrit à côté de ta musique).
 fn cache_dir() -> PathBuf {
+    // Pendant les tests, jamais le vrai dossier.
+    if cfg!(test) {
+        return std::env::temp_dir().join(format!("platine-test-pistes-{}", std::process::id()));
+    }
     data_dir().join("pistes")
 }
 
@@ -587,5 +649,86 @@ mod tests {
         assert!(bass[0] > 0.85 && treble[2] > 0.75, "{bass:?} {treble:?}");
         assert!(lv > 0.9 && hv < lv, "niveaux {lv} {hv}");
         assert!(w.span(-1.0, 0.0).is_none() && w.span(5.0, 6.0).is_none(), "hors du morceau");
+    }
+
+    /// Un WAV d'un quart de seconde, pour porter des tags.
+    fn tiny_wav(path: &Path) {
+        let spec = hound::WavSpec { channels: 2, sample_rate: 44_100, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let mut w = hound::WavWriter::create(path, spec).unwrap();
+        for i in 0..22_050 {
+            let v = ((i as f32 * 0.05).sin() * 8000.0) as i16;
+            w.write_sample(v).unwrap();
+        }
+        w.finalize().unwrap();
+    }
+
+    #[test]
+    fn tags_lus_dans_les_fichiers() {
+        let dir = std::env::temp_dir().join(format!("platine-tags-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        // Sans tag, ou sans fichier : rien, et pas d'erreur.
+        let plain = dir.join("nu.wav");
+        tiny_wav(&plain);
+        assert!(read_tags(&plain).is_empty());
+        assert!(read_tags(&dir.join("absent.mp3")).is_empty());
+
+        // ID3v2.3 (celui des MP3) en tête de fichier : texte Latin-1 et UTF-16, tempo à virgule.
+        let frame = |id: &str, body: Vec<u8>| {
+            let mut f = id.as_bytes().to_vec();
+            f.extend((body.len() as u32).to_be_bytes());
+            f.extend([0, 0]);
+            f.extend(body);
+            f
+        };
+        let latin = |t: &str| [vec![0u8], t.bytes().collect()].concat();
+        let utf16 = |t: &str| [vec![1u8, 0xff, 0xfe], t.encode_utf16().flat_map(u16::to_le_bytes).collect()].concat();
+        let frames = [frame("TPE1", latin("Surgeon")), frame("TIT2", utf16("Été indien")), frame("TALB", latin("Force + Form")), frame("TCON", latin("Techno")), frame("TBPM", latin("127.5")), frame("TKEY", latin("Am"))].concat();
+        let n = frames.len() as u32;
+        let mut id3 = b"ID3\x03\x00\x00".to_vec();
+        id3.extend([(n >> 21) as u8 & 0x7f, (n >> 14) as u8 & 0x7f, (n >> 7) as u8 & 0x7f, n as u8 & 0x7f]);
+        id3.extend(frames);
+        let tagged = dir.join("avec-id3.wav");
+        std::fs::write(&tagged, [id3, std::fs::read(&plain).unwrap()].concat()).unwrap();
+        let t = read_tags(&tagged);
+        assert_eq!((t.artist.as_deref(), t.title.as_deref(), t.album.as_deref(), t.genre.as_deref()), (Some("Surgeon"), Some("Été indien"), Some("Force + Form"), Some("Techno")));
+        assert_eq!((t.bpm, t.key.as_deref()), (Some(127.5), Some("Am")));
+        assert_eq!(t.label().as_deref(), Some("Surgeon — Été indien"));
+        assert!(decode(&tagged).is_ok(), "le fichier se lit toujours");
+
+        // FLAC : un bloc de commentaires Vorbis glissé après STREAMINFO.
+        let flac = dir.join("avec-vorbis.flac");
+        let mut out = crate::publier::FlacOut::create(&flac, 44_100).unwrap();
+        for i in 0..22_050 {
+            let v = ((i as f32 * 0.05).sin() * 8000.0) as i32;
+            out.push(v, v).unwrap();
+        }
+        out.finish().unwrap();
+        let data = std::fs::read(&flac).unwrap();
+        assert_eq!(&data[..4], b"fLaC");
+        let si_len = u32::from_be_bytes([0, data[5], data[6], data[7]]) as usize;
+        let mut body = Vec::new();
+        body.extend(7u32.to_le_bytes());
+        body.extend(b"platine");
+        let comments = ["ARTIST=Jeff Mills", "TITLE=The Bells", "GENRE=Techno", "BPM=140", "INITIALKEY=8A", "ALBUM=Kat Moda"];
+        body.extend((comments.len() as u32).to_le_bytes());
+        for c in comments {
+            body.extend((c.len() as u32).to_le_bytes());
+            body.extend(c.bytes());
+        }
+        let mut with = data[..4].to_vec();
+        with.push(data[4] & 0x7f);
+        with.extend(&data[5..8 + si_len]);
+        with.push(4 | (data[4] & 0x80));
+        with.extend(&(body.len() as u32).to_be_bytes()[1..]);
+        with.extend(body);
+        with.extend(&data[8 + si_len..]);
+        std::fs::write(&flac, with).unwrap();
+        let t = read_tags(&flac);
+        assert_eq!((t.artist.as_deref(), t.title.as_deref(), t.album.as_deref(), t.genre.as_deref()), (Some("Jeff Mills"), Some("The Bells"), Some("Kat Moda"), Some("Techno")));
+        assert_eq!((t.bpm, t.key.as_deref()), (Some(140.0), Some("8A")));
+        assert_eq!(t.describe(), "Jeff Mills · The Bells · Kat Moda · Techno · 140.0 bpm · tonalité 8A");
+        assert!(decode(&flac).is_ok(), "le fichier se lit toujours");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

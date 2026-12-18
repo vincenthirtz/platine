@@ -24,8 +24,81 @@ pub struct Entry {
     pub note: Note,
     /// Tags donnés à la main (« peak », « warmup », « vocal »…), en minuscules sans accents.
     pub tags: Vec<String>,
-    /// Texte de recherche : nom et dossier, en minuscules et sans accents.
+    /// Ce que disent les tags du fichier (artiste, titre, album, genre…), s'ils ont été lus.
+    pub file: Option<FileTags>,
+    /// Texte de recherche : nom, dossier et tags, en minuscules et sans accents.
     hay: String,
+}
+
+/// Les tags lus dans un fichier (ID3, Vorbis, MP4).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct FileTags {
+    pub artist: Option<String>,
+    pub title: Option<String>,
+    pub album: Option<String>,
+    pub genre: Option<String>,
+    /// Tempo et tonalité écrits dans le fichier (par un autre logiciel) : une indication, pas une analyse.
+    pub bpm: Option<f64>,
+    pub key: Option<String>,
+}
+
+impl FileTags {
+    pub fn is_empty(&self) -> bool {
+        *self == FileTags::default()
+    }
+
+    /// « Artiste — Titre » (ou le titre seul) ; rien si le fichier ne donne pas de titre.
+    pub fn label(&self) -> Option<String> {
+        let title = self.title.as_ref()?;
+        Some(match &self.artist {
+            Some(a) => format!("{a} — {title}"),
+            None => title.clone(),
+        })
+    }
+
+    /// Tout ce que le fichier dit, en une ligne (bulle d'aide).
+    pub fn describe(&self) -> String {
+        let mut v: Vec<String> = [&self.artist, &self.title, &self.album, &self.genre].into_iter().flatten().cloned().collect();
+        if let Some(b) = self.bpm {
+            v.push(format!("{b:.1} bpm"));
+        }
+        if let Some(k) = &self.key {
+            v.push(format!("tonalité {k}"));
+        }
+        v.join(" · ")
+    }
+
+    fn to_fields(&self) -> String {
+        let f = |o: &Option<String>| o.clone().unwrap_or_default();
+        format!("{}\t{}\t{}\t{}\t{}\t{}", f(&self.artist), f(&self.title), f(&self.album), f(&self.genre), self.bpm.map(|b| b.to_string()).unwrap_or_default(), f(&self.key))
+    }
+
+    fn from_fields(f: &[&str]) -> FileTags {
+        let s = |i: usize| f.get(i).map(|x| x.trim()).filter(|x| !x.is_empty()).map(str::to_string);
+        FileTags { artist: s(0), title: s(1), album: s(2), genre: s(3), bpm: s(4).and_then(|b| b.parse().ok()), key: s(5) }
+    }
+}
+
+/// Fichier où sont gardés les tags lus (un fichier n'est relu que si sa taille change).
+pub fn file_tags_file() -> PathBuf {
+    media::data_dir().join("fichiers.txt")
+}
+
+/// `chemin ⇥ taille ⇥ artiste ⇥ titre ⇥ album ⇥ genre ⇥ bpm ⇥ tonalité`, une ligne par fichier.
+pub fn parse_file_tags(t: &str) -> HashMap<PathBuf, (u64, FileTags)> {
+    t.lines()
+        .filter_map(|l| {
+            let f: Vec<&str> = l.split('\t').collect();
+            let size = f.get(1)?.parse().ok()?;
+            Some((PathBuf::from(f.first()?), (size, FileTags::from_fields(&f[2..]))))
+        })
+        .collect()
+}
+
+pub fn file_tags_text(tags: &HashMap<PathBuf, (u64, FileTags)>) -> String {
+    let mut lines: Vec<String> = tags.iter().map(|(p, (size, t))| format!("{}\t{size}\t{}\n", p.display(), t.to_fields())).collect();
+    lines.sort();
+    lines.concat()
 }
 
 impl Entry {
@@ -36,18 +109,31 @@ impl Entry {
         // L'ambiance et le style estimés se cherchent aussi (« find hypnotique », « find techno »).
         let vibe = meta.as_ref().map(|m| format!("{} {}", m.mood.as_deref().unwrap_or(""), m.style.as_deref().unwrap_or(""))).unwrap_or_default();
         let hay = fold(&format!("{folder} {name} {vibe}"));
-        Entry { path, name, folder, meta, note: Note::default(), tags: Vec::new(), hay }
+        Entry { path, name, folder, meta, note: Note::default(), tags: Vec::new(), file: None, hay }
     }
     /// Pose les tags (ils se cherchent aussi comme des mots).
     pub fn set_tags(&mut self, tags: Vec<String>) {
-        if let Some(i) = self.hay.find(" #") {
-            self.hay.truncate(i);
-        }
-        for t in &tags {
+        self.tags = tags;
+        self.rehay();
+    }
+    /// Pose ce que disent les tags du fichier : artiste, titre, album et genre se cherchent aussi.
+    pub fn set_file(&mut self, file: FileTags) {
+        self.file = (!file.is_empty()).then_some(file);
+        self.rehay();
+    }
+    /// Refait le texte de recherche : dossier, nom, ambiance et style, tags du fichier, puis les tags donnés (« #peak »).
+    fn rehay(&mut self) {
+        let vibe = self.meta.as_ref().map(|m| format!("{} {}", m.mood.as_deref().unwrap_or(""), m.style.as_deref().unwrap_or(""))).unwrap_or_default();
+        let file = self.file.as_ref().map(|f| [&f.artist, &f.title, &f.album, &f.genre].into_iter().flatten().cloned().collect::<Vec<_>>().join(" ")).unwrap_or_default();
+        self.hay = fold(&format!("{} {} {vibe} {file}", self.folder, self.name));
+        for t in &self.tags {
             self.hay.push_str(" #");
             self.hay.push_str(t);
         }
-        self.tags = tags;
+    }
+    /// Le nom à afficher : « Artiste — Titre » d'après les tags du fichier, sinon le nom du fichier.
+    pub fn label(&self) -> String {
+        self.file.as_ref().and_then(FileTags::label).unwrap_or_else(|| self.name.clone())
     }
     /// Durée en minutes, si elle est connue.
     pub fn mins(&self) -> Option<f64> {
@@ -404,6 +490,10 @@ pub fn doubt(e: &Entry) -> Option<&'static str> {
         Some("tempo très lent : peut-être la moitié du vrai")
     } else if m.bpm > 185.0 {
         Some("tempo très rapide : peut-être le double du vrai")
+    } else if e.file.as_ref().and_then(|f| f.bpm).is_some_and(|t| (m.bpm / t - 2.0).abs() < 0.06) {
+        Some("le double du tempo écrit dans le fichier")
+    } else if e.file.as_ref().and_then(|f| f.bpm).is_some_and(|t| (m.bpm / t - 0.5).abs() < 0.03) {
+        Some("la moitié du tempo écrit dans le fichier")
     } else if m.secs.is_some_and(|s| s > 60.0) && m.key.is_none() {
         Some("tonalité introuvable")
     } else if m.first_beat < 0.0 || m.first_beat > 30.0 {
@@ -685,7 +775,7 @@ mod tests {
     }
 
     fn fake(name: &str, bpm: f64, key: &str) -> Entry {
-        let mut e = Entry { path: PathBuf::from(format!("C:/m/{name}.mp3")), name: name.into(), folder: String::new(), meta: None, note: Note::default(), tags: Vec::new(), hay: fold(name) };
+        let mut e = Entry { path: PathBuf::from(format!("C:/m/{name}.mp3")), name: name.into(), folder: String::new(), meta: None, note: Note::default(), tags: Vec::new(), file: None, hay: fold(name) };
         e.meta = Some(media::Meta { bpm, key: Some(key.into()), ..Default::default() });
         e
     }
@@ -767,6 +857,53 @@ mod tests {
         assert_eq!(doubt(&e), Some("tonalité introuvable"));
         e.meta = None;
         assert_eq!(doubt(&e), None, "pas analysé : rien à mettre en doute");
+        // Le tempo écrit dans le fichier contredit l'analyse : au double ou à la moitié.
+        let mut e = fake("x", 87.0, "8A");
+        e.set_file(FileTags { bpm: Some(174.0), ..Default::default() });
+        assert_eq!(doubt(&e), Some("la moitié du tempo écrit dans le fichier"));
+        e.meta.as_mut().unwrap().bpm = 174.2;
+        assert_eq!(doubt(&e), None, "d'accord avec le fichier");
+        e.set_file(FileTags { bpm: Some(87.0), ..Default::default() });
+        assert_eq!(doubt(&e), Some("le double du tempo écrit dans le fichier"));
+        e.meta.as_mut().unwrap().manual = true;
+        assert_eq!(doubt(&e), None, "corrigé à la main : plus de doute");
+    }
+
+    #[test]
+    fn tags_des_fichiers() {
+        let t = FileTags { artist: Some("Jeff Mills".into()), title: Some("The Bells".into()), album: None, genre: Some("Techno".into()), bpm: Some(140.5), key: Some("8A".into()) };
+        // Gardés dans un fichier texte, relus tels quels.
+        let mut map = HashMap::new();
+        map.insert(PathBuf::from("C:/m/a b.mp3"), (1234u64, t.clone()));
+        map.insert(PathBuf::from("C:/m/vide.mp3"), (5, FileTags::default()));
+        let text = file_tags_text(&map);
+        assert_eq!(text.lines().count(), 2);
+        assert_eq!(parse_file_tags(&text), map);
+        assert!(parse_file_tags("n'importe quoi\n\n").is_empty());
+        // Le nom affiché : « artiste — titre », le titre seul, sinon le nom du fichier.
+        assert_eq!(t.label().as_deref(), Some("Jeff Mills — The Bells"));
+        assert_eq!(FileTags { title: Some("Sans artiste".into()), ..Default::default() }.label().as_deref(), Some("Sans artiste"));
+        assert_eq!(FileTags { artist: Some("Sans titre".into()), ..Default::default() }.label(), None);
+        assert!(FileTags::default().is_empty() && !t.is_empty());
+        let mut e = fake("01 - piste", 140.0, "8A");
+        assert_eq!(e.label(), "01 - piste");
+        e.set_tags(vec!["peak".into()]);
+        e.set_file(t.clone());
+        assert_eq!(e.label(), "Jeff Mills — The Bells");
+        // L'artiste, le titre et le genre se cherchent ; les tags donnés à la main restent.
+        let mut lib = vec![e, fake("autre", 126.0, "8A")];
+        let names = |lib: &[Entry], q: &str| search(lib, &Filter::new(q, Sort::Name)).into_iter().map(|i| lib[i].name.clone()).collect::<Vec<_>>();
+        assert_eq!(names(&lib, "jeff"), ["01 - piste"]);
+        assert_eq!(names(&lib, "techno bells"), ["01 - piste"]);
+        assert_eq!(names(&lib, "#peak"), ["01 - piste"]);
+        assert_eq!(names(&lib, "piste"), ["01 - piste"]);
+        assert_eq!(names(&lib, "-mills"), ["autre"]);
+        // Un fichier relu sans tag : le nom du fichier revient, l'artiste ne se trouve plus.
+        lib[0].set_file(FileTags::default());
+        assert_eq!(lib[0].file, None);
+        assert_eq!(lib[0].label(), "01 - piste");
+        assert!(names(&lib, "jeff").is_empty());
+        assert_eq!(names(&lib, "#peak"), ["01 - piste"]);
     }
 
     #[test]

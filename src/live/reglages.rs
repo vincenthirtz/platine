@@ -256,6 +256,159 @@ impl Control {
         Ok(self.ctl_maps.len())
     }
 
+    // ─── Profils de contrôleur ──────────────────────────────────────────────
+
+    /// Nom de profil : lettres, chiffres, tiret, souligné (un espace devient un tiret).
+    fn profile_name(name: &str) -> Result<String, String> {
+        let n: String = name.trim().chars().map(|c| if c.is_whitespace() { '-' } else { c }).collect();
+        if n.is_empty() || n.starts_with('.') || !n.chars().all(|c| c.is_alphanumeric() || c == '-' || c == '_') {
+            return Err(format!("nom de profil « {name} » : des lettres, des chiffres, - ou _"));
+        }
+        Ok(n)
+    }
+
+    fn profile_path(&self, name: &str) -> PathBuf {
+        self.profiles_dir.join(format!("{name}.map"))
+    }
+
+    /// Relit la liste des profils gardés.
+    pub fn profiles_refresh(&mut self) {
+        let mut names: Vec<String> = std::fs::read_dir(&self.profiles_dir)
+            .map(|d| d.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "map")).filter_map(|p| p.file_stem().map(|s| s.to_string_lossy().into_owned())).collect())
+            .unwrap_or_default();
+        names.sort_by_key(|n| n.to_lowercase());
+        self.profiles = names;
+    }
+
+    /// Le profil en service, si le fichier d'affectations en est un.
+    pub fn profile_active(&self) -> Option<String> {
+        let p = self.map_path.as_ref()?;
+        (p.parent() == Some(self.profiles_dir.as_path())).then(|| p.file_stem().map(|s| s.to_string_lossy().into_owned())).flatten()
+    }
+
+    /// Le dernier profil mis en service (repris au lancement quand aucun fichier n'est donné).
+    pub fn profile_remembered(&self) -> Option<PathBuf> {
+        let name = std::fs::read_to_string(self.profiles_dir.join("actif.txt")).ok()?;
+        Some(self.profile_path(name.trim())).filter(|p| p.exists())
+    }
+
+    fn profile_remember(&self, name: &str) {
+        let _ = std::fs::write(self.profiles_dir.join("actif.txt"), name);
+    }
+
+    /// `controleur` : le fichier en service et les profils gardés.
+    pub fn profiles_show(&mut self) {
+        self.profiles_refresh();
+        match (&self.map_path, self.profile_active()) {
+            (_, Some(n)) => say(format!("  contrôleur : profil « {n} », {} affectation(s)", self.ctl_maps.len())),
+            (Some(p), None) => say(format!("  contrôleur : {} ({} affectation(s)) — `controleur garde nom` en fait un profil", p.display(), self.ctl_maps.len())),
+            (None, None) => say("  contrôleur : pas de fichier d'affectations — `learn` l'apprend, `controleur nom` charge un profil"),
+        }
+        if self.profiles.is_empty() {
+            say(format!("  aucun profil gardé dans {}", self.profiles_dir.display()));
+        } else {
+            say(format!("  profils : {} — `controleur nom` le charge, `controleur exporte nom [dossier]` le sort en fichier", self.profiles.join(" · ")));
+        }
+    }
+
+    /// `controleur garde nom` : les affectations en vigueur (fichier de contrôleur et `map` des sets
+    /// chargés) deviennent un profil, repris tout seul aux prochains lancements. Celles qui visent une
+    /// piste ou une scène d'un set (`fader kick`, `scene drop`) n'ont de sens que dans ce set : elles y restent.
+    pub fn profile_save(&mut self, name: &str) -> Result<PathBuf, String> {
+        use lang::MapAction as A;
+        let name = Self::profile_name(name)?;
+        let (mut all, mut left): (Vec<lang::Mapping>, usize) = (Vec::new(), 0);
+        for m in self.ctl_maps.iter().chain(self.decks.iter().flatten().flat_map(|d| d.maps.iter())) {
+            let of_set = match &m.action {
+                A::Fader(_) | A::Mute(_) | A::Solo(_) => true,
+                A::Scene(s) => s != "all",
+                _ => false,
+            };
+            if of_set {
+                left += 1;
+            } else if !all.contains(m) {
+                all.push(m.clone());
+            }
+        }
+        if all.is_empty() {
+            return Err(if left > 0 {
+                format!("rien à garder : les {left} affectation(s) en vigueur visent des pistes ou des scènes du set, elles restent dans le set")
+            } else {
+                "aucune affectation à garder : `learn` apprend le contrôleur, ou écris des lignes `map` dans le set".into()
+            });
+        }
+        let mut text = format!("// Profil de contrôleur « {name} » — Platine {}. {} affectation(s), modifiables à la main.\n", env!("CARGO_PKG_VERSION"), all.len());
+        text.push_str("// Chargé par `controleur ");
+        text.push_str(&name);
+        text.push_str("`, ou donné avec --map. `controleur importe fichier` l'installe sur une autre machine.\n");
+        for m in &all {
+            text.push_str(&lang::map_line(m));
+            text.push('\n');
+        }
+        let path = self.profile_path(&name);
+        std::fs::create_dir_all(&self.profiles_dir).and_then(|_| std::fs::write(&path, text)).map_err(|e| format!("{} : {e}", path.display()))?;
+        self.ctl_maps = all;
+        self.map_path = Some(path.clone());
+        self.profile_remember(&name);
+        self.profiles_refresh();
+        self.rebuild();
+        let kept = if left > 0 { format!(" ({left} liée(s) aux pistes ou aux scènes du set restent dans le set)") } else { String::new() };
+        say(format!("  ✓ profil « {name} » gardé : {} affectation(s){kept} — repris tout seul au prochain lancement", self.ctl_maps.len()));
+        Ok(path)
+    }
+
+    /// `controleur nom` : met un profil gardé en service (à la place du fichier d'affectations).
+    pub fn profile_load(&mut self, name: &str) -> Result<usize, String> {
+        let name = Self::profile_name(name)?;
+        let path = self.profile_path(&name);
+        if !path.exists() {
+            self.profiles_refresh();
+            let known = if self.profiles.is_empty() { "aucun profil gardé".to_string() } else { format!("profils : {}", self.profiles.join(" · ")) };
+            let hint = lang::suggest(&name, self.profiles.iter().map(String::as_str)).map(|s| format!(" — tu voulais dire « {s} » ?")).unwrap_or_default();
+            return Err(format!("pas de profil « {name} »{hint} ({known})"));
+        }
+        let n = self.load_map_file(&path)?;
+        self.profile_remember(&name);
+        say(format!("  ✓ contrôleur : profil « {name} », {n} affectation(s)"));
+        Ok(n)
+    }
+
+    /// `controleur exporte nom [dossier ou fichier]` : copie le profil là où on peut le donner.
+    pub fn profile_export(&mut self, name: &str, to: Option<&Path>) -> Result<PathBuf, String> {
+        let name = Self::profile_name(name)?;
+        let from = self.profile_path(&name);
+        if !from.exists() {
+            return Err(format!("pas de profil « {name} » — `controleur garde {name}` d'abord"));
+        }
+        let dir = || self.decks[0].as_ref().and_then(|d| d.path.parent().map(Path::to_path_buf)).unwrap_or_else(|| PathBuf::from("."));
+        let dest = match to {
+            Some(p) if p.is_dir() => p.join(format!("{name}.map")),
+            Some(p) => p.to_path_buf(),
+            None => dir().join(format!("{name}.map")),
+        };
+        if dest == from {
+            return Err("c'est déjà le fichier du profil : donne un autre dossier".into());
+        }
+        std::fs::copy(&from, &dest).map_err(|e| format!("{} : {e}", dest.display()))?;
+        say(format!("  ✓ profil « {name} » exporté : {}", dest.display().to_string().trim_start_matches(r"\\?\")));
+        Ok(dest)
+    }
+
+    /// `controleur importe fichier [nom]` : vérifie le fichier, le range dans les profils et le met en service.
+    pub fn profile_import(&mut self, file: &Path, name: Option<&str>) -> Result<usize, String> {
+        let src = std::fs::read_to_string(file).map_err(|e| format!("{} : {e}", file.display()))?;
+        let set = lang::parse(&src, Arc::new(SampleBank::default())).map_err(|e| format!("{} : {e}", file.display()))?;
+        if set.maps.is_empty() {
+            return Err(format!("{} : aucune ligne `map` dedans", file.display()));
+        }
+        let stem = file.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = Self::profile_name(name.unwrap_or(&stem))?;
+        let path = self.profile_path(&name);
+        std::fs::create_dir_all(&self.profiles_dir).and_then(|_| std::fs::write(&path, &src)).map_err(|e| format!("{} : {e}", path.display()))?;
+        self.profiles_refresh();
+        self.profile_load(&name)
+    }
+
     /// Ajoute le fichier à la surveillance (et son dossier, s'il est nouveau).
     pub(crate) fn watch(&mut self, path: &Path) {
         let dir = path.parent().unwrap_or(Path::new(".")).to_path_buf();

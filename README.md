@@ -116,7 +116,7 @@ En haut du séquenceur, tu choisis où vont tes modifications :
 
 Le bouton **✱ VARIE** fait varier le set tout seul (voir [Variations génératives](#variations-génératives)), et **⌨ VIRTUEL** ouvre le [clavier virtuel](#clavier-virtuel).
 
-Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
+Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète, et chaque touche se change : voir [Raccourcis à ta main](#raccourcis-à-ta-main).
 
 **⚙ Réglages** : dossier de musique, **sorties audio** (salle et casque, changées en direct sans couper la musique, et retenues), casque (dosage, volume, split), gain et cues automatiques, quantize, automix, longueur des transitions MIX et des sauts, formes d'onde, apprentissage du contrôleur, moniteur MIDI, Ableton Link, page « en ce moment ».
 
@@ -135,6 +135,28 @@ La liste en haut à gauche (ou `Alt+1` … `Alt+5`) range la même Platine pour 
 | ANALYSE (`Alt+5`) | la [timeline du mix](#timeline-du-mix) en grand, le [diagnostic audio](#diagnostic-audio) ouvert |
 
 L'espace choisi est retenu d'une fois sur l'autre. Dans PRÉPARATION et ANALYSE, la hauteur de la bibliothèque se règle à la souris, comme ailleurs.
+
+**Tes dispositions.** « ✎ Personnaliser… », en bas de la même liste, ouvre une petite fenêtre qui règle ce que montre Platine : formes d'onde ou non, decks ou non, bibliothèque cachée, normale ou en grand, éditeur flottant, ancré à droite ou à la place des decks, hauteur de la console de commandes. Donne un nom et clique **GARDER** : la disposition (avec l'onglet du bas ouvert à ce moment-là) s'ajoute à la liste, sous les cinq espaces. `Alt+6` … `Alt+9` appellent les quatre premières. REVENIR retrouve l'espace de travail, ✕ supprime une disposition. Douze au plus ; elles sont dans `%LOCALAPPDATA%\platine\dispositions.txt`, une ligne chacune (`soirée = ondes:oui decks:oui biblio:grande editeur:droite console:160 onglet:timeline`), et la dernière en service revient au lancement. Un espace réglé à la main sans être gardé porte une étoile (`HYBRIDE *`).
+
+### Raccourcis à ta main
+
+Les touches de la fenêtre viennent d'une seule table : c'est elle qui lit le clavier et c'est elle qui écrit l'aide (**F1**), donc l'aide dit toujours ce que les touches font vraiment. Pour en changer, clique « ✏ raccourcis.txt » dans l'aide : Platine crée `%LOCALAPPDATA%\platine\raccourcis.txt`, où chaque action est déjà écrite en commentaire avec sa touche d'origine.
+
+```
+lecture = Espace, Ctrl+P        # deux touches pour la même action
+tap = aucun                     # plus de raccourci pour TAP
+hot* = *, Maj+F*                # une famille : « * » vaut le numéro (1 … 8)
+hot3 = Q                        # un seul membre de la famille
+> mix {deck} 16 = Ctrl+J        # une commande de la console sur une touche ; {deck} : le deck actif
+```
+
+- Une touche prise par une ligne est retirée à l'action qui l'avait : pas de touche qui ferait deux choses.
+- Les touches s'écrivent en français (`Espace`, `Échap`, `Entrée`, `PgPréc`, `←`…), avec `Ctrl`, `Alt`, `Maj` devant. `Ctrl+Alt` est refusé : c'est AltGr.
+- **F5** (ou « ⟳ Relire » dans l'aide) relit le fichier sans relancer. Une ligne mal écrite est signalée en rouge dans l'aide et dans le journal, et le reste du fichier s'applique.
+- Pendant qu'on tape dans un champ, seuls marchent Alt+touche, F1 … F12, Ctrl+chiffre, PgPréc et PgSuiv.
+- `platine raccourcis` affiche les touches en vigueur dans le terminal, et ce qui cloche dans le fichier.
+
+L'interface du terminal (`--tui`) garde ses touches fixes.
 
 ### Interface du terminal (`--tui`)
 
@@ -217,6 +239,10 @@ Sous les pistes d'un deck `.dj`, la vue **◉ DIRECT** (allumée d'office, le bo
 | molette ailleurs | fait défiler les lignes |
 
 Chaque geste réécrit le fichier, qui part comme une nouvelle version à la prochaine mesure (ou au `quant` du set) : `back` le défait, et ton éditeur ou VS Code le recharge. La molette n'écrit qu'une fois qu'on s'arrête de tourner, pour ne pas créer une version par cran. Si le fichier a changé entre-temps (sauvegardé ailleurs), rien n'est écrasé : la vue se met à jour, et il suffit de recommencer.
+
+**Ce qui joue, et ce qui est écrit.** Pendant une [variation](#variations-génératives) ou un [morphing](#morphing-entre-deux-sets), le deck joue un code qui n'est pas celui du fichier. La vue le dit : l'en-tête annonce « ✱ variation 5 — pas dans le fichier » (ou « morphing vers D · 40 % »), et les lignes qui diffèrent du fichier sont teintées en violet. Deux pastilles choisissent ce qu'on regarde : **✱ CE QUI JOUE** ou **FICHIER** (les lignes que la variation remplace y sont cerclées de violet). Les gestes à la souris n'agissent que sur les lignes identiques au fichier, puisque c'est le fichier qu'ils réécrivent ; sur les autres, le curseur le signale. Sur l'[écran public](#écran-public), les mêmes lignes sont teintées.
+
+**Dans l'éditeur (✎ CODE)**, la marge de droite montre ce qui va sonner : pour chaque piste, ses coups sur les **4 prochaines mesures**, calculés depuis le texte que tu es en train de taper (pastille **APERÇU** pour la cacher). Une ligne que le deck ne joue pas encore (tapée mais pas enregistrée, ou différente de la variation en cours) porte un trait violet, son aperçu est violet aussi, et l'en-tête les compte : « ▮ 2 lignes pas encore jouées ». L'aperçu ne s'affiche que si le texte se lit sans erreur.
 
 ### Scènes
 
@@ -342,6 +368,16 @@ Chaque ligne montre le tempo, la tonalité, la durée et le nom :
 - **nom** en orange s'il est déjà sur un deck ; grisé avec `✓` s'il est déjà passé ce soir.
 
 En console : `find acid` liste les 20 premiers résultats numérotés, puis `load b 3` charge le numéro 3. `music D:\Autre` change de dossier.
+
+**Tags des fichiers.** Platine lit l'artiste, le titre, l'album, le genre, le tempo et la tonalité écrits dans tes fichiers (ID3 des MP3 et des WAV, commentaires Vorbis des FLAC), en arrière-plan après le parcours du dossier ; le résultat est gardé dans `%LOCALAPPDATA%\platine\fichiers.txt` et un fichier n'est relu que si sa taille change. Ce que ça change :
+- la liste affiche « Artiste — Titre » au lieu du nom de fichier (le nom et les autres tags au survol ; ⚙ Réglages › Bibliothèque pour revenir aux noms de fichiers) ;
+- la recherche et `find` trouvent aussi l'artiste, l'album et le genre ;
+- un tempo analysé qui vaut le double ou la moitié de celui écrit dans le fichier range le morceau parmi les analyses douteuses (`douteux`, `est:douteux`) ;
+- `platine tags morceau.mp3 autre.flac` affiche les tags lus, sans lancer Platine.
+
+Platine ne modifie jamais tes fichiers : les tags sont lus, pas écrits.
+
+**Tempo ×2 / ÷2 depuis la liste.** Une analyse tombée sur le double ou la moitié se corrige sans charger le morceau : clic droit sur la ligne › « Tempo ×2 » ou « Tempo ÷2 » (le menu montre l'ancien et le nouveau tempo), ou en console `tempo 3 x2`, `tempo 3 /2`, `tempo 3 127.5` (le n° de `find`, ou la lettre d'un deck). La correction est gardée comme une grille réglée à la main : une nouvelle analyse ne la défait pas. Si le morceau est sur un deck, sa grille change tout de suite.
 
 **Recherche à critères** : dans `find` comme dans la barre de recherche de la fenêtre, des critères s'ajoutent aux mots.
 
@@ -1029,6 +1065,18 @@ map bend ch 1 pitch a 8         // fader de pitch 14 bits, ±8 % (une plage nég
 map cc 33 ch 1 jog a            // jog : pousse / retient en lecture, avance à l'arrêt
 ```
 
+**Profils de contrôleur.** Un profil, c'est tes affectations sous un nom, indépendantes du set :
+
+| | |
+|---|---|
+| `controleur` | le fichier d'affectations en service et les profils gardés |
+| `controleur garde ddj400` | garde les affectations en vigueur comme profil « ddj400 » |
+| `controleur ddj400` | met le profil en service, tout de suite |
+| `controleur exporte ddj400 [dossier]` | écrit `ddj400.map` (à côté du set du deck A, ou dans le dossier donné) : un fichier à donner |
+| `controleur importe "D:\reçu\xone.map" [nom]` | reçoit un profil ; le fichier est vérifié avant d'être gardé |
+
+Le profil en service est retenu et repris au lancement suivant. L'ordre de choix reste : `--map`, sinon `controleur.map` à côté du set, sinon le profil retenu. Dans la fenêtre : ⚙ Réglages, à côté de l'apprentissage du contrôleur, une pastille par profil. Les affectations liées aux pistes ou aux scènes d'un set (`fader kick`, `mute`, `solo`, `scene drop`) restent dans le set : elles n'auraient pas de sens ailleurs, et le message de `garde` dit combien il en a laissé. Une affectation présente à la fois dans le set et dans le profil ne se déclenche qu'une fois. Les profils sont des fichiers `.map` dans `%LOCALAPPDATA%\platine\controleurs\`.
+
 **LED** : Platine allume les boutons de ton contrôleur selon son état, sur la sortie MIDI du même nom que `--midi-ctl` (sinon, `--midi-led <port>`) :
 
 | Bouton | LED |
@@ -1557,9 +1605,17 @@ src/
     pilote.rs       pilote automatique, règles, plan de soirée
     remix.rs · jeu.rs · pads.rs · reglages.rs · generatif.rs · diffusion.rs · file.rs · diag.rs   remix et stems, clavier et harmonie, pads et effets, réglages et MIDI, variations et montée, enregistrement et diffusion, file d'attente, diagnostic
     tests.rs        les tests du contrôleur
-  gui.rs      fenêtre graphique (egui) : espaces de travail, decks, platines, pads, table de mixage, formes d'onde, bibliothèque, éditeur de code (flottant ou ancré), ligne de commande
+  gui/        la fenêtre graphique (egui), un fichier par panneau :
+    mod.rs          l'état (`Gui`), l'instantané de la console pris à chaque image (`Snap`), les actions différées, la boucle d'affichage, les préférences
+    barre.rs · ondes.rs · decks.rs · pads.rs · mixeur.rs   barre du haut, formes d'onde, decks (morceau, set, entrée, plateau, tempo), pads, table de mixage
+    code.rs · editeur.rs · sets.rs   code en direct et fenêtre des pas, éditeur de code (recherche, coloration, aperçu des mesures à venir), sets tout faits
+    bibliotheque.rs · pilote.rs · courbes.rs · services.rs · sampler.rs   morceaux, préparation et file ; pilote et plan ; timeline ; Spotify, achats et demandes ; sampler et effets
+    dispositions.rs · touches.rs · fenetres.rs   espaces de travail et dispositions gardées ; clavier et aide ; bandeau d'erreur, diagnostic, réglages
+    ecran.rs · console.rs · piano.rs · widgets.rs   écran public, ligne de commande, clavier virtuel, petits contrôles dessinés
+    tests.rs        les tests de la fenêtre
+  raccourcis.rs  la table des raccourcis de la fenêtre : touches d'origine, `raccourcis.txt`, aide générée (`platine raccourcis`)
   tui.rs      interface du terminal (ratatui, `--tui`), bibliothèque, raccourcis du deck actif
-  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents et à critères, tris, suggestions (tempo + Camelot), listes m3u8 et listes intelligentes, notes (étoiles, énergie), tags, doublons, analyses douteuses
+  library.rs  bibliothèque : parcours du dossier de musique, recherche sans accents et à critères, tris, suggestions (tempo + Camelot), listes m3u8 et listes intelligentes, notes (étoiles, énergie), tags, tags lus dans les fichiers (`fichiers.txt`), doublons, analyses douteuses
   spotify.rs  Spotify (OAuth PKCE, API Web) : playlists et titres likés → listes associées à tes fichiers, synchro, playlist de la soirée en direct, recherche pour le public, tracklist → playlist
   structure.rs structure des morceaux (intro, breaks, drops, outro) d'après la pulsation des basses, cues automatiques
   now.rs      page « en ce moment » (petit serveur HTTP local, lecture seule) pour OBS ou un écran
@@ -1583,7 +1639,7 @@ src/
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split, répétition d'une transition), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
   player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, beat repeat, freeze (grains), reverse tenu, scratch, Hermite
-  media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
+  media.rs    décodage des fichiers audio (symphonia), lecture des tags (ID3, Vorbis), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)
   voice.rs    batterie synthétisée, synthés (PolyBLEP, Karplus-Strong, FM), samples (tranches, fit, stretch), crush

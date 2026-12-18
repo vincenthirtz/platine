@@ -18,6 +18,119 @@ impl Control {
         }
     }
 
+    // ─── Tags lus dans les fichiers ─────────────────────────────────────────
+
+    /// Tags des fichiers gardés (lus dans `fichiers.txt` au premier besoin).
+    fn file_tags_mut(&mut self) -> &mut HashMap<PathBuf, (u64, library::FileTags)> {
+        let file = self.file_tags_file.clone();
+        self.file_tags.get_or_insert_with(|| if file.as_os_str().is_empty() { HashMap::new() } else { std::fs::read_to_string(&file).map(|t| library::parse_file_tags(&t)).unwrap_or_default() })
+    }
+
+    /// Pose sur la bibliothèque les tags déjà lus ; rend les fichiers à lire (nouveaux, ou dont la
+    /// taille a changé depuis), avec leur taille.
+    pub(crate) fn apply_file_tags(&mut self) -> Vec<(PathBuf, u64)> {
+        self.file_tags_mut();
+        let Control { library, file_tags, .. } = self;
+        let known = file_tags.as_ref().unwrap();
+        let mut todo = Vec::new();
+        for e in library.iter_mut() {
+            let size = std::fs::metadata(&e.path).map(|m| m.len()).unwrap_or(0);
+            match known.get(&e.path) {
+                Some((s, t)) if *s == size => e.set_file(t.clone()),
+                _ => todo.push((e.path.clone(), size)),
+            }
+        }
+        todo
+    }
+
+    /// Garde des tags qu'on vient de lire et les pose sur la bibliothèque ; `save` les écrit dans le fichier.
+    pub(crate) fn store_file_tags(&mut self, read: Vec<(PathBuf, u64, library::FileTags)>, save: bool) {
+        let by_path: HashMap<&Path, &library::FileTags> = read.iter().map(|(p, _, t)| (p.as_path(), t)).collect();
+        for e in &mut self.library {
+            if let Some(t) = by_path.get(e.path.as_path()) {
+                e.set_file((*t).clone());
+            }
+        }
+        let known = self.file_tags_mut();
+        for (p, size, t) in read {
+            known.insert(p, (size, t));
+        }
+        if save && !self.file_tags_file.as_os_str().is_empty() {
+            let text = library::file_tags_text(self.file_tags.as_ref().unwrap());
+            if let Err(e) = std::fs::write(&self.file_tags_file, text) {
+                say(format!("  ✗ {} : {e}", self.file_tags_file.display()));
+            }
+        }
+    }
+
+    /// Après le parcours de la bibliothèque : les tags déjà lus sont posés tout de suite, ceux des
+    /// fichiers nouveaux sont lus en arrière-plan (l'en-tête seulement, rien n'est décodé).
+    pub fn read_file_tags(&mut self) {
+        let todo = self.apply_file_tags();
+        if todo.is_empty() {
+            return;
+        }
+        let (me, root) = (self.me.clone(), self.music_root.clone());
+        thread::spawn(move || {
+            let mut titled = 0;
+            for chunk in todo.chunks(200) {
+                let read: Vec<_> = chunk.iter().map(|(p, size)| (p.clone(), *size, media::read_tags(p))).collect();
+                titled += read.iter().filter(|r| r.2.title.is_some()).count();
+                let Some(c) = me.upgrade() else { return };
+                let mut c = c.lock().unwrap();
+                if c.music_root != root {
+                    return; // autre dossier choisi entre-temps
+                }
+                c.store_file_tags(read, false);
+            }
+            let Some(c) = me.upgrade() else { return };
+            c.lock().unwrap().store_file_tags(Vec::new(), true);
+            say(format!("  ✓ tags lus dans {} fichier(s), {titled} avec un titre : la liste affiche « artiste — titre », `find` cherche aussi l'artiste, l'album et le genre", todo.len()));
+        });
+    }
+
+    // ─── Tempo corrigé depuis la liste ──────────────────────────────────────
+
+    /// `tempo 3 x2`, `tempo 3 /2`, `tempo 3 127.5` : corrige le tempo d'un morceau sans le charger
+    /// (analyse au double ou à la moitié). La grille est alors tenue pour corrigée à la main : elle
+    /// n'est plus mise en doute ni recalculée. Un morceau chargé sur un deck est corrigé là aussi.
+    pub fn fix_tempo(&mut self, path: &Path, how: &str) -> bool {
+        let new_bpm = |bpm: f64| match how {
+            "x2" | "*2" | "×2" | "double" => Some(bpm * 2.0),
+            "/2" | "÷2" | "moitie" | "moitié" => Some(bpm / 2.0),
+            v => v.replace(',', ".").parse::<f64>().ok(),
+        }
+        .filter(|b| *b > 20.0 && *b < 400.0);
+        let usage = "  usage : tempo N x2 | tempo N /2 | tempo N 127.5  (N : n° de `find` ; ou la lettre d'un deck)";
+        if let Some(d) = (0..DECKS).find(|&d| self.media[d].as_ref().is_some_and(|m| m.path == path)) {
+            let (bpm, first) = self.media[d].as_ref().map(|m| (m.meta.bpm, m.meta.first_beat)).unwrap_or_default();
+            let Some(new) = new_bpm(bpm) else {
+                say(usage);
+                return false;
+            };
+            self.set_grid(d, new, first);
+            return true;
+        }
+        let name = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let Some(mut meta) = media::load_meta(path) else {
+            say(format!("  {name} : pas encore analysé, rien à corriger (`analyse`, ou charge-le sur un deck)"));
+            return false;
+        };
+        let old = meta.bpm;
+        let Some(new) = new_bpm(old) else {
+            say(usage);
+            return false;
+        };
+        meta.bpm = new;
+        meta.manual = true;
+        media::save_meta(path, &meta);
+        for e in self.library.iter_mut().filter(|e| e.path == path) {
+            e.meta = Some(meta.clone());
+        }
+        say(format!("  ✓ {name} : {old:.1} → {new:.1} bpm (grille tenue pour corrigée à la main)"));
+        true
+    }
+
     /// Ajoute et retire des tags sur un morceau ; renvoie ceux qu'il porte ensuite.
     pub fn set_tags(&mut self, path: &Path, add: &[String], remove: &[String]) -> Vec<String> {
         let tags = self.tags_mut();

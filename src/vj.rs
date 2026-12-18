@@ -19,6 +19,8 @@ const TEXT: Color32 = Color32::from_rgb(222, 226, 234);
 const DIM: Color32 = Color32::from_rgb(118, 124, 140);
 const GREEN: Color32 = Color32::from_rgb(52, 214, 120);
 const RED: Color32 = Color32::from_rgb(255, 72, 72);
+/// Ce que Platine propose (variation, morphing), ou ce qui est écrit sans jouer encore.
+pub const VIOLET: Color32 = Color32::from_rgb(190, 120, 255);
 
 /// Ce qu'on sait de la musique à cet instant.
 #[derive(Clone, Copy, Debug, Default)]
@@ -196,6 +198,25 @@ pub struct CodeDeck {
     pub changed: Vec<usize>,
     pub since: f32,
     pub error: Option<String>,
+    /// Un code de passage joue à la place de celui du fichier (variation, morphing).
+    pub passing: Option<Passing>,
+}
+
+/// Ce qui distingue le code qui joue de celui du fichier, quand ils diffèrent.
+#[derive(Clone)]
+pub struct Passing {
+    /// « variation 3 », « morphing vers b · 50 % ».
+    pub label: String,
+    /// Lignes affichées qui ne sont pas dans l'autre code.
+    pub lines: Vec<usize>,
+    /// Vrai : la vue montre le code qui joue ; faux : celui du fichier, qui ne joue pas tel quel.
+    pub playing: bool,
+}
+
+/// Lignes de `src` (0 : la première) qu'on ne retrouve pas dans `other`, espaces de bord ignorés.
+pub fn absent_lines(src: &str, other: &str) -> Vec<usize> {
+    let there: std::collections::HashSet<&str> = other.lines().map(str::trim).collect();
+    src.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !there.contains(l.trim())).map(|(i, _)| i).collect()
 }
 
 /// Prépare l'affichage d'un set : `tracks` = (nom qualifié, case, coupée, motif compilé).
@@ -211,14 +232,8 @@ pub fn code_deck(deck: usize, file: &str, src: &str, prev: Option<&str>, since: 
             out.push(CodeTrack { name: name.clone(), line, pat: row.at.start - base..row.at.end - base, slot: *slot, muted: *muted, track: track.clone() });
         }
     }
-    let changed = match prev {
-        Some(old) => {
-            let before: std::collections::HashSet<&str> = old.lines().map(str::trim).collect();
-            src.lines().enumerate().filter(|(_, l)| !l.trim().is_empty() && !before.contains(l.trim())).map(|(i, _)| i).collect()
-        }
-        None => Vec::new(),
-    };
-    CodeDeck { deck, file: file.into(), lines, tracks: out, changed, since, error }
+    let changed = prev.map(|old| absent_lines(src, old)).unwrap_or_default();
+    CodeDeck { deck, file: file.into(), lines, tracks: out, changed, since, error, passing: None }
 }
 
 /// Mots d'un motif au premier niveau (hors crochets), avec leur position : chacun prend une part
@@ -350,6 +365,11 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
         let x0 = inner.left() + ci as f32 * (col_w + pad);
         let color = colors(d.deck);
         let head = format!("▶ {} · {} · mesure {} · temps {}", ["A", "B", "C", "D"][d.deck.min(3)], d.file, bar + 1, (m.beats.rem_euclid(4.0) as usize) + 1);
+        // Un code de passage : dit en tête, dans la couleur de ce qui est proposé.
+        if let Some(ps) = &d.passing {
+            let note = if ps.playing { format!(" · ✱ {} — pas dans le fichier", ps.label) } else { format!(" · le fichier — ✱ {} joue", ps.label) };
+            p.text(pos2(x0 + head.chars().count() as f32 * cw, inner.top()), Align2::LEFT_TOP, note, font.clone(), VIOLET);
+        }
         p.text(pos2(x0, inner.top()), Align2::LEFT_TOP, head, font.clone(), color);
         // Fenêtre de lignes : celles des pistes, avec un peu de contexte (ou à partir de `first`).
         let rows = (((body_bottom - inner.top()) / lh) as usize).saturating_sub(1).max(1);
@@ -372,6 +392,19 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
                 let a = (1.0 - d.since / 4.0) * (0.5 + 0.5 * (d.since * 8.0).cos().abs());
                 p.rect_filled(row_rect, CornerRadius::same(3), GREEN.gamma_multiply(0.28 * a));
             }
+            // Ligne qui diffère entre le code qui joue et le fichier : pleine si c'est elle qui joue
+            // (proposée par Platine), en contour si c'est celle du fichier (elle ne joue pas telle quelle).
+            let passing = d.passing.as_ref().filter(|ps| ps.lines.contains(&li));
+            if let Some(ps) = passing {
+                let text_rect = Rect::from_min_size(pos2(x0 - 4.0, y - 2.0), Vec2::new((widest as f32 + 1.0) * cw, lh));
+                if ps.playing {
+                    p.rect_filled(text_rect, CornerRadius::same(3), VIOLET.gamma_multiply(0.16));
+                } else {
+                    p.rect_stroke(text_rect.shrink(1.0), CornerRadius::same(3), Stroke::new(1.0, VIOLET.gamma_multiply(0.55)), egui::StrokeKind::Inside);
+                }
+                p.rect_filled(Rect::from_min_size(pos2(x0 - 16.0, y - 1.0), Vec2::new(3.0, lh - 2.0)), CornerRadius::same(1), VIOLET);
+            }
+            let stale = passing.is_some_and(|ps| !ps.playing);
             let code_end = line.find("//").unwrap_or(line.len());
             let mut hit = Hit { line: li, row: row_rect, track: ti, name: Rect::NOTHING, steps: Vec::new(), nums: Vec::new() };
             hit.nums = numbers(&line[..code_end]).into_iter().filter(|r| tr.is_none_or(|t| r.end <= t.pat.start || r.start >= t.pat.end)).map(|r| (span(x0, y, line, &r), r)).collect();
@@ -386,7 +419,7 @@ pub fn code(p: &Painter, rect: Rect, decks: &[CodeDeck], state: &[String], cmds:
                 if t.pat.end <= line.len() {
                     let toks: Vec<Range<usize>> = tokens(&line[t.pat.clone()]).into_iter().map(|r| r.start + t.pat.start..r.end + t.pat.start).collect();
                     // Le pas du motif qui joue.
-                    if !t.muted && m.running && !toks.is_empty() {
+                    if !t.muted && m.running && !toks.is_empty() && !stale {
                         let k = ((in_bar * toks.len() as f32) as usize).min(toks.len() - 1);
                         p.rect_filled(span(x0, y, line, &toks[k]), CornerRadius::same(3), accent.gamma_multiply(0.25 + 0.45 * lv.max(m.pulse() * 0.5)));
                     }
@@ -506,6 +539,19 @@ mod tests {
         assert_eq!(nudge("-0.5", 5, false), "0.0");
         assert_eq!(common_word("bd ~ bd [sn sn] hh"), Some("bd".into()));
         assert_eq!(common_word("~ ~"), None);
+    }
+
+    #[test]
+    fn lignes_qui_different() {
+        let file = "bpm 120\nkick \"bd*4\"\n\nhats \"hh*8\"  gain 0.4\n";
+        let playing = "bpm 120\n  kick \"bd*4\"\nhats \"hh*8 hh\"  gain 0.4\nclap \"~ cp\"\n";
+        // Ce qui joue et n'est pas dans le fichier ; ce que le fichier a et qui ne joue pas tel quel.
+        assert_eq!(absent_lines(playing, file), [2, 3]);
+        assert_eq!(absent_lines(file, playing), [3]);
+        assert!(absent_lines(file, file).is_empty());
+        let d = code_deck(0, "a.dj", file, Some("bpm 120\nkick \"bd*2\"\n"), 0.0, &[], None);
+        assert_eq!(d.changed, [1, 3]);
+        assert!(d.passing.is_none());
     }
 
     #[test]

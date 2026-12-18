@@ -29,6 +29,7 @@ mod pads;
 mod plan;
 mod profil;
 mod publier;
+mod raccourcis;
 mod pilot;
 mod player;
 mod session;
@@ -406,6 +407,8 @@ Platine — DJ live coding
   platine spotify export [historique]   tracklist de la dernière soirée → playlist privée
   platine spotify logout                oublie la connexion
 
+  platine tags <fichier…>               les tags lus dans des fichiers (artiste, titre, album, genre, tempo, tonalité)
+  platine raccourcis                    les raccourcis clavier de la fenêtre en vigueur (d'origine, ou changés par raccourcis.txt)
   platine bench [secondes]              mesure le coût du moteur audio (set dense, 64 voix, 4 decks keylock, effets) — en --release
   platine endurance [heures]            simule une soirée entière sans carte son (6 h par défaut) et vérifie que rien ne dérive — en --release
 
@@ -430,6 +433,14 @@ fn main() {
         Some("tuto" | "tutoriel") => cmd_tuto(&args[1..]),
         Some("devices") => live::list_devices(),
         Some("bench") => bench::run(&args[1..]),
+        Some("raccourcis") => raccourcis::run(),
+        Some("tags") if args.len() > 1 => {
+            for f in &args[1..] {
+                let t = media::read_tags(Path::new(f));
+                println!("{f}\n  {}", if t.is_empty() { "aucun tag lu".to_string() } else { t.describe() });
+            }
+            Ok(())
+        }
         Some("endurance") => endurance::run(&args[1..]),
         Some("midi") => midi::list(),
         Some("analyse" | "analyze") => cmd_analyse(&args[1..]),

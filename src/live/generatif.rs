@@ -306,6 +306,7 @@ impl Control {
             v.last = what.clone();
             let n = v.n;
             if self.apply_src(d, src, true) {
+                self.passing_label(d, format!("variation {n}"));
                 say(format!("  ✱ {} variation {n} : {}", deck_letter(d), what.join(" · ")));
             }
         }
@@ -450,6 +451,7 @@ impl Control {
             self.morph = None;
         }
         if self.apply_src(d, src, true) {
+            self.passing_label(d, if done { format!("{label} (morphing fini)") } else { format!("morphing vers {label} · {:.0} %", x * 100.0) });
             if done {
                 let kept = &self.track_locks[d];
                 let kept = if kept.is_empty() { String::new() } else { format!(", sauf {} (verrouillée{})", kept.join(", "), if kept.len() > 1 { "s" } else { "" }) };

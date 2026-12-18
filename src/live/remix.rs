@@ -39,9 +39,14 @@ impl Control {
                     return; // autre dossier choisi entre-temps
                 }
                 if let Some(e) = c.library.iter_mut().find(|e| e.path == *p) {
-                    let note = e.note;
+                    // L'analyse refaite : les notes, les tags donnés et ceux du fichier restent.
+                    let (note, tags, file) = (e.note, std::mem::take(&mut e.tags), e.file.take());
                     *e = crate::library::Entry::new(&root, p.clone());
                     e.note = note;
+                    e.set_tags(tags);
+                    if let Some(f) = file {
+                        e.set_file(f);
+                    }
                 }
                 if (i + 1) % 25 == 0 {
                     say(format!("  ⟳ analyse : {} / {}", i + 1, todo.len()));

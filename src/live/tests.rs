@@ -1159,11 +1159,19 @@ fn variations_et_morphing_en_direct() {
     assert!(!v.last.is_empty());
     assert_eq!(std::fs::read_to_string(&a).unwrap(), va, "le fichier ne change pas");
     assert_eq!(c.decks[0].as_ref().unwrap().history.len(), 1, "ni l'historique");
+    // Le code de passage est connu du deck : la vue code montre ce qui joue, et le dit.
+    let passing = |c: &Control| c.decks[0].as_ref().unwrap().passing.as_ref().map(|p| (p.src.clone(), p.label.clone()));
+    assert_eq!(passing(&c), Some((v.playing.clone(), "variation 1".to_string())));
     c.tick(&sh, 0.0);
     assert!(loads(&rx).is_empty(), "une seule par période");
     c.varie_stop(0, false);
     assert_eq!(loads(&rx).len(), 1, "retour au code");
     assert!(c.varies[0].is_none());
+    assert_eq!(passing(&c), None, "le code du fichier joue : plus de code de passage");
+    // Ce qu'un texte pas encore enregistré jouera : ses pistes, à leur ligne.
+    let lines: Vec<(usize, String)> = c.preview_set_src(0, &format!("// essai\n{va}clap \"~ cp\"\n")).into_iter().map(|(l, t)| (l, t.name.clone())).collect();
+    assert_eq!(lines, [(2, "kick".to_string()), (3, "hats".to_string()), (4, "clap".to_string())]);
+    assert!(c.preview_set_src(0, "kick \"bd").is_empty(), "un code qui ne se lit pas : rien");
     c.varie(0, 0.5, 4, &sh);
     sh.test_pos(3.9);
     c.tick(&sh, 0.0);
@@ -1171,6 +1179,7 @@ fn variations_et_morphing_en_direct() {
     c.varie_stop(0, true);
     assert_eq!(std::fs::read_to_string(&a).unwrap(), kept, "variation gardée dans le fichier");
     assert_eq!(c.decks[0].as_ref().unwrap().history.len(), 2);
+    assert_eq!(passing(&c), None, "gardée : c'est maintenant le code du fichier");
     std::fs::write(&a, va).unwrap();
     c.reload(false);
     let _ = loads(&rx);
@@ -1183,6 +1192,7 @@ fn variations_et_morphing_en_direct() {
     c.tick(&sh, 0.0);
     let half = loads(&rx);
     assert_eq!(half.len(), 1, "premier pas");
+    assert_eq!(passing(&c).map(|p| p.1), Some("morphing vers le set de B · 50 %".to_string()));
     sh.test_pos(6.92);
     c.tick(&sh, 0.0);
     let end = loads(&rx);
@@ -1191,6 +1201,9 @@ fn variations_et_morphing_en_direct() {
     assert!(end[0].tracks.iter().any(|t| t.name == "pad"), "A joue le set de B");
     assert!(!end[0].tracks.iter().any(|t| t.name == "hats"));
     assert_eq!(std::fs::read_to_string(&a).unwrap(), va);
+    assert_eq!(passing(&c).map(|p| p.1), Some("le set de B (morphing fini)".to_string()));
+    c.reload(true);
+    assert_eq!(passing(&c), None, "`reload` : le code du fichier revient");
     // Pistes verrouillées : un nom inconnu est refusé, avec les pistes du deck.
     c.reload(false);
     let _ = loads(&rx);
@@ -1957,6 +1970,155 @@ fn recherche_numerotee() {
     c.find("acid", &Shared::new());
     assert_eq!(c.found.len(), 2);
     assert!(c.found[0].ends_with("Acid Rain.mp3"));
+}
+
+#[test]
+fn tags_des_fichiers_et_tempo_depuis_la_liste() {
+    use crate::library::{Entry, FileTags};
+    let dir = std::env::temp_dir().join(format!("platine-fichiers-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let (a, b) = (dir.join("01 - piste.mp3"), dir.join("autre.mp3"));
+    std::fs::write(&a, [0u8; 100]).unwrap();
+    std::fs::write(&b, [0u8; 50]).unwrap();
+    let fresh = || vec![Entry::new(&dir, a.clone()), Entry::new(&dir, b.clone())];
+    let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+    assert!(c.file_tags_file.as_os_str().is_empty(), "pendant les tests, jamais le vrai fichier");
+    c.library = fresh();
+    // Rien de lu encore : tout est à lire, avec la taille de chaque fichier.
+    assert_eq!(c.apply_file_tags(), [(a.clone(), 100), (b.clone(), 50)]);
+    c.file_tags_file = dir.join("fichiers.txt");
+    let mills = FileTags { artist: Some("Jeff Mills".into()), title: Some("The Bells".into()), genre: Some("Techno".into()), ..Default::default() };
+    c.store_file_tags(vec![(a.clone(), 100, mills.clone()), (b.clone(), 50, FileTags::default())], true);
+    assert_eq!(c.library[0].label(), "Jeff Mills — The Bells");
+    assert_eq!(c.library[1].label(), "autre");
+    assert!(std::fs::read_to_string(&c.file_tags_file).unwrap().contains("Jeff Mills"));
+    let sh = Shared::new();
+    c.find("mills", &sh);
+    assert_eq!(c.found, std::slice::from_ref(&a), "l'artiste se cherche");
+    // Une autre soirée : repris du fichier, plus rien à lire ; un fichier qui a changé de taille est relu.
+    let mut c2 = Control::new(mpsc::channel().0, false, Vec::new());
+    c2.file_tags_file = c.file_tags_file.clone();
+    c2.library = fresh();
+    assert!(c2.apply_file_tags().is_empty());
+    assert_eq!(c2.library[0].file, Some(mills.clone()));
+    assert_eq!(c2.library[1].file, None, "lu, sans tag : pas relu pour autant");
+    std::fs::write(&b, [0u8; 60]).unwrap();
+    c2.library = fresh();
+    assert_eq!(c2.apply_file_tags(), [(b.clone(), 60)]);
+
+    // Tempo corrigé depuis la liste, sans charger le morceau.
+    assert!(!c.fix_tempo(&a, "x2"), "pas encore analysé : rien à corriger");
+    media::save_meta(&a, &media::Meta { bpm: 70.0, first_beat: 0.5, key: Some("8A".into()), ..Default::default() });
+    c.library = fresh();
+    assert_eq!(c.library[0].bpm(), Some(70.0));
+    assert!(c.fix_tempo(&a, "x2"));
+    assert_eq!(c.library[0].bpm(), Some(140.0));
+    let m = media::load_meta(&a).unwrap();
+    assert_eq!((m.bpm, m.first_beat, m.manual, m.key.as_deref()), (140.0, 0.5, true, Some("8A")), "seul le tempo change ; la grille est tenue pour corrigée à la main");
+    assert!(c.fix_tempo(&a, "/2"));
+    assert_eq!(c.library[0].bpm(), Some(70.0));
+    assert!(c.fix_tempo(&a, "127,5"));
+    assert_eq!(media::load_meta(&a).unwrap().bpm, 127.5);
+    assert!(!c.fix_tempo(&a, "vite"));
+    assert!(c.fix_tempo(&a, "x2") && !c.fix_tempo(&a, "x2"), "510 bpm : refusé");
+    assert_eq!(c.library[0].bpm(), Some(255.0));
+    // Par la commande, sur le n° de la recherche ; et sur un deck, par la grille.
+    let ctl = Mutex::new(c);
+    let tx = mpsc::channel().0;
+    exec("find piste", &ctl, &tx, &sh);
+    exec("tempo 1 /2", &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().library[0].bpm(), Some(127.5));
+    exec("tempo 9 x2", &ctl, &tx, &sh);
+    exec("tempo 1", &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().library[0].bpm(), Some(127.5));
+    let mut c = ctl.into_inner().unwrap();
+    c.media[1] = Some(TrackDeck { path: a.clone(), name: "t".into(), meta: media::load_meta(&a).unwrap(), secs: 200.0, loading: false, wave: None, parts: None });
+    assert!(c.fix_tempo(&a, "x2"));
+    assert_eq!(c.media[1].as_ref().unwrap().meta.bpm, 255.0);
+    assert_eq!(c.library[0].bpm(), Some(255.0));
+    media::forget_meta(&a);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn profils_de_controleur() {
+    let dir = std::env::temp_dir().join(format!("platine-profils-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(dir.join("à donner")).unwrap();
+    let set = dir.join("a.dj");
+    std::fs::write(&set, "bpm 120\nkick \"bd*4\"\nmap cc 7 fader kick\nmap note 36 play\nmap cc 9 vol b\n").unwrap();
+    let map = dir.join("controleur.map");
+    std::fs::write(&map, "map cc 1 filter\nmap note 43 reverse a\nmap note 36 play\n").unwrap();
+    let mut c = Control::new(mpsc::channel().0, false, Vec::new());
+    assert!(c.profiles_dir.starts_with(std::env::temp_dir()), "pendant les tests, jamais le vrai dossier");
+    c.profiles_dir = dir.join("profils");
+    assert!(c.profile_save("club").unwrap_err().contains("aucune affectation"));
+    assert_eq!(c.profile_remembered(), None);
+    c.load(0, &set).unwrap();
+    c.load_map_file(&map).unwrap();
+    assert!(c.profile_save("../ailleurs").is_err(), "pas de chemin dans un nom de profil");
+    assert!(c.profile_save(" ").is_err());
+    // Gardé : le fichier de contrôleur et les `map` du set, chaque affectation une fois ; celle qui
+    // vise une piste du set (`fader kick`) reste dans le set, un profil se charge sans lui.
+    let p = c.profile_save("club ddj").unwrap();
+    assert_eq!(p, dir.join("profils").join("club-ddj.map"));
+    let text = std::fs::read_to_string(&p).unwrap();
+    for l in ["map cc 1 filter", "map note 43 reverse a", "map cc 9 vol b"] {
+        assert!(text.lines().any(|x| x == l), "{l} absent de {text}");
+    }
+    assert_eq!(text.lines().filter(|l| *l == "map note 36 play").count(), 1);
+    assert_eq!(text.lines().filter(|l| l.starts_with("map ")).count(), 4);
+    assert!(!text.contains("fader kick"));
+    // Le set est toujours chargé : son `map note 36 play` et celui du profil ne font qu'un.
+    assert_eq!(c.maps.iter().filter(|m| lang::map_line(m) == "map note 36 play").count(), 1);
+    assert_eq!(c.maps.len(), 5);
+    assert_eq!(c.profile_active().as_deref(), Some("club-ddj"));
+    assert_eq!(c.profiles, ["club-ddj"]);
+    assert_eq!(c.profile_remembered(), Some(p.clone()), "repris au prochain lancement");
+    assert_eq!(std::fs::read_to_string(&map).unwrap().lines().count(), 3, "le fichier d'origine n'est pas touché");
+    // Exporté : dans un dossier donné, ou à côté du set.
+    let out = c.profile_export("club-ddj", Some(&dir.join("à donner"))).unwrap();
+    assert_eq!(out, dir.join("à donner").join("club-ddj.map"));
+    assert_eq!(std::fs::read_to_string(&out).unwrap(), text);
+    assert!(c.profile_export("club-ddj", None).unwrap().ends_with("club-ddj.map"));
+    assert_eq!(std::fs::read_to_string(dir.join("club-ddj.map")).unwrap(), text, "sans dossier donné : à côté du set");
+    assert!(c.profile_export("inconnu", None).unwrap_err().contains("pas de profil"));
+    assert!(c.profile_export("club-ddj", Some(&p)).is_err(), "pas sur lui-même");
+    // Importé sur une autre machine : vérifié, rangé, mis en service.
+    let mut c2 = Control::new(mpsc::channel().0, false, Vec::new());
+    c2.profiles_dir = dir.join("profils2");
+    assert_eq!(c2.profile_import(&out, Some("maison")).unwrap(), 4);
+    assert_eq!(c2.profile_active().as_deref(), Some("maison"));
+    assert_eq!(c2.profiles, ["maison"]);
+    assert_eq!(c2.profile_import(&out, None).unwrap(), 4, "sans nom : celui du fichier");
+    assert_eq!(c2.profiles, ["club-ddj", "maison"]);
+    assert!(c2.profile_import(&set.with_file_name("absent.map"), None).is_err());
+    let empty = dir.join("vide.map");
+    std::fs::write(&empty, "bpm 120\n").unwrap();
+    assert!(c2.profile_import(&empty, None).unwrap_err().contains("aucune ligne `map`"));
+    std::fs::write(&empty, "map cc 300 filter\n").unwrap();
+    assert!(c2.profile_import(&empty, None).is_err(), "un fichier qui ne se lit pas n'est pas rangé");
+    assert_eq!(c2.profiles, ["club-ddj", "maison"]);
+    let e = c2.profile_load("maisno").unwrap_err();
+    assert!(e.contains("tu voulais dire « maison »") && e.contains("club-ddj · maison"), "{e}");
+    // Par les commandes.
+    let ctl = Mutex::new(c2);
+    let (tx, sh) = (mpsc::channel().0, Shared::new());
+    exec("controleur club-ddj", &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().profile_active().as_deref(), Some("club-ddj"));
+    exec("controleur garde soir", &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().profiles, ["club-ddj", "maison", "soir"]);
+    exec("controleur maison", &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().profile_active().as_deref(), Some("maison"));
+    exec(&format!("controleur exporte soir \"{}\"", dir.join("à donner").display()), &ctl, &tx, &sh);
+    assert!(dir.join("à donner").join("soir.map").exists());
+    exec(&format!("controleur importe \"{}\" reçu", dir.join("à donner").join("soir.map").display()), &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().profile_active().as_deref(), Some("reçu"));
+    exec("controleur garde", &ctl, &tx, &sh);
+    assert_eq!(ctl.lock().unwrap().profiles.len(), 4, "`controleur garde` sans nom ne crée rien");
+    exec("controleur", &ctl, &tx, &sh);
+    let _ = std::fs::remove_dir_all(&dir);
 }
 
 #[test]

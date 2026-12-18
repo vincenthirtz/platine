@@ -2,6 +2,43 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.30.0 — 2026-12-18
+
+La fenêtre se plie à tes habitudes : touches à ta main, dispositions gardées, tags de tes fichiers. Le code qui joue se distingue de celui qui est écrit, et l'éditeur montre les mesures à venir.
+
+**Raccourcis**
+- Toutes les touches de la fenêtre viennent d'une seule table, qui écrit aussi l'aide (**F1**) : l'aide ne peut plus oublier un raccourci ni en annoncer un qui ne marche pas.
+- `raccourcis.txt` (bouton « ✏ raccourcis.txt » de l'aide) change les touches : `lecture = Espace, Ctrl+P`, `tap = aucun`, une famille entière (`hot* = *, Maj+F*`) ou un seul membre (`hot3 = Q`), et une commande de la console sur une touche (`> mix {deck} 16 = Ctrl+J`). **F5** relit le fichier ; une ligne mal écrite est signalée, le reste s'applique.
+- `platine raccourcis` affiche les touches en vigueur.
+- Corrigé : `Alt+1` … `Alt+5` (espaces de travail) ne faisaient rien depuis la 0.25.0, une autre règle prenait la touche avant.
+
+**Dispositions**
+- « ✎ Personnaliser… », dans la liste des espaces de travail : choisis ce que montre la fenêtre (ondes, decks, taille de la bibliothèque, place de l'éditeur, hauteur de la console), donne un nom, **GARDER**. La disposition s'ajoute à la liste avec l'onglet du bas ouvert à ce moment-là ; `Alt+6` … `Alt+9` appellent les quatre premières. Douze au plus, dans `dispositions.txt`.
+
+**Code qui joue, code écrit**
+- Pendant une variation ou un morphing, la vue ◉ DIRECT dit que ce qui joue n'est pas dans le fichier (« ✱ variation 5 — pas dans le fichier »), teinte en violet les lignes qui diffèrent, et laisse choisir entre **✱ CE QUI JOUE** et **FICHIER**. Les gestes à la souris ne touchent que les lignes identiques au fichier.
+- Dans l'éditeur, la marge montre les coups de chaque piste sur les 4 prochaines mesures, d'après le texte en cours de frappe (pastille **APERÇU**). Les lignes pas encore jouées sont marquées et comptées.
+
+**Contrôleur**
+- Profils : `controleur garde ddj400`, `controleur ddj400`, `controleur exporte ddj400 [dossier]`, `controleur importe fichier.map [nom]`, et une pastille par profil dans ⚙ Réglages. Le profil en service revient au lancement suivant quand ni `--map` ni `controleur.map` ne décident. Les affectations liées aux pistes ou aux scènes d'un set restent dans le set.
+- Corrigé : une affectation écrite à la fois dans le set et dans le fichier du contrôleur se déclenchait deux fois.
+
+**Bibliothèque**
+- Tags lus dans les fichiers (ID3, Vorbis) en arrière-plan : la liste affiche « Artiste — Titre », la recherche trouve l'artiste, l'album et le genre, et un tempo analysé au double ou à la moitié de celui du fichier passe dans les analyses douteuses. `platine tags fichier…` affiche ce qui est lu. Tes fichiers ne sont jamais modifiés.
+- Tempo ×2 / ÷2 sans charger le morceau : clic droit sur la ligne, ou `tempo 3 x2`, `tempo 3 /2`, `tempo 3 127.5`. La correction résiste à une nouvelle analyse.
+- Corrigé : une nouvelle analyse d'un morceau faisait perdre à sa ligne les tags que tu lui avais donnés (`tag 3 peak`).
+
+**Sous le capot**
+- `gui.rs` (7 860 lignes) est découpé en 21 fichiers sous `src/gui/`, un par panneau ; le plus gros fait 1 390 lignes. Même comportement, mêmes tests.
+- Les tests n'écrivent plus d'analyses dans le vrai dossier de cache.
+- Le fil audio n'est pas touché par cette version (moteur, lecteur, voix et effets inchangés) : les mesures de `platine bench` et de la soirée simulée restent celles de la 0.29.0, elles n'ont pas été refaites.
+
+Tests : 295 (Rust) + extension VS Code. Clippy sans avertissement.
+
+Vu à l'écran, sur une instance muette et isolée : l'aide générée avec un fichier de raccourcis modifié, une variation en cours dans la vue ◉ DIRECT, l'éditeur avec ses 4 mesures d'aperçu, une disposition gardée mise en service avec sa fenêtre de réglage, la bibliothèque qui affiche « Artiste — Titre » après lecture des tags de trois fichiers d'essai, et la fenêtre après le découpage.
+
+Pas vérifié : aucune touche n'a été pressée à la main (les raccourcis, `Alt+1` … `Alt+9`, F5, le relâchement du roll et du reverse sont couverts par les tests de la table, pas par un essai au clavier) ; le bouton « ✏ raccourcis.txt », les pastilles FICHIER et APERÇU, le menu « Tempo ×2 / ÷2 » et les pastilles de profil de ⚙ Réglages n'ont pas été cliqués ; aucun contrôleur MIDI n'a été branché pour les profils ; les tags ont été lus sur des MP3, des FLAC et des WAV, pas sur des M4A ni des OGG, et pas sur une bibliothèque de plusieurs milliers de morceaux. Toujours à essayer de ton côté : débrancher un vrai périphérique audio, et la latence d'entrée sur une vraie carte son.
+
 ## 0.29.0 — 2026-12-18
 
 Quatre gestes pour la scène : le reverse tenu, des pistes à l'abri des variations, un rappel d'instantané qu'on voit avancer et qu'on arrête, et la transition du pilote écoutée d'avance.

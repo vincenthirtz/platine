@@ -298,6 +298,15 @@ pub struct DeckFile {
     pub file_name: String,
     /// Erreur de la dernière lecture du fichier (l'ancienne version joue toujours).
     pub error: Option<String>,
+    /// Code de passage qui joue à la place de celui du fichier (variation, morphing).
+    pub passing: Option<Passing>,
+}
+
+/// Un code de passage : proposé par Platine, il joue sans être écrit dans le fichier.
+pub struct Passing {
+    pub src: String,
+    /// « variation 3 », « morphing vers b · 50 % ».
+    pub label: String,
 }
 
 impl DeckFile {
@@ -321,6 +330,7 @@ impl DeckFile {
             restoring: None,
             file_name,
             error: None,
+            passing: None,
         }
     }
 }
@@ -918,6 +928,9 @@ pub struct Control {
     /// Tags des morceaux (lus au premier besoin) et leur fichier.
     tags: Option<HashMap<PathBuf, Vec<String>>>,
     pub tags_file: PathBuf,
+    /// Tags lus dans les fichiers (taille du fichier à la lecture, tags), et où ils sont gardés.
+    file_tags: Option<HashMap<PathBuf, (u64, crate::library::FileTags)>>,
+    pub file_tags_file: PathBuf,
     /// Listes intelligentes (une recherche nommée) et leur fichier.
     pub smart: Vec<crate::library::Smart>,
     pub smart_file: PathBuf,
@@ -1055,6 +1068,9 @@ pub struct Control {
     /// Affectations du fichier de contrôleur (`learn`, `--map`).
     ctl_maps: Vec<lang::Mapping>,
     pub map_path: Option<PathBuf>,
+    /// Dossier des profils de contrôleur gardés (`controleur garde nom`), et leurs noms.
+    pub(crate) profiles_dir: PathBuf,
+    pub profiles: Vec<String>,
     learn: Option<Learn>,
     /// Accès à soi-même pour les chargements en arrière-plan.
     me: Weak<Mutex<Control>>,
@@ -1145,6 +1161,8 @@ impl Control {
             tags: None,
             // Les tests ne lisent ni n'écrivent le vrai dossier de données (ils posent leurs fichiers).
             tags_file: if cfg!(test) { PathBuf::new() } else { crate::library::tags_file() },
+            file_tags: None,
+            file_tags_file: if cfg!(test) { PathBuf::new() } else { crate::library::file_tags_file() },
             smart: if cfg!(test) { Vec::new() } else { std::fs::read_to_string(crate::library::smart_file()).map(|t| crate::library::parse_smart(&t)).unwrap_or_default() },
             smart_file: if cfg!(test) { PathBuf::new() } else { crate::library::smart_file() },
             quantize: true,
@@ -1204,6 +1222,9 @@ impl Control {
             found: Vec::new(),
             ctl_maps: Vec::new(),
             map_path: None,
+            // Pendant les tests, jamais le vrai dossier.
+            profiles_dir: if cfg!(test) { std::env::temp_dir().join(format!("platine-test-controleurs-{}", std::process::id())) } else { crate::media::data_dir().join("controleurs") },
+            profiles: Vec::new(),
             learn: None,
             me: Weak::new(),
             last_deck: 0,
@@ -1280,6 +1301,28 @@ impl Control {
     pub fn check_set_src(&self, deck: usize, src: &str) -> Result<(usize, Vec<String>), lang::LangError> {
         let bank = self.decks[deck].as_ref().map(|d| d.bank.clone()).unwrap_or_default();
         lang::parse(src, bank).map(|s| (s.tracks.len(), s.warnings))
+    }
+
+    /// Les pistes d'un code pas encore enregistré, avec leur ligne (0 : la première) : pour montrer
+    /// dans l'éditeur ce qu'il jouera. Vide si le code ne se lit pas.
+    pub fn preview_set_src(&self, deck: usize, src: &str) -> Vec<(usize, Arc<lang::Track>)> {
+        let bank = self.decks[deck].as_ref().map(|d| d.bank.clone()).unwrap_or_default();
+        let Ok(set) = lang::parse(src, bank) else { return Vec::new() };
+        let starts: Vec<usize> = std::iter::once(0).chain(src.match_indices('\n').map(|(i, _)| i + 1)).collect();
+        crate::steps::rows(src)
+            .into_iter()
+            .filter_map(|row| {
+                let line = starts.partition_point(|s| *s <= row.at.start).saturating_sub(1);
+                set.tracks.iter().find(|t| t.name == row.name).map(|t| (line, Arc::new(t.clone())))
+            })
+            .collect()
+    }
+
+    /// Nomme le code de passage qui joue sur le deck (« variation 3 »).
+    pub(crate) fn passing_label(&mut self, deck: usize, label: String) {
+        if let Some(p) = self.decks[deck].as_mut().and_then(|d| d.passing.as_mut()) {
+            p.label = label;
+        }
     }
 
     /// Enregistre le code d'un set depuis l'éditeur de la fenêtre ; il entre à la prochaine mesure.
@@ -1769,6 +1812,7 @@ impl Control {
         match lang::parse(&src, d.bank.clone()) {
             Ok(mut set) => {
                 d.error = None;
+                d.passing = (transient && src != d.last_src).then(|| Passing { src: src.clone(), label: String::new() });
                 for t in &mut set.tracks {
                     t.name = qualify(deck, &t.name);
                     t.hash = name_hash(&t.name);
@@ -1845,7 +1889,13 @@ impl Control {
             self.tracks.extend(d.tracks.iter().map(|t| TrackInfo { name: t.name.clone(), kind: t.kind.clone(), slot: t.slot, track: t.track.clone() }));
             self.maps.extend(d.maps.iter().cloned());
         }
-        self.maps.extend(self.ctl_maps.iter().cloned());
+        // Une affectation écrite à la fois dans un set et dans le fichier de contrôleur ne compte qu'une
+        // fois : sinon le bouton ferait deux fois son geste (lecture, puis pause).
+        for m in &self.ctl_maps {
+            if !self.maps.contains(m) {
+                self.maps.push(m.clone());
+            }
+        }
     }
 
     /// Oublie mutes et faders des pistes d'un deck (il change de contenu).
@@ -2067,6 +2117,7 @@ impl Control {
                 ));
                 c.library = lib;
                 c.apply_notes();
+                c.read_file_tags();
                 c.reload_crates();
                 c.scanning = false;
                 c.achats_refresh();
@@ -2123,7 +2174,7 @@ impl Control {
             let bpm = e.bpm().map(|b| format!("{b:6.2} bpm")).unwrap_or_else(|| "   ? bpm".into());
             let key = e.key().map(|k| format!(" {k:>3}")).unwrap_or_default();
             let done = if self.tracklist.contains(&e.path) { "  ✓ joué" } else { "" };
-            say(format!("  {:>2}. {bpm}{key}  {}  ({}){done}", n + 1, e.name, e.folder));
+            say(format!("  {:>2}. {bpm}{key}  {}  ({}){done}", n + 1, e.label(), e.folder));
         }
         if hits.len() > 20 {
             say(format!("  … et {} autre(s) : précise la recherche", hits.len() - 20));

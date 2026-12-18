@@ -1,6 +1,6 @@
 [package]
 name = "platine"
-version = "0.29.0"
+version = "0.30.0"
 edition = "2024"
 
 [dependencies]
@@ -23,6 +23,6 @@ socket2 = { version = "0.6.7", features = ["all"] }
 # Stems : HT-Demucs par ONNX Runtime, chargé au premier usage (téléchargé, rien n'est lié à la compilation).
 stem-splitter-core = { version = "1.3", default-features = false }
 ort = { version = "=2.0.0-rc.11", default-features = false, features = ["load-dynamic", "std"] }
-symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "wav", "pcm", "aac", "isomp4", "alac", "aiff"] }
+symphonia = { version = "0.6", default-features = false, features = ["mp3", "flac", "vorbis", "ogg", "wav", "pcm", "aac", "isomp4", "alac", "aiff", "id3v1", "id3v2"] }
 ureq = { version = "3", default-features = false, features = ["native-tls", "gzip"] }
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
