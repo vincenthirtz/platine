@@ -1,0 +1,50 @@
+// Deep house, 121 bpm en sol mineur : piano électrique FM, basse ronde qui chante, tout respire.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
+bpm 121
+swing 0.14
+quant 4
+delaytime 0.75
+delayfb 0.4
+master 0.9
+
+// La grille, écrite une fois : un accord par mesure, la fondamentale que la basse suit,
+// la note vers laquelle elle remonte, et les mêmes accords à quatre sons pour l'arpège.
+let acc  = "<g3'min9 eb3'maj9 c3'min9 d3'min7'1>"
+let fond = "<g1 eb2 c2 d2>"
+let haut = "<f2 bb1 bb1 a1>"
+let egr  = "<g4'min7 eb4'maj7 c4'min7 d4'min7>"
+
+kick   "bd*4"                                  gain 1.0 lpf 2800
+// Clap en retrait ; une mesure sur quatre, un rim le prolonge.
+clap   "~ cp ~ <cp cp cp [cp ~ ~ rim]>"        gain 0.45 verb 0.4
+hats   "[~ hh]*4"                              gain 0.36 hpf 7000 cut 1
+// Charley ouvert : seulement en fin de mesure, une mesure sur deux.
+open   "<~ [~ ~ ~ [~ oh]]>"                    gain 0.3 dec 0.6 cut 1
+shak   "sh*16"                                 gain rand 0.06 0.22 pan sin -0.4 0.4 4
+// Bongos : 5 pas qui tournent contre les 16 doubles-croches, le motif fait le tour en 5 mesures.
+bongo  "{ht ~ mt ~ ~}%16" degrade 0.2          gain rand 0.2 0.38 pan -0.4 verb 0.2
+rim    "rim(3,8,2)" every 4 fast 2             gain 0.26 pan 0.4 delay 0.3
+
+// Basse ronde (sinus un peu saturé) : elle pose la fondamentale puis remonte vers la septième.
+bass   sine "$fond ~ [~ $fond] ~ ~ $fond [~ $haut] ~"
+       att 0.01 dec 0.25 sus 0.5 rel 0.15 legato 0.8 dist 0.12 duck kick 0.7 gain 0.85
+
+// Piano électrique : FM de rapport 1, des accords de neuvième posés à contretemps.
+keys   fm "~ $acc ~ [~ $acc] . ~ ~ $acc ~"
+       ratio 1 index 1.4 att 0.005 dec 0.4 sus 0.2 rel 0.5 legato 0.6 lpf 2600
+       chorus 0.4 delay 0.3 verb 0.3 gain 0.3 duck kick 0.4
+// Nappe : les mêmes accords une octave plus bas, le filtre respire sur 16 mesures.
+pad    supersaw $acc oct -1                    detune 0.3 att 1.2 sus 0.8 rel 2
+       lpf sin 400 1800 16 chorus 0.5 verb 0.5 gain 0.14 duck kick 0.7
+// Petite voix en triangle : une phrase de quatre mesures qui répond aux accords.
+lead   tri "<[~ 4 ~ ~ 7 ~ 6 ~] [~ ~ 4 ~ ~ 2 ~ ~] [~ 4 ~ ~ 3 ~ 2 ~] [~ ~ 1 ~ ~ ~ 3 ~]>"
+       scale minor root g4 degrade 0.15
+       att 0.01 dec 0.3 sus 0.3 rel 0.4 lpf 3000 delay 0.5 verb 0.4 gain 0.22 pan sin -0.3 0.3 8
+// Arpège pincé : l'accord égrené deux fois par mesure, une mesure sur trois à l'envers.
+arp    pluck "$egr!2" arp updown every 3 rev
+       delay 0.45 verb 0.35 gain 0.22 pan sin 0.5 -0.5 6
+
+scene intro  kick shak rim pad keys
+scene groove kick clap hats shak bongo bass keys
+scene drop   kick clap hats open shak bongo rim bass keys pad lead arp
+scene break  pad keys lead arp shak rim

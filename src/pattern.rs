@@ -609,6 +609,19 @@ mod tests {
     }
 
     #[test]
+    fn alternance_repetee_sans_avancer() {
+        // `*2` fait défiler l'alternance dans la mesure ; `!2` la répète sans la faire avancer.
+        assert_eq!(events("<a b>!2", 0), vec![(0.0, "a".into()), (0.5, "a".into())]);
+        assert_eq!(events("<a b>!2", 1), vec![(0.0, "b".into()), (0.5, "b".into())]);
+        // `!` dans une alternance : la même valeur plusieurs mesures de suite.
+        let bars: Vec<String> = (0..4).map(|c| events("<a!2 b>", c)[0].1.clone()).collect();
+        assert_eq!(bars, ["a", "a", "b", "a"]);
+        // Une alternance dans une alternance avance moins vite : elle ne joue qu'une mesure sur deux.
+        let bars: Vec<String> = (0..4).map(|c| events("<<a b> c>", c)[0].1.clone()).collect();
+        assert_eq!(bars, ["a", "c", "b", "c"]);
+    }
+
+    #[test]
     fn euclidien() {
         assert_eq!(bjorklund(3, 8), vec![true, false, false, true, false, false, true, false]);
         assert_eq!(bjorklund(5, 8), vec![true, false, true, true, false, true, true, false]);

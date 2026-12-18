@@ -103,7 +103,7 @@ pub(crate) fn find_input(spec: &str) -> Result<(Device, String), String> {
 /// prend (`try_lock`, sans attente) ; après une coupure, un nouveau flux le reprend.
 pub(crate) struct AudioCore {
     pub(crate) engine: Engine,
-    pub(crate) rx: Receiver<Cmd>,
+    pub(crate) rx: rtrb::Consumer<Cmd>,
     pub(crate) rec: Option<rtrb::Producer<f32>>,
     pub(crate) buf: Vec<f32>,
 }
@@ -395,6 +395,71 @@ impl LateWatch {
     }
 }
 
+/// Commandes que le fil audio peut avoir en attente (au-delà, le relais patiente).
+pub(crate) const CMD_RING: usize = 1024;
+
+/// Relais des commandes vers le fil audio. Tout le programme écrit dans un canal ordinaire
+/// (plusieurs émetteurs, sans limite) ; ce fil les recopie dans un anneau préalloué que le fil
+/// audio lit sans attendre, sans verrou et sans rien allouer ni libérer. Anneau plein (carte son
+/// arrêtée) : le relais patiente, rien n'est perdu et l'ordre est gardé. Il s'arrête quand tous
+/// les émetteurs ont disparu, ou quand plus personne ne lit l'anneau.
+pub(crate) fn relay<T>(rx: Receiver<T>, mut ring: rtrb::Producer<T>) {
+    for mut c in rx {
+        loop {
+            match ring.push(c) {
+                Ok(()) => break,
+                Err(rtrb::PushError::Full(back)) => {
+                    if ring.is_abandoned() {
+                        return;
+                    }
+                    c = back;
+                    thread::sleep(Duration::from_millis(1));
+                }
+            }
+        }
+    }
+}
+
+/// Vide un canal sans jamais s'y endormir : le fil audio, qui y écrit, n'a ainsi personne à
+/// réveiller (réveiller un fil endormi prend un verrou et un appel au système).
+pub(crate) fn drain<T>(rx: Receiver<T>, mut each: impl FnMut(T)) {
+    loop {
+        match rx.try_recv() {
+            Ok(x) => each(x),
+            Err(mpsc::TryRecvError::Empty) => thread::sleep(Duration::from_millis(5)),
+            Err(mpsc::TryRecvError::Disconnected) => return,
+        }
+    }
+}
+
+/// La latence de sortie annoncée par la carte son à chaque rappel, lissée : la valeur brute
+/// bouge d'un rappel à l'autre selon le remplissage du tampon, et l'horloge MIDI ou Link qui
+/// s'en sert ne doit pas trembler.
+pub(crate) struct LatencyMeter {
+    avg: Option<f64>,
+}
+
+impl LatencyMeter {
+    /// Au-delà, ce n'est pas une latence mais une mesure fausse.
+    const MAX: f64 = 0.5;
+
+    pub(crate) fn new() -> LatencyMeter {
+        LatencyMeter { avg: None }
+    }
+
+    /// `raw` : la latence de ce rappel en secondes (None : la carte ne la donne pas). Rend la
+    /// latence lissée, ou None tant qu'aucune mesure plausible n'est arrivée.
+    pub(crate) fn tick(&mut self, raw: Option<f64>) -> Option<f64> {
+        if let Some(l) = raw.filter(|l| l.is_finite() && *l > 0.0 && *l <= Self::MAX) {
+            self.avg = Some(match self.avg {
+                Some(a) => a + (l - a) * 0.05,
+                None => l,
+            });
+        }
+        self.avg
+    }
+}
+
 pub(crate) fn build<T>(device: &Device, config: StreamConfig, core: Arc<Mutex<AudioCore>>, shared: Arc<Shared>, lost: Arc<AtomicBool>) -> Result<Stream, String>
 where
     T: SizedSample + FromSample<f32>,
@@ -405,16 +470,21 @@ where
     // Début et durée du rappel précédent : un rappel qui arrive bien après la fin du bloc
     // d'avant trahit un bloc manqué (craquement).
     let mut watch = LateWatch::new();
+    let mut latency = LatencyMeter::new();
     device
         .build_output_stream(
             config,
-            move |data: &mut [T], _: &cpal::OutputCallbackInfo| {
+            move |data: &mut [T], info: &cpal::OutputCallbackInfo| {
                 let t0 = Instant::now();
+                let mem0 = crate::alloc::compte();
                 let frames = data.len() / ch;
                 let dur = frames as f32 / sr;
                 if watch.tick(t0, dur) {
                     shared.diag_count(crate::engine::Diag::LateCallback);
                 }
+                // Latence réelle : de ce rappel au moment où la carte son jouera ce qu'il calcule.
+                let ts = info.timestamp();
+                shared.set_output_latency(latency.tick(ts.playback.checked_duration_since(ts.callback).map(|d| d.as_secs_f64())));
                 shared.block.store(frames as u32, Ordering::Relaxed);
                 shared.callbacks.fetch_add(1, Ordering::Relaxed);
                 let Ok(mut core) = core.try_lock() else {
@@ -424,12 +494,15 @@ where
                 };
                 let AudioCore { engine, rx, rec, buf } = &mut *core;
                 let recording = shared.recording.load(Ordering::Relaxed);
-                while let Ok(c) = rx.try_recv() {
+                while let Ok(c) = rx.pop() {
                     engine.handle(c);
                 }
+                let (t0_ns, mut done) = (shared.ns_of(t0), 0usize);
                 for chunk in data.chunks_mut(ch * BLOCK) {
                     let frames = chunk.len() / ch;
                     let b = &mut buf[..frames * 2];
+                    engine.stamp(t0_ns + (done as f64 / sr as f64 * 1e9) as u64);
+                    done += frames;
                     engine.process(b);
                     for (f, out) in chunk.chunks_mut(ch).enumerate() {
                         let (l, r) = (b[2 * f], b[2 * f + 1]);
@@ -454,6 +527,10 @@ where
                 }
                 if frames > 0 {
                     shared.report_cpu(t0.elapsed().as_secs_f32() * sr / frames as f32);
+                }
+                // Le fil audio ne doit ni allouer ni libérer : si ça arrive, le diagnostic le dit.
+                if crate::alloc::compte().calls_since(&mem0) > 0 {
+                    shared.diag_count(crate::engine::Diag::AudioAlloc);
                 }
             },
             move |e| {

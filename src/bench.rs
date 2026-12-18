@@ -32,6 +32,11 @@ impl Mesure {
 
 /// Un morceau synthétique (bruit filtré et clics sur les temps), à 44,1 kHz pour exercer le rééchantillonnage.
 fn morceau(bpm: f64, secs: f64, seed: u32) -> Box<Player> {
+    Box::new(Player::new(son(bpm, secs, seed), bpm, 0.0, 0.0))
+}
+
+/// Le son d'un morceau synthétique (voir `morceau`).
+pub(crate) fn son(bpm: f64, secs: f64, seed: u32) -> Arc<Audio> {
     let sr = 44100.0;
     let n = (secs * sr) as usize;
     let mut data = vec![0f32; n * 2];
@@ -50,14 +55,14 @@ fn morceau(bpm: f64, secs: f64, seed: u32) -> Box<Player> {
         data[i * 2] = v;
         data[i * 2 + 1] = v * 0.9;
     }
-    Box::new(Player::new(Arc::new(Audio { data, sr: sr as f32 }), bpm, 0.0, 0.0))
+    Arc::new(Audio { data, sr: sr as f32 })
 }
 
-fn set(src: &str) -> Box<crate::lang::Set> {
+pub(crate) fn set(src: &str) -> Box<crate::lang::Set> {
     Box::new(crate::lang::parse(src, Arc::new(SampleBank::default())).expect("set du banc d'essai"))
 }
 
-const SET_DENSE: &str = "bpm 126
+pub(crate) const SET_DENSE: &str = "bpm 126
 kick \"bd*4\" gain 1.1
 hats \"[~ hh]*4\" gain 0.6 hpf 6000
 oh \"~ oh ~ oh\" cut 1

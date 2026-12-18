@@ -1,0 +1,46 @@
+// Hardcore / gabber, 176 bpm en fa phrygien : un kick saturé qui sert aussi de basse, des leads qui hurlent.
+// En live : « scene intro », « scene montee », « scene drop », « scene break » (« scene all » : tout).
+bpm 176
+quant 4
+delaytime 0.75
+delayfb 0.4
+master 0.85
+
+// Le kick gabber : une 808 longue écrasée par la saturation. « speed » l'accorde (0.891 = fa, 0.944 = sol bémol, 0.794 = mi bémol) :
+// c'est lui qui joue la ligne de basse. Une mesure sur quatre, le dernier temps est doublé.
+kick   "<808*4 808*4 808*4 [808 808 808 808*2]>"      speed <0.891 0.891 0.944 0.794> dist 0.85 dec 0.5 cut 3 gain 0.72
+// L'attaque : un kick court et filtré par-dessus, pour le « clic » qui perce le mix.
+click  "<bd*4 bd*4 bd*4 [bd bd bd bd*2]>"             hpf 300 dec 0.4 gain 0.5
+// Le dernier clap se dédouble une mesure sur deux, au hasard.
+clap   "~ cp ~ [cp | cp cp]"                          gain 0.45 dist 0.2 verb 0.2
+open   "[~ oh]*4"                                     gain 0.3 hpf 5000 dec 0.6 cut 1
+ride   "rd*8"                                         gain rand 0.1 0.22 pan -0.3
+// Roulement de caisse claire pour la montée : de plus en plus serré, de plus en plus fort.
+roll   "<sn*8 sn*8 sn*16 [sn*16 sn*32]>"              gain <0.15 0.18 0.22 0.27> hpf 300 dist 0.2 verb 0.2
+// Le break de démo accéléré et saturé : quatre mesures, de la boucle intacte au bégaiement complet.
+amen   "<[0 1 2 3 . 4 5 6 7] [0 1 [2 2] 3 . 4 [5 5] 6 [7 7 7 7]] [0 0 2 3 . 4 4 [6 6] 7] [[0 0] [0 0] [2 2] [2 2] . [4 4 4 4] [4 4 4 4] 6*8 ~]>"
+       sample brk slice 8 fit 1 cut 2 dist 0.4 hpf 350 gain 0.4
+
+// Lead « hoover » : des dents de scie très désaccordées, phaser et saturation. Le sol bémol (2e degré abaissé) fait la menace.
+hoover supersaw "<[0 ~ 0 1 ~ 0 ~ 3 . ~ 0 1 ~ 5 ~ 4 ~] [0 ~ 0 1 ~ 0 ~ 3 . ~ 4 3 ~ 1 ~ 0 ~] [1 ~ 1 3 ~ 1 ~ 5 . ~ 1 3 ~ 5 ~ 3 ~] [-1 ~ -1 1 ~ -1 ~ 3 . ~ 4 3 ~ 1 ~ 0 ~]>"
+       scale phrygian root f4
+       detune 0.8 phaser 0.5 dist 0.4 lpf 5000 legato 0.9 att 0.01 rel 0.1 verb 0.25 duck kick 0.6 gain 0.35
+// Accords « rave » : un accord déplacé en bloc avec la basse, en coups euclidiens (5 sur 8).
+stabs  saw "<f4'min f4'min f#4'maj eb4'min>(5,8)"     legato 0.4 dist 0.3 hpf 300 lpf sin 1200 6000 8
+       pan sin -0.5 0.5 3 verb 0.2 duck kick 0.7 gain 0.24
+// Cri acide : une seule note en doubles-croches (l'octave sur le 3e pas), tout se passe dans le filtre qui s'ouvre en 4 mesures.
+acid   square "[f2 f2 f3 f2]*4" trans <0 0 1 -2> degrade 0.15
+       lpf saw 200 5000 4 res 0.85 env 0.5 dec 0.08 legato 0.5 dist 0.5 duck kick 0.8 gain 0.2
+// Le thème du break : quatre mesures lentes en cordes pincées, avec beaucoup d'espace autour.
+piano  pluck "<[0 _ 4 _ 3 _ 4 _] [5 _ 4 _ 2 _ _ _] [1 _ 5 _ 3 _ 5 _] [6 _ 3 _ 1 2 3 _]>" scale phrygian root f4
+       delay 0.5 verb 0.6 gain 0.5
+pad    supersaw "<f3'min f3'min f#3'maj eb3'min>"     att 0.5 sus 0.9 rel 1.5
+       lpf sin 800 3000 8 chorus 0.5 verb 0.6 gain 0.22
+// Sirène : deux notes qui alternent, plus haut à chaque mesure, deux fois plus vite sur les deux dernières.
+sirene square "<[0 4]*4 [1 5]*4 [2 6]*8 [3 7]*8>" scale phrygian root f5
+       hpf saw 300 2500 4 lpf 6000 legato 0.9 phaser 0.4 delay 0.3 verb 0.4 gain 0.14
+
+scene intro  kick click ride acid
+scene montee click roll amen stabs acid sirene
+scene drop   kick click clap open ride amen hoover stabs acid
+scene break  ride piano pad

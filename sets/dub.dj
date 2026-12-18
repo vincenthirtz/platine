@@ -1,0 +1,49 @@
+// Dub reggae, 74 bpm : contretemps d'accords, basse qui chante, échos qui s'emballent.
+// En live : « scene intro », « scene onedrop », « scene steppers », « scene dubwise ».
+bpm 74
+swing 0.1
+quant 4
+delaytime 0.75     // écho en croche pointée : il retombe entre les temps
+delayfb 0.68       // beaucoup de réinjection : chaque coup envoyé dans l'écho rebondit longtemps
+master 0.9
+
+// « One drop » : le premier temps reste vide, la grosse caisse tombe avec le rimshot sur 2 et 4.
+kick    "~ bd ~ bd"                           gain 0.95 speed 0.9 lpf 2200
+// « Steppers » : l'autre pied du reggae, une grosse caisse sur chaque temps (scène steppers).
+step    "bd*4"                                gain 0.9 speed 0.9 lpf 2200
+rim     "~ rim ~ rim"                         gain 0.5 verb 0.3 pan -0.15
+// Charley en triolets, le coup du milieu sauté : le balancement du reggae.
+hats    "[hh ~ hh]*4" every 4 degrade 0.4     gain rand 0.2 0.45 pan 0.3 hpf 500
+// Caisse claire jetée dans l'écho : elle n'arrive qu'une mesure sur deux et rebondit toute seule.
+snare   "<~ [~ ~ ~ ~ ~ ~ ~ sn]>"              gain 0.45 speed 1.2 delay 0.9 verb 0.3 pan 0.2
+// Roulement de timbales toutes les 4 mesures, pour relancer.
+fill    "<~ ~ ~ [~ ~ ~ ~ ~ [ht ht] mt lt]>"   gain 0.45 dec 1.2 delay 0.4 verb 0.3 pan sin -0.4 0.4 2
+shak    "sh(7,16,2)"                          gain rand 0.1 0.25 pan -0.4
+
+// Le « skank » : l'accord sec sur chaque contretemps. Deux mesures de sol mineur, une de do mineur, puis ré mineur et fa.
+skank   square "<[~ g3'min]*4 [~ g3'min]*4 [~ c4'min]*4 [~ <d4'min f3'maj'1>]*4>"
+        legato 0.35 att 0.005 dec 0.1 sus 0.4 rel 0.08 lpf 1800 hpf 300 phaser 0.3 verb 0.2 gain 0.42 pan 0.25
+// Orgue « bubble » : deux doubles-croches qui roulent entre les contretemps, tout doucement.
+organ   tri "<[~ ~ g4'min g4'min]*4 [~ ~ g4'min g4'min]*4 [~ ~ g4'min'1 c4'min'2]*4 [~ ~ f4'maj d4'min'1]*4>"
+        legato 0.5 att 0.005 sus 0.7 rel 0.05 lpf 1200 chorus 0.5 gain 0.24 pan -0.35
+// Basse mélodique : ronde, sans aigu, elle porte le thème. Quatre phrases d'une mesure, écrites une fois puis enchaînées.
+let b1 = "g1 ~ ~ g1 ~ bb1 ~ d2 . ~ ~ c2 ~ d2 ~ ~ ~"
+let b2 = "g1 ~ ~ g1 ~ bb1 ~ d2 . ~ f2 ~ d2 ~ bb1 a1 ~"
+let b3 = "c2 ~ ~ c2 ~ eb2 ~ g2 . ~ ~ f2 ~ eb2 ~ ~ ~"
+let b4 = "d2 ~ ~ d2 ~ f2 ~ a1 . ~ ~ bb1 ~ a1 ~ f1 ~"
+bass    sine "<$b1 $b2 $b3 $b4>"
+        legato 0.9 att 0.01 rel 0.15 lpf 450 dist 0.12 gain 0.85
+// Mélodica : quelques notes plaintives, envoyées dans l'écho, différentes à chaque passage.
+melo    square "<[~ ~ 4 ~ 2 0 ~ ~] ~ [~ 7 ~ 6 4 ~ 2 ~] ~>" scale minor root g4 degrade 0.2
+        att 0.03 sus 0.7 rel 0.2 lpf 2200 res 0.2 chorus 0.4 delay 0.6 verb 0.3 gain 0.24 pan -0.2
+// Cuivres : un coup d'accord de temps en temps, que l'écho répète en s'éteignant.
+horns   saw "<~ [~ ~ ~ g3'min7] ~ [~ d4'min7 ~ ~]>" every 3 mute
+        att 0.03 dec 0.2 sus 0.5 rel 0.2 legato 0.6 lpf 1600 res 0.2 delay 0.8 verb 0.3 gain 0.22 pan 0.4
+// Sirène : quatre notes qui montent, toutes les 4 mesures ; le filtre balaie pendant que l'écho les fait rebondir.
+siren   square "<~ ~ [~ ~ ~ ~ g5 bb5 d6 g6] ~>"
+        att 0.01 sus 0.8 rel 0.1 lpf sin 900 4500 3 res 0.4 delay 0.85 verb 0.4 gain 0.07 pan sin -0.7 0.7 3
+
+scene intro    hats shak skank organ melo
+scene onedrop  kick rim hats skank organ bass melo snare
+scene steppers step rim hats shak skank organ bass horns fill snare siren
+scene dubwise  kick rim bass snare fill horns siren melo

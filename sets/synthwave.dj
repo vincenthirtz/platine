@@ -1,0 +1,43 @@
+// Synthwave, 104 bpm : basse en croches, arpèges, caisse claire noyée dans la reverb.
+// En live : « scene intro », « scene route », « scene drop », « scene break ».
+bpm 104
+quant 4
+delaytime 0.75
+delayfb 0.45
+master 0.9
+
+kick    "bd ~ bd <~ ~ ~ [~ bd]>"          gain 0.95 lpf 3000
+// La caisse claire des années 80 : accordée bas, allongée, avec une grande reverb.
+snare   "~ sn ~ sn"                       gain 0.7 speed 0.85 dec 1.4 verb 0.6
+clap    "~ cp ~ cp"                       gain 0.3 verb 0.5 pan 0.15
+// Charley : croches ou doubles-croches, tiré au hasard à chaque mesure.
+hats    "[hh*8 | hh*8 | hh*16]"           gain rand 0.15 0.35 pan 0.3 cut 1
+open    "~ ~ ~ ~ ~ ~ ~ oh" every 2 mute   gain 0.25 dec 0.8 pan 0.3 cut 1
+// Descente de toms toutes les 4 mesures, de l'aigu au grave et de droite à gauche.
+toms    "<~ ~ ~ [~ ~ ~ ~ ht ht mt lt]>"   gain 0.5 dec 1.4 verb 0.5 pan saw 0.6 -0.6 1
+crash   "<cy ~ ~ ~>"                      gain 0.25 dec 1.5 verb 0.5 pan -0.2
+
+// Basse en croches, à l'octave une fois sur quatre ; le filtre s'ouvre lentement sur 8 mesures.
+bass    saw "<[e1!3 e2]*2 [c2!3 c3]*2 [g1!3 g2]*2 [d2!3 d3 d2 d2 f#2 a2]>"
+        legato 0.7 att 0.005 dec 0.15 sus 0.5 rel 0.08 lpf sin 500 1400 8 res 0.25 env 0.4
+        dist 0.15 duck kick 0.5 gain 0.75
+// Arpège en doubles-croches : quatre notes par temps, une fois en montant, une fois en descendant.
+arp     square "<e3'min7*4 c3'maj7*4 g3'add9*4 d3'add9*4>" arp updown every 4 rev
+        legato 0.6 dec 0.12 sus 0.3 rel 0.1 lpf sin 900 3500 16 res 0.3 delay 0.35 gain 0.27 pan sin -0.5 0.5 4
+// Nappe : mi mineur, do, sol, ré. Désaccordée et large, elle respire avec la grosse caisse.
+pad     supersaw "<e3'min7 c3'maj7 g3'add9 d3'add9>"
+        att 0.6 sus 0.9 rel 1.5 detune 0.6 lpf 2200 chorus 0.7 verb 0.5 gain 0.2 duck kick 0.4
+// Cuivres synthétiques : l'accord frappé en 3 coups sur 8, une mesure sur quatre plus dense.
+brass   saw "<e4'min(3,8) c4'maj(3,8) g3'maj'1(3,8) d4'maj(5,8)>"
+        att 0.02 dec 0.2 sus 0.5 rel 0.2 legato 0.8 lpf 2600 env 0.3 chorus 0.5 verb 0.3 gain 0.2 pan -0.3
+// Thème : une phrase de 4 mesures en mi mineur, tenue et chantante, avec du delay.
+lead    saw "<[4 _ _ 2 _ _ 4 7] [6 _ _ _ ~ ~ 4 2] [4 _ _ 2 _ _ 1 2] [3 _ _ 4 _ _ _ ~]>" scale minor root e4
+        att 0.02 sus 0.8 rel 0.3 legato 0.95 lpf 3200 res 0.2 chorus 0.5 delay 0.4 verb 0.35 gain 0.28
+// Cloches FM : 7 notes sur une grille de 8, le motif glisse d'un pas à chaque mesure.
+bells   fm "{0 4 7 ~ 9 7 4}%8" scale pentamin root e5 degrade 0.3
+        ratio 3 index 1.5 dec 0.4 sus 0 rel 0.6 delay 0.5 verb 0.5 gain 0.15 pan sin 0.6 -0.6 6
+
+scene intro  pad arp bells crash
+scene route  kick snare hats bass arp pad crash
+scene drop   kick snare clap hats open toms crash bass arp pad brass lead
+scene break  pad lead bells toms open brass

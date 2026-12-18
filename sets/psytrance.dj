@@ -1,0 +1,46 @@
+// Psytrance, 144 bpm en fa dièse phrygien : basse en doubles-croches derrière le kick, leads qui tournent en polymétrie.
+// En live : « scene intro », « scene montee », « scene drop », « scene break » (« scene all » : tout).
+bpm 144
+quant 4
+delaytime 0.75
+delayfb 0.5
+master 0.9
+
+kick   "bd*4"                                  gain 1.15 dec 0.7
+// La basse psy : rien sur le temps (c'est la place du kick), puis trois doubles-croches.
+// À la quatrième mesure, le dernier temps saute à l'octave et au demi-ton phrygien.
+bass   saw "<[[~ f#1 f#1 f#1]*4]!3 [[~ f#1 f#1 f#1]*3 [~ f#1 f#2 g1]]>"
+       lpf 750 res 0.2 env 0.5 dec 0.07 sus 0.15 legato 0.45 dist 0.15 duck kick 0.3 gain 1
+hats   "[~ ~ hh ~]*4"                          gain 0.5 hpf 7000 cut 1
+shak   "sh*16"                                 gain rand 0.06 0.22 pan sin -0.4 0.4 2
+snare  "~ sn ~ sn" every 8 fast 2              gain 0.3 hpf 500 verb 0.2
+// Percussions : 5 pas contre 16, elles font le tour en 5 mesures.
+perc   "{rim ~ ht ~ rim}%16"                   gain 0.2 speed 1.2 pan sin 0.6 -0.6 5 delay 0.2
+
+// La spire : un motif de 7 pas contre 16. Il ne retombe sur ses pieds que toutes les 7 mesures.
+spire  saw "{0 3 1 5 4 7 ~}%16" scale phrygian root f#3
+       lpf sin 500 4200 8 res 0.65 env 0.4 dec 0.09 sus 0.2 legato 0.4
+       delay 0.3 gain 0.24 pan sin -0.5 0.5 3 duck kick 0.4
+// L'orbite : 11 pas contre 16, une octave plus haut, à l'envers une mesure sur quatre.
+// Son filtre et son panoramique tournent à contresens de ceux de la spire.
+orbite square "{7 ~ 8 7 5 ~ 4 3 ~ 1 0}%16" scale phrygian root f#4 every 4 rev
+       lpf sin 3800 700 6 res 0.5 dec 0.08 sus 0.1 legato 0.35
+       delay 0.4 verb 0.2 gain 0.15 pan sin 0.5 -0.5 3
+// La vrille : des triolets (12 notes par mesure) contre les doubles-croches de la basse.
+vrille pluck "0 1 3 . 4 5 7 . 8 7 5 . 4 3 1" scale phrygian root f#4 every 4 fast 2
+       delay 0.45 verb 0.3 gain 0.24 pan sin -0.7 0.7 4
+// Bulles FM : l'index (le timbre) monte en dent de scie toutes les 2 mesures.
+bulles fm "f#3*16" degrade 0.45                ratio 1.5 index saw 1 10 2 dec 0.06 sus 0 rel 0.05
+       hpf 400 delay 0.25 gain 0.2 pan rand -0.8 0.8
+// Le grognement : une note tenue dont le filtre bat deux fois par mesure.
+growl  saw "<f#1 f#1 f#1 g1>"                  legato 1 sus 1 lpf sin 150 1600 0.5 res 0.6
+       dist 0.4 phaser 0.4 gain 0.2
+pad    supersaw "<[f#2,c#3,f#3,b3] [f#2,c#3,g3,b3]>/4" detune 0.35 att 2 sus 0.9 rel 4 legato 1
+       lpf sin 500 2500 16 chorus 0.5 verb 0.7 gain 0.17 duck kick 0.6
+// Montée : un roulement de toms dont la hauteur et le volume grimpent sur 8 mesures.
+montee "ht*16"                                 speed saw 0.5 2.5 8 gain saw 0.04 0.3 8 hpf 300 verb 0.4 delay 0.2
+
+scene intro  kick bass hats shak bulles
+scene montee kick hats shak snare perc spire pad montee
+scene drop   kick bass hats shak snare perc spire orbite vrille bulles
+scene break  pad orbite vrille growl perc

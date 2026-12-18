@@ -32,27 +32,28 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
     let sr = config.sample_rate as f32;
 
     let shared = Arc::new(Shared::new());
-    let (cmd_tx, cmd_rx) = mpsc::channel::<Cmd>();
+    // Les commandes passent par un relais : le fil audio les lit dans un anneau préalloué.
+    let (cmd_tx, cmd_in) = mpsc::channel::<Cmd>();
+    let (cmd_ring, cmd_rx) = rtrb::RingBuffer::<Cmd>::new(CMD_RING);
+    thread::spawn(move || relay(cmd_in, cmd_ring));
     let (trash_tx, trash_rx) = mpsc::sync_channel::<Garbage>(16);
     let (note_tx, note_rx) = mpsc::sync_channel::<Notice>(64);
     // Les anciens sets sont libérés ici, hors du thread audio.
-    thread::spawn(move || for _old in trash_rx {});
+    thread::spawn(move || drain(trash_rx, drop));
     // Les notices ont besoin de la console (créée plus bas) pour les captures du sampler.
     let console: Arc<std::sync::OnceLock<Weak<Mutex<Control>>>> = Arc::default();
     let console2 = console.clone();
     thread::spawn(move || {
-        for n in note_rx {
-            match n {
-                Notice::Captured { pad, bars, buf, sr } => match console2.get().and_then(Weak::upgrade) {
-                    Some(c) => c.lock().unwrap().captured(pad, bars, buf, sr),
-                    None => say("  ✗ sampler : console indisponible"),
-                },
-                Notice::Applied { deck, bar } => {
-                    let tag = if deck > 0 { format!(" (deck {})", deck_letter(deck)) } else { String::new() };
-                    say(format!("  ▶ mesure {} : nouveau code en lecture{tag}", bar + 1))
-                }
+        drain(note_rx, |n| match n {
+            Notice::Captured { pad, bars, buf, sr } => match console2.get().and_then(Weak::upgrade) {
+                Some(c) => c.lock().unwrap().captured(pad, bars, buf, sr),
+                None => say("  ✗ sampler : console indisponible"),
+            },
+            Notice::Applied { deck, bar } => {
+                let tag = if deck > 0 { format!(" (deck {})", deck_letter(deck)) } else { String::new() };
+                say(format!("  ▶ mesure {} : nouveau code en lecture{tag}", bar + 1))
             }
-        }
+        })
     });
 
     let mut engine = Engine::new(sr, shared.clone(), Some(trash_tx), Some(note_tx));

@@ -1,13 +1,16 @@
 //! Platine — DJ live coding en Rust.
 
 mod achats;
+mod alloc;
 mod analysis;
 mod bench;
 mod bilan;
+mod catalogue;
 mod clavier;
 mod demandes;
 mod dsp;
 mod edit;
+mod endurance;
 mod engine;
 mod gui;
 mod key;
@@ -47,6 +50,10 @@ use std::sync::Arc;
 use engine::{Cmd, Engine, Shared};
 use samples::SampleBank;
 
+/// L'allocateur compte les appels de chaque fil : le fil audio ne doit pas en faire (voir `alloc`).
+#[global_allocator]
+static ALLOCATEUR: alloc::Compteur = alloc::Compteur;
+
 /// Tests : ceux qui chargent le CPU prennent ce verrou en lecture, le test en temps réel de
 /// l'horloge MIDI en écriture. Sans ça, il mesure les à-coups des autres tests, pas les siens.
 #[cfg(test)]
@@ -62,24 +69,6 @@ fn realtime_test() -> std::sync::RwLockWriteGuard<'static, ()> {
     TEST_CPU.write().unwrap_or_else(|e| e.into_inner())
 }
 
-/// Sets de départ pour `platine new --style …` (le premier est celui par défaut).
-const STYLES: [(&str, &str); 11] = [
-    ("demarrage", include_str!("../sets/demarrage.dj")),
-    ("techno", include_str!("../sets/techno.dj")),
-    ("house", include_str!("../sets/house.dj")),
-    ("dnb", include_str!("../sets/dnb.dj")),
-    ("hiphop", include_str!("../sets/hiphop.dj")),
-    ("ambient", include_str!("../sets/ambient.dj")),
-    ("garage", include_str!("../sets/garage.dj")),
-    ("trance", include_str!("../sets/trance.dj")),
-    ("afro", include_str!("../sets/afro.dj")),
-    ("lofi", include_str!("../sets/lofi.dj")),
-    ("minimal", include_str!("../sets/minimal.dj")),
-];
-
-/// Samples de démo (fabriqués avec Platine, libres de droits), déposés par `new` et `tuto`.
-const DEMO_SAMPLES: [(&str, &[u8]); 2] = [("brk.wav", include_bytes!("../sets/samples/brk.wav")), ("stab.wav", include_bytes!("../sets/samples/stab.wav"))];
-
 /// Leçons du tutoriel (`platine tuto`).
 const LESSONS: [(&str, &str); 8] = [
     ("01-premier-son.dj", include_str!("../tuto/01-premier-son.dj")),
@@ -93,20 +82,6 @@ const LESSONS: [(&str, &str); 8] = [
 ];
 
 /// Dépose les samples de démo dans `dir/samples/` (sans écraser ceux qui existent).
-fn write_demo_samples(dir: &Path) -> Result<Vec<&'static str>, String> {
-    let sdir = dir.join("samples");
-    std::fs::create_dir_all(&sdir).map_err(|e| format!("{} : {e}", sdir.display()))?;
-    let mut added = Vec::new();
-    for (name, bytes) in DEMO_SAMPLES {
-        let p = sdir.join(name);
-        if !p.exists() {
-            std::fs::write(&p, bytes).map_err(|e| format!("{} : {e}", p.display()))?;
-            added.push(name.trim_end_matches(".wav"));
-        }
-    }
-    Ok(added)
-}
-
 fn cmd_tuto(args: &[String]) -> Result<(), String> {
     let dir = args.first().filter(|a| !a.starts_with('-')).map(PathBuf::from).unwrap_or_else(|| PathBuf::from("platine-tuto"));
     std::fs::create_dir_all(&dir).map_err(|e| format!("{} : {e}", dir.display()))?;
@@ -117,7 +92,7 @@ fn cmd_tuto(args: &[String]) -> Result<(), String> {
             std::fs::write(&p, src).map_err(|e| format!("{} : {e}", p.display()))?;
         }
     }
-    write_demo_samples(&dir)?;
+    catalogue::demo_samples(&dir)?;
     let first = dir.join(LESSONS[0].0);
     println!("Tutoriel : {} (8 leçons)", dir.display());
     println!("Ouvre {} dans ton éditeur ; dans Platine, tape « suivant » pour passer à la leçon d'après.\n", first.display());
@@ -393,7 +368,8 @@ const USAGE: &str = "\
 Platine — DJ live coding
 
   platine tuto [dossier]                tutoriel en 8 leçons (crée les fichiers et lance la 1re)
-  platine new <set.dj> [--style S]      crée un set de départ (styles : demarrage, techno, house, dnb, hiphop, ambient, garage, trance, afro, lofi, minimal)
+  platine new <set.dj> [--style S]      crée un set tout fait dans le style S (voir `platine styles` ; par défaut : demarrage)
+  platine styles                        liste les styles de sets tout faits, avec leur tempo et leur caractère
   platine live <set.dj> [b.dj|morceau.mp3] [options] joue le set (et un 2e fichier ou un morceau sur le deck B)
       --rec <sortie.wav>                enregistre tout ce qui sort
       --device <n>                      choisit la sortie audio (voir `devices`)
@@ -411,6 +387,7 @@ Platine — DJ live coding
       --plain                           console texte au lieu de l'interface
   platine render <set.dj> [-o x.wav] [--bars 16]   rendu hors-ligne en WAV
       --stems                           + une piste par fichier (dossier <nom>-pistes/)
+      --scene <nom>                     seulement les pistes de cette scène
       --normalize                       crête à -1 dBFS (même gain pour toutes les pistes)
   platine check <set.dj> [--json] [--stdin]   vérifie le code sans jouer (--json : pour l'éditeur)
   platine analyse <dossier> [--force]  pré-analyse tes morceaux (tempo, tonalité, gain) : rien à attendre en soirée
@@ -429,6 +406,7 @@ Platine — DJ live coding
   platine spotify logout                oublie la connexion
 
   platine bench [secondes]              mesure le coût du moteur audio (set dense, 64 voix, 4 decks keylock, effets) — en --release
+  platine endurance [heures]            simule une soirée entière sans carte son (6 h par défaut) et vérifie que rien ne dérive — en --release
 
 Raccourci : `platine set.dj` = `platine live set.dj`";
 
@@ -440,12 +418,18 @@ fn main() {
             Ok(())
         }
         Some("new") => cmd_new(&args[1..]),
+        Some("styles") => {
+            println!("Sets tout faits — `platine new monset.dj --style NOM`, ou en direct : `load b NOM`, bouton SETS d'un deck\n");
+            print!("{}", catalogue::listing());
+            Ok(())
+        }
         Some("live") => cmd_live(&args[1..]),
         Some("render") => cmd_render(&args[1..]),
         Some("check") => cmd_check(&args[1..]),
         Some("tuto" | "tutoriel") => cmd_tuto(&args[1..]),
         Some("devices") => live::list_devices(),
         Some("bench") => bench::run(&args[1..]),
+        Some("endurance") => endurance::run(&args[1..]),
         Some("midi") => midi::list(),
         Some("analyse" | "analyze") => cmd_analyse(&args[1..]),
         Some("spotify") => cmd_spotify(&args[1..]),
@@ -472,16 +456,16 @@ fn opt(args: &[String], names: &[&str]) -> Option<String> {
 
 fn cmd_new(args: &[String]) -> Result<(), String> {
     let path = file_arg(args)?;
-    let style = opt(args, &["--style", "-s"]).unwrap_or_else(|| STYLES[0].0.to_string());
-    let Some((_, template)) = STYLES.iter().find(|(n, _)| *n == style) else {
-        let names: Vec<&str> = STYLES.iter().map(|(n, _)| *n).collect();
-        return Err(format!("style inconnu '{style}' (choix : {}){}", names.join(", "), lang::did_you_mean(&style, names.iter().copied())));
+    let style = opt(args, &["--style", "-s"]).unwrap_or_else(|| catalogue::STYLES[0].name.to_string());
+    let Some(template) = catalogue::find(&style).map(|s| s.src) else {
+        let names = catalogue::names();
+        return Err(format!("style inconnu '{style}'{} — `platine styles` les liste : {}", lang::did_you_mean(&style, names.iter().copied()), names.join(", ")));
     };
     if path.exists() {
         return Err(format!("{} existe déjà", path.display()));
     }
     std::fs::write(&path, template).map_err(|e| e.to_string())?;
-    let added = write_demo_samples(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
+    let added = catalogue::demo_samples(path.parent().filter(|p| !p.as_os_str().is_empty()).unwrap_or(Path::new(".")))?;
     println!("Créé : {} (style {style})", path.display());
     if !added.is_empty() {
         println!("Samples de démo dans samples/ : {}", added.join(", "));
@@ -621,7 +605,11 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     let bars: f32 = opt(args, &["--bars"]).map(|b| b.parse().map_err(|_| "--bars attend un nombre")).transpose()?.unwrap_or(16.0);
     let normalize = args.iter().any(|a| a == "--normalize");
     let stems = args.iter().any(|a| a == "--stems");
-    let set = load_set(&path)?;
+    let scene = opt(args, &["--scene"]);
+    let mut set = load_set(&path)?;
+    if let Some(sc) = &scene {
+        keep_scene(&mut set, sc)?;
+    }
     let sr = 48000u32;
     let bpm = set.bpm;
     let names: Vec<String> = set.tracks.iter().map(|t| t.name.clone()).collect();
@@ -635,6 +623,9 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     if stems {
         for (i, _) in names.iter().enumerate() {
             let mut set = lang::parse(&src, bank.clone()).map_err(|e| e.to_string())?;
+            if let Some(sc) = &scene {
+                keep_scene(&mut set, sc)?;
+            }
             for (j, t) in set.tracks.iter_mut().enumerate() {
                 if j != i {
                     t.fader = 0.0;
@@ -653,7 +644,8 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
     };
     let secs = mix.len() as f32 / 2.0 / sr as f32;
     let stats = write_wav(&out, &mix, sr, gain)?;
-    println!("✓ {} — {bars} mesures à {bpm} bpm ({secs:.1} s) · {stats}", out.display());
+    let which = scene.as_ref().map(|s| format!(" · scène {s}")).unwrap_or_default();
+    println!("✓ {} — {bars} mesures à {bpm} bpm ({secs:.1} s){which} · {stats}", out.display());
     if normalize {
         println!("  normalisé : {:+.1} dB", 20.0 * gain.log10());
     }
@@ -665,6 +657,20 @@ fn cmd_render(args: &[String]) -> Result<(), String> {
             let f = dir.join(format!("{:02}-{name}.wav", i + 1));
             let stats = write_wav(&f, buf, sr, gain)?;
             println!("  · {} — {stats}", f.display());
+        }
+    }
+    Ok(())
+}
+
+/// `render --scene NOM` : ne garde que les pistes de cette scène, comme `scene NOM` en live.
+fn keep_scene(set: &mut lang::Set, name: &str) -> Result<(), String> {
+    let Some((_, keep)) = set.scenes.iter().find(|(n, _)| n == name).cloned() else {
+        let names: Vec<&str> = set.scenes.iter().map(|(n, _)| n.as_str()).collect();
+        return Err(if names.is_empty() { format!("ce set n'a pas de scène (« {name} » demandée)") } else { format!("scène inconnue '{name}'{} — scènes du set : {}", lang::did_you_mean(name, names.iter().copied()), names.join(", ")) });
+    };
+    for t in &mut set.tracks {
+        if !keep.contains(&t.name) {
+            t.muted = true;
         }
     }
     Ok(())
@@ -719,15 +725,46 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rendu_d_une_scene() {
+        let _cpu = heavy_test();
+        let src = "bpm 120\nkick \"bd*4\"\nhats \"hh*8\" gain 0.3\nbass sine \"c2*2\"\nscene intro hats\nscene drop kick hats bass\n";
+        let parse = || lang::parse(src, Arc::new(SampleBank::default())).unwrap();
+        let mut set = parse();
+        keep_scene(&mut set, "intro").unwrap();
+        assert_eq!(set.tracks.iter().map(|t| t.muted).collect::<Vec<_>>(), [true, false, true]);
+        let err = keep_scene(&mut parse(), "dorp").unwrap_err();
+        assert!(err.contains("drop") && err.contains("intro"), "{err}");
+        // La scène sonne, et moins fort que le set entier.
+        let rms = |b: &[f32]| (b.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / b.len() as f64).sqrt();
+        let (all, intro) = (rms(&render_set(parse(), 2.0, 48000)), rms(&render_set(set, 2.0, 48000)));
+        assert!(intro > 1e-4 && intro < all * 0.5, "intro {intro}, tout {all}");
+    }
+
+    #[test]
     fn sets_d_exemple_sans_erreur_ni_remarque() {
         let (bank, _) = SampleBank::load(Path::new("sets/samples"));
         let bank = Arc::new(bank);
-        for (name, src) in STYLES {
+        for (name, src) in catalogue::STYLES.iter().map(|s| (s.name, s.src)) {
             let set = lang::parse(src, bank.clone()).unwrap_or_else(|e| panic!("{name} : {e:?}"));
             assert!(set.warnings.is_empty(), "{name} : {:?}", set.warnings);
             assert!(set.tracks.len() >= 3, "{name} : trop peu de pistes");
             // Hors set de départ, chaque style se joue en scènes.
             assert!(name == "demarrage" || set.scenes.len() >= 3, "{name} : scènes attendues");
+            // Chaque scène ne nomme que des pistes du set, et chaque piste sert dans une scène au moins.
+            for (scene, tracks) in &set.scenes {
+                assert!(!tracks.is_empty(), "{name} : scène {scene} vide");
+                for t in tracks {
+                    assert!(set.tracks.iter().any(|x| &x.name == t), "{name} : la scène {scene} nomme « {t} », qui n'existe pas");
+                }
+            }
+            if name != "demarrage" {
+                for t in &set.tracks {
+                    assert!(set.scenes.iter().any(|(_, ts)| ts.contains(&t.name)), "{name} : la piste {} n'est dans aucune scène", t.name);
+                }
+            }
+            // La liste `platine styles` montre la première ligne : le style, le tempo, le caractère.
+            assert!(catalogue::blurb(src).chars().count() >= 20 && !catalogue::blurb(src).starts_with("bpm"), "{name} : première ligne de présentation attendue");
+            assert!(set.master <= 0.9 + 1e-6, "{name} : master à 0.9 au plus");
         }
     }
 }

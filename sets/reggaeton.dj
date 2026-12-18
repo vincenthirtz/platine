@@ -1,0 +1,48 @@
+// Reggaeton, 94 bpm en sol mineur : le dembow (kick sur les temps, caisse claire décalée) ne s'arrête jamais.
+// En live : « scene intro », « scene couplet », « scene drop », « scene break » (« scene all » : tout).
+bpm 94
+quant 4
+delaytime 0.75
+delayfb 0.35
+master 0.9
+
+// La grille : sol mineur deux mesures, mi bémol, puis ré 7 qui ramène au début.
+let prog = "<g3'min g3'min eb3'maj d3'7>"
+
+kick   "bd*4"                                         gain 1.0 lpf 2800
+// Le dembow : la caisse claire découpe chaque moitié de mesure en 3 + 3 + 2 doubles-croches, contre le kick régulier.
+snare  "[~ ~ ~ sn ~ ~ sn ~]*2"                        gain 0.7 verb 0.12
+// Le même dessin doublé au rimshot ; la fin de mesure choisit entre un, deux ou trois coups.
+rim    "~ ~ ~ rim ~ ~ rim ~ . ~ ~ ~ rim ~ ~ [rim | rim rim | rim*3] ~" gain 0.35 pan -0.3 delay 0.15
+// Charleys en croches ; le dernier temps tire au sort entre croches, doubles-croches et triolet.
+hats   "hh*2 hh*2 hh*2 [hh*2 | hh*4 | hh*3]"          gain rand 0.15 0.35 hpf 5000 pan 0.3 cut 1
+open   "~ ~ ~ ~ ~ ~ ~ <~ oh>"                         gain 0.25 dec 0.8 cut 1
+shak   "sh*16"                                        gain rand 0.05 0.2 pan sin -0.5 0.5 4
+// Timbales : une descente en fin de phrase, une mesure sur quatre seulement.
+timbal "<~ ~ ~ [~ ~ ~ ~ ~ ~ ~ ~ ~ ~ ht ~ ht mt [mt mt] lt]>" speed 1.4 gain 0.35 verb 0.25 pan 0.2
+// Güiro imité par des claves graves : 7 pas contre 16, il ne retombe jamais avec le dembow.
+guiro  "{cl cl ~ cl ~ ~ cl}%16"                       gain 0.15 speed 0.8 hpf 1500 pan 0.5
+
+// Basse simple : une sinusoïde un peu saturée, calée sur le dembow. « trans » la déplace avec les accords (sol, sol, mi bémol, ré).
+bass   sine "g1 _ _ g1 _ _ g1 _ . ~ ~ ~ g1 _ _ <g1 g1 g1 g2> ~" trans <0 0 8 7>
+       dist 0.25 lpf 900 legato 0.95 att 0.005 rel 0.08 duck kick 0.45 gain 0.65
+
+// Accords plaqués, en cordes pincées, sur le rythme 3 + 3 + 2 du dembow.
+piano  pluck "$prog@3 $prog@3 $prog@2 $prog@3 $prog@3 $prog@2"
+       legato 0.6 lpf 3500 chorus 0.3 verb 0.25 gain 0.4 pan -0.2
+// Mélodie en mineur harmonique : la sensible (fa dièse) lui donne sa couleur. Quatre phrases, une par mesure.
+lead   fm "<[4 ~ 4 5 4 ~ 2 ~ . ~ ~ 0 ~ 2 ~ ~ ~] [4 ~ 4 5 4 ~ 7 ~ . ~ ~ 6 ~ 4 ~ ~ ~] [5 ~ 5 4 2 ~ 0 ~ . ~ ~ 2 ~ 4 ~ ~ ~] [4 ~ 3 ~ 1 ~ 6 ~ . ~ ~ ~ ~ ~ ~ ~ ~]>"
+       scale harmonic root g4 ratio 2 index 1.2 dec 0.25 sus 0.2 rel 0.3 delay 0.35 verb 0.3 gain 0.28
+// Arpège : les accords de quatre notes égrenés en doubles-croches, des notes retirées au hasard ; une mesure sur quatre à l'envers.
+arp    square "<g4'min7 g4'min7 eb4'maj7 d4'7>!4" arp up degrade 0.25 every 4 rev
+       lpf sin 900 3500 8 legato 0.5 dec 0.1 sus 0.3 delay 0.3 gain 0.15 pan sin -0.5 0.5 4
+pad    supersaw "<g2'min9 g2'min9 eb2'maj7 d3'7>"     att 1 sus 0.8 rel 2
+       lpf sin 500 1800 16 chorus 0.5 verb 0.5 gain 0.18 duck kick 0.5
+// Appel de cuivres : deux coups à la fin d'une mesure sur deux, pour annoncer la suivante.
+brass  saw "<~ [~ ~ ~ ~ ~ ~ $prog $prog]>" oct 1      att 0.02 dec 0.15 sus 0.5 rel 0.1 legato 0.7
+       lpf 2200 env 0.5 chorus 0.4 verb 0.3 delay 0.25 gain 0.26
+
+scene intro   rim shak guiro piano pad
+scene couplet kick snare hats shak guiro bass piano
+scene drop    kick snare rim hats open shak timbal guiro bass piano lead arp brass
+scene break   rim timbal lead arp pad

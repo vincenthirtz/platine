@@ -1,0 +1,53 @@
+// Nu-disco, 116 bpm en si mineur : basse à l'octave, charley ouvert à contretemps, cordes et guitare funky.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
+bpm 116
+swing 0.08
+quant 4
+delaytime 0.75
+delayfb 0.35
+master 0.9
+
+// La grille (si mineur 7, mi 9, sol majeur 7, la 6) : la basse en prend la fondamentale, grave puis aiguë.
+let grave  = "<b1 e1 g1 a1>"
+let aigu   = "<b2 e2 g2 a2>"
+// La guitare joue des accords de trois notes serrés : une seule voix bouge d'un accord à l'autre.
+let gratte = "<[d4,f#4,a4] [d4,g#4,b4] [d4,f#4,b4] [c#4,f#4,a4]>"
+let acc    = "<b2'min7 e3'9 g2'maj7 a2'six>"
+
+kick   "bd*4"                                  gain 1.0
+// Caisse claire et clap ensemble sur 2 et 4 ; une mesure sur quatre, la caisse relance.
+snare  "~ [sn,cp] ~ <[sn,cp] [sn,cp] [sn,cp] [[sn,cp] ~ sn sn]>"  gain 0.42 verb 0.3
+hats   "hh*16"                                 gain rand 0.08 0.26 hpf 7000 pan 0.25 cut 1
+// La signature du disco : le charley ouvert sur chaque contretemps.
+open   "[~ oh]*4"                              gain 0.3 hpf 5000 dec 0.5 cut 1
+tamb   "sh*8" every 2 fast 2                   gain rand 0.1 0.25 speed 1.4 pan -0.35
+// Congas : 6 pas contre 16, le motif fait le tour en 3 mesures.
+congas "{mt ~ ht mt ~ lt}%16"                  gain rand 0.14 0.3 speed 1.2 pan sin -0.5 0.5 4 verb 0.15
+// Descente de toms à la fin d'une phrase de huit mesures.
+toms   "<~ ~ ~ ~ ~ ~ ~ [~ ~ ht ht mt mt lt lt]>" gain 0.5 dec 0.8 pan sin 0.5 -0.5 1 verb 0.2
+
+// Basse à l'octave : grave sur le temps, aiguë à contretemps, et une note de passage pour relancer.
+bass   saw "$grave $aigu $grave $aigu $grave $aigu $grave [$aigu <a2 f#2 f#2 a#2>]"
+       lpf 800 res 0.25 env 0.45 dec 0.14 sus 0.4 rel 0.08 legato 0.6 dist 0.1 duck kick 0.45 gain 0.95
+
+// Guitare funky imitée : cordes pincées, notes très courtes, filtre médium et phaser.
+// Rythme euclidien (9 coups sur 16), décalé ou non au hasard à chaque mesure ; « gain rand » fait la main droite.
+guitar pluck "[$gratte(9,16) | $gratte(9,16,3)]" legato 0.25
+       hpf 600 lpf 3800 phaser 0.35 gain rand 0.25 0.55 pan 0.4 verb 0.15
+// Clavier : l'accord complet plaqué deux fois par mesure, à contretemps puis sur le 4e temps.
+keys   fm "~ ~ ~ $acc . ~ ~ $acc ~"
+       ratio 1 index 1.8 dec 0.3 sus 0.2 rel 0.3 legato 0.5 chorus 0.5 verb 0.25 gain 0.32 pan -0.3 duck kick 0.3
+// Cordes : accords tenus dans l'aigu, le filtre s'ouvre lentement sur 16 mesures.
+strings supersaw $acc oct 1                    detune 0.25 att 0.4 sus 0.85 rel 1.2
+       hpf 500 lpf sin 1500 6000 16 chorus 0.4 verb 0.5 gain 0.16 duck kick 0.4
+// Trait de cordes : une phrase qui monte, puis sa réponse qui redescend, deux mesures sur quatre.
+run    saw "<~ [~ ~ ~ ~ 0 1 2 4] ~ [7 _ 5 4 2 _ _ ~]>" scale pentamin root b3
+       att 0.03 dec 0.2 sus 0.7 rel 0.5 lpf 4500 chorus 0.6 delay 0.35 verb 0.4 gain 0.2 pan sin -0.3 0.3 8
+// Arpège scintillant en FM, tout en haut, pour le break et le drop : un quart des notes s'efface.
+bells  fm "<b4'min7 e5'7 g4'maj7 a4'six>!2" arp up degrade 0.25
+       ratio 3 index 1.2 dec 0.25 sus 0 rel 0.3 delay 0.5 verb 0.4 gain 0.1 pan sin 0.5 -0.5 6
+
+scene intro  kick hats tamb congas guitar
+scene groove kick snare hats open tamb bass guitar keys
+scene drop   kick snare hats open tamb congas toms bass guitar keys strings run bells
+scene break  strings keys run bells tamb congas toms

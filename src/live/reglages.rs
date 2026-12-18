@@ -593,7 +593,7 @@ impl Control {
                 let _ = self.tx.send(Cmd::Bpm { bpm, bars: 0.0 });
                 // On entend le son une période audio après l'avoir calculé : on vise la
                 // position *audible* au moment de la frappe.
-                let latency = shared.block.load(Ordering::Relaxed) as f64 / shared.sr.load(Ordering::Relaxed).max(1) as f64 * bpm as f64 / 240.0;
+                let latency = shared.latency() * bpm as f64 / 240.0;
                 let beat = ((shared.pos_now() - latency) * 4.0).round() / 4.0;
                 let _ = self.tx.send(Cmd::Align { pos: beat + latency, at: now });
                 say(format!("  tap : {bpm:.1} bpm ({} frappes)", self.taps.len()));

@@ -25,7 +25,28 @@ platine new monset.dj --style techno      # set de départ (+ samples de démo d
 platine monset.dj                         # joue + recharge à chaque Ctrl+S
 ```
 
-Styles de `new` : `demarrage`, `techno`, `house`, `dnb`, `hiphop`, `ambient`, `garage` (UK 2-step), `trance`, `afro` (afro house), `lofi` et `minimal`. Chaque set d'exemple est commenté et, sauf `demarrage`, se joue en scènes (`scene intro`, `scene drop`…, listées en tête du fichier).
+### Sets tout faits
+
+Platine est livré avec **36 sets prêts à jouer**. Chacun est commenté et, sauf `demarrage`, se joue en scènes (`scene intro`, `scene drop`…, listées en tête du fichier). `platine styles` (ou `sets` dans la console) les présente un par un, avec leur tempo.
+
+| Famille | Sets |
+|---|---|
+| Pour commencer | `demarrage` |
+| House et disco | `house`, `deephouse`, `techhouse`, `acidhouse`, `disco`, `funk`, `progressive`, `afro`, `amapiano`, `latin` |
+| Techno et trance | `techno`, `minimal`, `acidtechno`, `industriel`, `dubtechno`, `electro`, `trance`, `psytrance`, `eurodance`, `hardcore` |
+| Breaks et basses | `dnb`, `jungle`, `breakbeat`, `garage` (UK 2-step), `dubstep`, `footwork` |
+| Hip-hop et tempos lents | `hiphop`, `trap`, `reggaeton`, `triphop`, `dub`, `lofi` |
+| Ambiances | `ambient`, `synthwave`, `idm` |
+
+Pour en poser un sur un deck pendant que ça joue, quatre façons :
+- le bouton **SETS** en tête de chaque deck (ou **POSER UN SET TOUT FAIT** sur un deck vide) : un menu par famille, puis « Tes sets », les fichiers `.dj` de ton dossier ;
+- l'onglet **SETS** de la bibliothèque : glisse un set sur un deck, double-clique pour le poser sur le deck actif, ou clic droit pour choisir le deck. Quand le panneau est grand, chaque set a sa ligne de présentation et ses boutons A B C D ;
+- la console : `load b jungle` ;
+- avant de lancer : `platine new monset.dj --style jungle`.
+
+Le set entre sur la prochaine mesure, **au tempo qui joue déjà** : le tempo écrit dans le set est affiché à côté de son nom, et `bpm 165` y va. Si rien d'autre n'est chargé, c'est son tempo qui s'installe. Son fichier est écrit à côté de tes sets (`jungle.dj`, avec les samples de démo dans `samples/`), et c'est ce fichier que tu retouches ensuite. Rien n'est jamais écrasé : si `jungle.dj` existe déjà, il est repris tel quel, avec tes retouches ; s'il joue déjà sur un autre deck, une copie neuve `jungle 2.dj` est créée.
+
+Les samples de démo : `brk` est un break d'une mesure à 120 bpm (2 secondes), `stab` un accord de do mineur 7 (à transposer avec `speed` dans une autre tonalité).
 
 ### Tutoriel
 
@@ -46,9 +67,10 @@ Ouvre `monset.dj` dans VS Code à côté du terminal, et retire les `//` devant 
 | Commande | Rôle |
 |---|---|
 | `platine live a.dj [b.mp3] [options]` | joue en live (fenêtre graphique, ou `--tui` dans le terminal) ; le 2e fichier (set ou morceau) va sur le deck B |
-| `platine render set.dj -o x.wav --bars 16` | rendu hors-ligne ; `--stems` une piste par fichier, `--normalize` crête à -1 dBFS |
+| `platine render set.dj -o x.wav --bars 16` | rendu hors-ligne ; `--stems` une piste par fichier, `--scene drop` une seule scène, `--normalize` crête à -1 dBFS |
 | `platine check set.dj` | vérifie le code sans jouer (erreurs et remarques) ; `--json --stdin` pour les éditeurs |
-| `platine new set.dj --style house` | crée un set de départ, avec les samples de démo `brk` et `stab` |
+| `platine new set.dj --style house` | crée un set à partir d'un [set tout fait](#sets-tout-faits), avec les samples de démo `brk` et `stab` |
+| `platine styles` | liste les 36 sets tout faits, par famille, avec leur tempo |
 | `platine tuto [dossier]` | tutoriel en 8 leçons |
 | `platine devices` / `platine midi` | liste les sorties et entrées audio / les ports MIDI |
 
@@ -63,13 +85,16 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
 - **8 pads** par deck, en plusieurs modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), REPEAT ([beat repeat, freeze et stutter](#beat-repeat-freeze-et-stutter)), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader, [transitions en un geste](#transitions-en-un-geste) et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
-- **bibliothèque** (redimensionnable), en sept onglets :
+- **bibliothèque** (redimensionnable), en dix onglets :
   - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
   - FILE : la [file d'attente de la soirée](#file-dattente-de-la-soirée) : glisser pour réordonner, ORDONNER, CHARGER LE SUIVANT, chargement auto, [PLANIFIER…](#planifier-la-soirée) ;
   - PILOTE : le [pilote automatique](#pilote-automatique--platine-mixe-seule) : marche, style, animations, le suivant et la transition prévus, MAINTENANT, +8 MESURES, AUTRE, et le journal de ses décisions ;
   - SPOTIFY : tes playlists (Importer en fait une liste Platine, Voir l'ouvre), titres likés, synchro, export de la soirée et playlist de la soirée en direct avec son QR code. Pas encore connecté : colle le Client ID de ton appli et clique Se connecter ;
   - DEMANDES : ouvre ou ferme la page du public ; les demandes, les plus votées d'abord, avec → A / → B pour charger celle qui est dans ta bibliothèque, ✓ (jouée), × (retirée) et le QR code à montrer ;
   - SAMPLER : les 8 pads (clic : joue, une boucle se lance et s'arrête) ; clic droit : enregistrer 1 à 8 mesures du master, corne de brume, sirène, le morceau sélectionné (coup unique ou boucle), vider ; un morceau glissé sur un pad devient son son ;
+  - SETS : les [sets tout faits](#sets-tout-faits) et tes fichiers `.dj`, à glisser sur un deck ;
+  - ACHATS : la [liste d'achats](#liste-dachats-et-import-automatique), avec ses liens Bandcamp et Beatport ;
+  - TIMELINE : la [timeline du mix](#timeline-du-mix), à relire et à retoucher ;
   - EFFETS : le rack du master (écho, reverb, phaser, flanger, filtre balayé) : bouton, dosage et durée en temps pour chacun, « Tout couper ». Ctrl+1 … 5 au clavier ; quand un effet tourne, une pastille « FX » le rappelle en haut ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
 
@@ -158,6 +183,7 @@ Les raccourcis des morceaux (Alt+P, Alt+C…) sont décrits dans « Mixer au cla
 | `fader bass 0.6` | volume de live d'une piste (0 … 1) |
 | `solo bass` / `unsolo` | n'écoute qu'une piste |
 | `load b suite.dj` / `eject b` | charge / retire un fichier sur un deck |
+| `sets` / `load b jungle` | liste les [sets tout faits](#sets-tout-faits) / en pose un sur un deck |
 | `xf 0.3` / `xf b 16` | crossfader : position (0 = A, 1 = B) / fondu automatique vers B en 16 mesures |
 | `back` / `fwd` / `history` (`h`) | revient à une version précédente du set (voir plus bas) |
 | `scene drop` / `scene all` / `scene` | lance une scène à la mesure suivante / toutes les pistes / liste |
@@ -226,6 +252,8 @@ Sur un contrôleur : `map cc 20 cuemix` et `map cc 21 cuevol`. L'en-tête rappel
 ```powershell
 platine live set.dj suite.dj        # ou, en cours de set : load b suite.dj
 ```
+
+Pas de deuxième set sous la main ? `load b techno` (ou le bouton **SETS** du deck) pose un des [sets tout faits](#sets-tout-faits).
 
 Les deux fichiers jouent sur la **même horloge**. Le deck B entre sur une frontière de mesure (ou de `quant`), et son `bpm` ne s'impose pas au tempo en cours. Chaque fichier se recharge à chaque sauvegarde, avec ses propres `samples/`.
 
@@ -1256,6 +1284,15 @@ Le `bpm` du fichier ne s'impose que si tu le modifies : une rampe lancée en con
 
 Le hasard est reproductible : la même mesure donne le même tirage à chaque passage.
 
+À savoir, pour ne pas chercher longtemps :
+
+- `*N` fait **défiler** une alternance : `"<a b>*2"` joue `a` puis `b` dans la même mesure. Pour répéter sans avancer, c'est `!N` : `"<a b>!2"` joue `a a`, puis `b b` à la mesure suivante. Dans une alternance, `!N` tient une valeur plusieurs mesures : `"<a!2 b>"` donne `a`, `a`, `b`.
+- Une alternance dans une alternance avance moins vite : `"<<a b> c>"` ne change de `a` à `b` qu'une fois sur deux. Pour un choix à chaque mesure, `[a | b]`.
+- Les nombres d'un rythme euclidien s'écrivent en clair : `"bd(3,8,<1 2>)"` est refusé, `"<bd(3,8,1) bd(3,8,2)>"` passe.
+- Un motif tient sur **une ligne** : seuls les paramètres continuent sur la ligne suivante. Un motif trop long se découpe avec `let` (voir [Variables et presets](#variables-et-presets)).
+- `arp` répartit les notes de l'accord sur la durée du pas : trois notes font un triolet, quatre des doubles-croches, cinq un quintolet.
+- `every N` agit sur la première mesure de chaque groupe de N. Pour une variation en fin de phrase : `"<a a a b>"`.
+
 ### Sons
 
 - **Batterie intégrée** (pistes sans forme d'onde) : `bd sn cp hh oh cy sh rim lt mt ht cb 808 rd cl`. `808` est une grosse caisse longue qu'on accorde avec `speed`, `rd` une ride et `cl` des claves.
@@ -1313,6 +1350,8 @@ Chaque valeur peut être **animée** :
 - `gain <0.5 1>` : une valeur par mesure ;
 - `lpf sin 300 3000 16` : LFO de 300 à 3000 sur 16 mesures (`sin tri saw sqr`) ;
 - `gain rand 0.2 0.6` : tirage à chaque note.
+
+Une valeur animée est lue **au départ de chaque note** : une note tenue garde le filtre qu'elle avait en partant. Pour entendre un LFO rapide (la basse « wobble »), il faut rejouer la note plusieurs fois par mesure. La période d'un LFO peut être inférieure à une mesure (`lpf sin 140 2200 0.5`).
 
 ### Transformations et outils DJ
 
@@ -1380,12 +1419,12 @@ Certaines lignes sont valides mais louches : Platine les joue quand même et l'a
 
 Le **CPU %** en haut de la fenêtre est la charge audio : la part du temps de chaque tampon passée à calculer le son (100 % = décrochage). Clic dessus, ou `diag` en console :
 
-- **chaîne** : sortie et casque, fréquence, taille du tampon de sortie (échantillons et ms), entrée audio, synchro (interne, Ableton Link, horloge MIDI), transport ;
+- **chaîne** : sortie et casque, fréquence, taille du tampon de sortie (échantillons et ms), latence de sortie, entrée audio, synchro (interne, Ableton Link, horloge MIDI), transport ;
 - **charge** : crête et valeur actuelle, voix, réduction du limiteur ;
-- **incidents**, depuis le lancement et depuis ta dernière remise à zéro : rappels en retard de la carte son, blocs trop longs à calculer, blocs muets (moteur occupé), pertes de l'enregistreur et de l'entrée audio, coups non joués (mesure trop chargée), actions datées perdues, libérations sur le fil audio ;
+- **incidents**, depuis le lancement et depuis ta dernière remise à zéro : rappels en retard de la carte son, blocs trop longs à calculer, blocs muets (moteur occupé), pertes de l'enregistreur et de l'entrée audio, coups non joués (mesure trop chargée), actions datées perdues, libérations sur le fil audio, rappels où le fil audio a alloué de la mémoire ;
 - un **conseil** quand un incident arrive (tampon plus grand, applications à fermer, disque plus rapide…).
 
-La latence totale ajoute celle du pilote de la carte son, que Platine ne peut pas mesurer : le diagnostic affiche honnêtement la durée du tampon de sortie.
+La **latence de sortie** est celle que la carte son annonce à chaque rappel : le temps entre le calcul d'un bloc et le moment où elle le joue (ce qui attend déjà dans son tampon, plus son propre délai). Elle est souvent bien plus longue que le tampon seul : 40 ms pour un tampon de 10 ms n'a rien d'anormal sous Windows. C'est cette valeur, lissée, qui cale l'horloge MIDI, Ableton Link et le tap tempo sur ce qu'on entend. Si la carte ne l'annonce pas, Platine l'estime à un tampon et le diagnostic le dit (« estimée »). Ce qui se passe après la carte son (une table de mixage numérique, des enceintes sans fil) reste invisible : `--midi-offset` sert à ça.
 
 ### Banc d'essai
 
@@ -1397,6 +1436,19 @@ platine bench 5 decks    # 5 s, seulement les scénarios dont le nom contient «
 ```
 
 Utile pour savoir quelle marge ta machine a avant une soirée : au-delà de 50 % de charge environ, il n'en reste plus. À lancer sur le binaire installé (ou `cargo run --release -- bench`) : un binaire de débogage donne des chiffres 10 à 50 fois trop hauts.
+
+### Soirée simulée
+
+`platine endurance` calcule tout le son d'une soirée entière, sans carte son et aussi vite que la machine le permet (6 h de son en 20 minutes environ). Un scénario de 32 mesures se répète : un morceau entre sur l'autre deck avec sync et keylock, transition datée, l'ancien sort, le code du set est remplacé, écho, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
+
+```powershell
+platine endurance        # 6 h de son
+platine endurance 1      # 1 h
+```
+
+Toutes les 10 minutes de son, une ligne donne le temps de calcul, le niveau sonore, la mémoire et les appels à l'allocateur. À la fin, Platine vérifie ce qu'un test court ne peut pas voir : aucun échantillon infini ni au-delà du plein niveau, un tempo qui ne dérive pas (moins d'un millionième), un niveau sonore et une mémoire stables du début à la fin, aucune action datée ni aucun objet perdu, une pointe de calcul sous la moitié d'un bloc, et **aucun appel à l'allocateur sur le chemin audio**. La « pointe du moteur » est le pire bloc qui revient à chaque cycle du scénario : les blocs lents isolés que montre la colonne « pire » sont des interruptions du système, qui ne se répètent jamais au même endroit. La commande se termine en erreur si l'un de ces points ne tient pas.
+
+Sur la machine de développement : 6 h 05 de son calculées en 18 min 44 (charge moyenne 5,1 %), 12 961 commandes, 1 079 objets passés par la corbeille, 360 captures de pad. Le niveau sonore est le même du début à la fin (0,267 efficace à chaque tranche), la mémoire reste à 72 Mo, le tempo a dérivé de 0,02 millionième (une demi-milliseconde en 6 h, mille fois moins que l'horloge d'une carte son), le chemin audio n'a pas appelé l'allocateur une seule fois, et la pointe du moteur est de 1,2 ms (11 % d'un bloc).
 
 ### Périphériques débranchés
 
@@ -1415,7 +1467,7 @@ Quand les 64 voix sont prises, la plus ancienne s'éteint en 4 ms, ce qui évite
 
 ## Synchro MIDI
 
-- **Platine maître** : `--midi-out "nom"` envoie Start/Stop/Continue et l'horloge (24 impulsions par noire) à une boîte à rythmes, un séquenceur ou un logiciel. L'horloge est calée sur le son **réellement audible** (la latence de sortie est compensée). Si l'autre machine joue un poil en avance ou en retard, règle `--midi-offset 5` (en ms).
+- **Platine maître** : `--midi-out "nom"` envoie Start/Stop/Continue et l'horloge (24 impulsions par noire) à une boîte à rythmes, un séquenceur ou un logiciel. L'horloge est calée sur le son **réellement audible** : la latence de sortie annoncée par la carte son est compensée (voir [Diagnostic audio](#diagnostic-audio)). Si l'autre machine joue un poil en avance ou en retard, règle `--midi-offset 5` (en ms).
 - **Platine esclave** : `--midi-in "nom"` suit le tempo, Start/Stop/Continue et la position de morceau d'une machine externe. Platine attend le Start, puis corrige sa phase en douceur à chaque temps. Si l'écart dépasse un quart de temps, il se recale d'un coup. Le `bpm` du fichier, la commande `bpm` et le tap tempo sont alors ignorés.
 - Les ports se désignent par numéro ou par un morceau de nom (`--midi-in elektron`) : voir `platine midi`.
 - Sous Windows, pour relier Platine à un autre logiciel sur la même machine, crée un port virtuel avec [loopMIDI](https://www.tobias-erichsen.de/software/loopmidi.html).
@@ -1457,6 +1509,9 @@ node test-lib.js     # tests de la logique de l'extension
 src/
   main.rs     ligne de commande, rendu hors-ligne (pistes séparées, normalisation)
   bench.rs    banc d'essai du moteur (`platine bench`) : cinq scénarios, temps par bloc
+  endurance.rs  soirée simulée (`platine endurance`) : des heures de son calculées d'une traite, et ce qui ne doit pas bouger
+  catalogue.rs  les sets tout faits, par famille : listés, copiés par `new`, posés sur un deck en direct
+  alloc.rs    compteur d'allocations par fil : rend mesurable la règle « le fil audio n'alloue pas »
   live/       le contrôleur, un fichier par sujet :
     mod.rs          l'état (`Control`), chargement des decks, fichiers surveillés (notify), bibliothèque, session
     audio.rs        sorties et entrée audio (cpal), gardien qui les rouvre (sortie, casque, entrée), enregistreur
@@ -1502,12 +1557,12 @@ src/
   lang.rs     analyse des fichiers .dj, suggestions, remarques, affectations MIDI
   pattern.rs  mini-notation des motifs (+ tests)
   dsp.rs      filtres SVF, isolateur Linkwitz-Riley, limiteur, chorus, phaser, flanger, delay, reverb Freeverb
-sets/         sets d'exemple, aussi utilisés par `platine new --style` ; sets/samples : samples de démo
+sets/         les 36 sets tout faits (compilés dans le programme : `platine styles`) ; sets/samples : samples de démo
 tuto/         les 8 leçons de `platine tuto`
 editors/vscode/  extension VS Code pour les .dj
 ```
 
-Règles temps réel : le thread audio **n'attend jamais un verrou** et **n'alloue pas**. Son seul verrou, qui garde le moteur pour pouvoir rouvrir la carte son, est pris sans attente (`try_lock`) et n'est jamais disputé : on ne le reprend qu'une fois l'ancien flux fermé. Le code compilé lui arrive par un canal, et l'ancien set repart vers un autre thread pour y être libéré. Les morceaux décodés arrivent de la même façon, et l'ancien lecteur repart libérer sa mémoire ailleurs. L'enregistrement et l'entrée audio passent par des tampons circulaires sans verrou (`rtrb`). La position est publiée par un *seqlock*, ce qui permet à l'horloge MIDI et à l'interface de la lire et de l'extrapoler sans jamais bloquer l'audio.
+Règles temps réel : le thread audio **n'attend jamais un verrou** et **n'alloue pas**. Ce n'est pas qu'une règle de relecture : l'allocateur compte les appels de chaque fil (`alloc.rs`), la soirée simulée échoue s'il y en a un sur le chemin audio, et le diagnostic le signale si ça arrive en vrai. Son seul verrou, qui garde le moteur pour pouvoir rouvrir la carte son, est pris sans attente (`try_lock`) et n'est jamais disputé : on ne le reprend qu'une fois l'ancien flux fermé. Les commandes de tout le programme passent par un fil relais qui les recopie dans un anneau préalloué (`rtrb`) : le fil audio les y lit sans attendre et sans rien libérer. L'ancien set repart vers un autre thread pour y être libéré ; ce thread, comme celui des notifications, ne s'endort jamais sur son canal, pour que le fil audio n'ait personne à réveiller. Les morceaux décodés arrivent de la même façon, et l'ancien lecteur repart libérer sa mémoire ailleurs. L'enregistrement et l'entrée audio passent par des tampons circulaires sans verrou (`rtrb`). La position est publiée par un *seqlock*, ce qui permet à l'horloge MIDI et à l'interface de la lire et de l'extrapoler sans jamais bloquer l'audio.
 
 ```powershell
 cargo test      # langage, motifs, moteur, decks, horloge MIDI (dont un test en temps réel), interface

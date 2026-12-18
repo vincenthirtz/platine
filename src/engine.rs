@@ -147,10 +147,15 @@ pub enum Diag {
     AtFull,
     /// Objet libéré sur le fil audio faute de place dans la corbeille.
     FreedOnAudio,
+    /// Rappel de la carte son pendant lequel le fil audio a appelé l'allocateur (voir `alloc`).
+    AudioAlloc,
 }
 
+/// Nombre de sortes d'incidents (voir `Diag`).
+pub const DIAGS: usize = 9;
+
 impl Diag {
-    pub const ALL: [Diag; 8] = [Diag::LateCallback, Diag::Overload, Diag::SilentBlock, Diag::RecDrop, Diag::InputDrop, Diag::EventsDropped, Diag::AtFull, Diag::FreedOnAudio];
+    pub const ALL: [Diag; DIAGS] = [Diag::LateCallback, Diag::Overload, Diag::SilentBlock, Diag::RecDrop, Diag::InputDrop, Diag::EventsDropped, Diag::AtFull, Diag::FreedOnAudio, Diag::AudioAlloc];
     pub fn label(self) -> &'static str {
         match self {
             Diag::LateCallback => "rappels en retard de la carte son",
@@ -161,6 +166,7 @@ impl Diag {
             Diag::EventsDropped => "coups non joués (mesure trop chargée)",
             Diag::AtFull => "actions datées perdues",
             Diag::FreedOnAudio => "libérations sur le fil audio",
+            Diag::AudioAlloc => "rappels où le fil audio a alloué de la mémoire",
         }
     }
 }
@@ -310,8 +316,10 @@ pub struct Shared {
     pub running: AtomicBool,
     /// Incrémenté à chaque départ depuis la mesure 1 (→ MIDI Start).
     pub starts: AtomicU32,
-    /// Taille du dernier bloc audio en échantillons (≈ latence de sortie).
+    /// Taille du dernier bloc audio en échantillons (la latence de sortie, faute de mesure).
     pub block: AtomicU32,
+    /// Latence de sortie mesurée par la carte son, en ns (u64::MAX : pas de mesure).
+    out_lat_ns: AtomicU64,
     /// Nombre de blocs rendus par la carte son (le gardien du flux voit s'il s'arrête).
     pub callbacks: AtomicU32,
     pub sr: AtomicU32,
@@ -349,7 +357,7 @@ pub struct Shared {
     tap_count: AtomicU64,
     tap_pos: AtomicU64,
     /// Incidents du diagnostic (index : `Diag as usize`), cumulés depuis le lancement.
-    diag: [AtomicU32; 8],
+    diag: [AtomicU32; DIAGS],
     /// Charge audio pour le diagnostic : crête depuis sa dernière lecture, et dernière valeur.
     cpu_diag: AtomicU32,
     cpu_last: AtomicU32,
@@ -373,6 +381,7 @@ impl Shared {
             running: AtomicBool::new(false),
             starts: AtomicU32::new(0),
             block: AtomicU32::new(512),
+            out_lat_ns: AtomicU64::new(u64::MAX),
             callbacks: AtomicU32::new(0),
             sr: AtomicU32::new(48000),
             seq: AtomicU64::new(0),
@@ -407,8 +416,8 @@ impl Shared {
         self.diag[d as usize].fetch_add(1, Relaxed);
     }
     /// Les incidents cumulés, dans l'ordre de `Diag::ALL`.
-    pub fn diag_counts(&self) -> [u32; 8] {
-        let mut v: [u32; 8] = std::array::from_fn(|i| self.diag[i].load(Relaxed));
+    pub fn diag_counts(&self) -> [u32; DIAGS] {
+        let mut v: [u32; DIAGS] = std::array::from_fn(|i| self.diag[i].load(Relaxed));
         v[Diag::InputDrop as usize] += INPUT_DROPS.load(Relaxed);
         v
     }
@@ -466,13 +475,18 @@ impl Shared {
     pub fn ns_of(&self, t: Instant) -> u64 {
         t.saturating_duration_since(self.epoch).as_nanos() as u64
     }
-    fn publish_pos(&self, pos: f64) {
+    /// Secondes écoulées depuis l'instant `t` (ns, horloge de `now_ns`) ; négatif si `t` est à venir.
+    pub fn secs_since(&self, t: u64) -> f64 {
+        (self.now_ns() as i128 - t as i128) as f64 * 1e-9
+    }
+    fn publish_pos(&self, pos: f64, t: u64) {
         self.seq.fetch_add(1, SeqCst);
         self.pos_bits.store(pos.to_bits(), SeqCst);
-        self.time_ns.store(self.now_ns(), SeqCst);
+        self.time_ns.store(t, SeqCst);
         self.seq.fetch_add(1, SeqCst);
     }
-    /// Position (en mesures) et horodatage (ns) du début du dernier bloc calculé.
+    /// Position (en mesures) et horodatage (ns) du début du dernier bloc calculé. Quand la carte
+    /// son demande plusieurs blocs d'un coup, l'horodatage des suivants est un peu dans le futur.
     pub fn pos_snapshot(&self) -> (f64, u64) {
         loop {
             let s1 = self.seq.load(SeqCst);
@@ -493,12 +507,23 @@ impl Shared {
         if !self.running.load(SeqCst) {
             return p;
         }
-        let dt = self.now_ns().saturating_sub(t) as f64 * 1e-9;
-        p + dt * self.bpm() as f64 / 240.0
+        p + self.secs_since(t) * self.bpm() as f64 / 240.0
     }
-    /// Latence de sortie (s) : le bloc calculé maintenant s'entend une période plus tard.
+    /// Latence de sortie (s) : le temps entre le calcul d'un bloc et le moment où on l'entend.
+    /// Celle que mesure la carte son quand elle la donne ; sinon une période audio.
     pub fn latency(&self) -> f64 {
-        self.block.load(SeqCst) as f64 / self.sr.load(SeqCst).max(1) as f64
+        self.measured_latency().unwrap_or_else(|| self.block.load(SeqCst) as f64 / self.sr.load(SeqCst).max(1) as f64)
+    }
+    /// Latence de sortie mesurée par la carte son (None : elle ne la donne pas).
+    pub fn measured_latency(&self) -> Option<f64> {
+        match self.out_lat_ns.load(Relaxed) {
+            u64::MAX => None,
+            ns => Some(ns as f64 * 1e-9),
+        }
+    }
+    /// Fil audio : la latence de sortie que la carte son vient d'annoncer (None : inconnue).
+    pub fn set_output_latency(&self, secs: Option<f64>) {
+        self.out_lat_ns.store(secs.map_or(u64::MAX, |s| (s * 1e9) as u64), Relaxed);
     }
     /// Position *audible* maintenant (en mesures).
     pub fn pos_audible(&self) -> f64 {
@@ -562,7 +587,7 @@ impl Shared {
     /// Tests : place le maître à `pos` mesures.
     #[cfg(test)]
     pub fn test_pos(&self, pos: f64) {
-        self.publish_pos(pos);
+        self.publish_pos(pos, self.now_ns());
     }
     /// Tests : l'horloge ne bouge plus que sur demande (`test_advance`), quelle que soit la charge de la machine.
     #[cfg(test)]
@@ -618,6 +643,8 @@ pub struct Engine {
     leader: Option<usize>,
     /// Position en cycles (1 cycle = 1 mesure de 4 temps).
     pos: f64,
+    /// Horodatage (ns) du prochain bloc, quand le rappel de la carte son le donne (voir `stamp`).
+    stamp: Option<u64>,
     cur: i64,
     /// Après un saut : ne pas rejouer les notes antérieures à la position.
     skip_past: bool,
@@ -778,6 +805,7 @@ impl Engine {
             link: false,
             leader: None,
             pos: 0.0,
+            stamp: None,
             cur: i64::MIN,
             skip_past: false,
             events: Vec::with_capacity(4096),
@@ -1530,6 +1558,13 @@ impl Engine {
         }
     }
 
+    /// Fil audio : l'instant (ns, horloge de `Shared::now_ns`) où le prochain bloc est censé être
+    /// calculé. Quand la carte son demande plusieurs blocs d'un coup, ils sont calculés à la suite
+    /// mais se suivent dans le temps : sans cet horodatage, la position publiée sauterait en avant.
+    pub fn stamp(&mut self, ns: u64) {
+        self.stamp = Some(ns);
+    }
+
     /// Remplit un buffer stéréo entrelacé [g, d, g, d, …].
     pub fn process(&mut self, out: &mut [f32]) {
         flush_denormals();
@@ -1538,7 +1573,9 @@ impl Engine {
         }
         self.collect_samples();
         let running = self.playing && self.any_source();
-        self.shared.publish_pos(self.pos);
+        // L'instant où ce bloc est calculé : donné par le rappel de la carte son, sinon maintenant.
+        let t = self.stamp.take().unwrap_or_else(|| self.shared.now_ns());
+        self.shared.publish_pos(self.pos, t);
         self.shared.running.store(running, SeqCst);
         // Entrée : si les deux cartes son dérivent, on jette l'excédent (latence bornée à ~20 ms).
         if let Some(c) = self.input.as_mut() {
@@ -2768,6 +2805,98 @@ mod tests {
         assert_eq!(sh.pos_now(), 2.0, "le temps réel ne compte plus");
         sh.test_advance(2.0); // 120 bpm : 2 s = 1 mesure
         assert!((sh.pos_now() - 3.0).abs() < 1e-9, "{}", sh.pos_now());
+    }
+
+    #[test]
+    fn latence_mesuree_sinon_estimee() {
+        let sh = Shared::new();
+        sh.block.store(480, SeqCst);
+        assert_eq!(sh.measured_latency(), None);
+        assert!((sh.latency() - 0.010).abs() < 1e-9, "sans mesure : un tampon");
+        sh.set_output_latency(Some(0.0234));
+        assert!((sh.latency() - 0.0234).abs() < 1e-9, "la mesure de la carte son passe devant");
+        sh.set_output_latency(None);
+        assert!((sh.latency() - 0.010).abs() < 1e-9, "mesure perdue : retour à l'estimation");
+        // La position audible recule de la latence.
+        sh.test_freeze_clock();
+        sh.running.store(true, SeqCst);
+        sh.test_pos(4.0);
+        sh.set_output_latency(Some(0.5)); // 120 bpm : 0,5 s = 1/4 de mesure
+        assert!((sh.pos_audible() - 3.75).abs() < 1e-9, "{}", sh.pos_audible());
+    }
+
+    #[test]
+    fn blocs_d_un_meme_rappel_horodates_a_la_suite() {
+        // La carte son demande 3 blocs d'un coup : ils sont calculés dans la foulée, mais chacun
+        // porte l'instant où il aurait été calculé seul. La position « maintenant » ne saute pas.
+        let shared = Arc::new(Shared::new());
+        shared.test_freeze_clock();
+        let mut e = Engine::new(48000.0, shared.clone(), None, None);
+        e.handle(Cmd::Load { deck: 0, set: Box::new(crate::lang::parse("bpm 120\nkick \"bd*4\"\n", Arc::new(crate::samples::SampleBank::default())).unwrap()) });
+        let mut buf = vec![0f32; 480 * 2];
+        e.process(&mut buf); // mise en route : le set entre à la mesure suivante
+        let t0 = shared.now_ns();
+        let p0 = e.pos;
+        for k in 0..3u64 {
+            e.stamp(t0 + k * 10_000_000);
+            e.process(&mut buf);
+            // Juste après le calcul de chaque bloc, l'horloge n'a pas bougé : on est toujours en p0.
+            assert!((shared.pos_now() - p0).abs() < 1e-9, "bloc {k} : {} au lieu de {p0}", shared.pos_now());
+        }
+        // 30 ms plus tard, les trois blocs sont « passés » : la position vaut celle du moteur.
+        shared.test_advance(0.030);
+        assert!((shared.pos_now() - e.pos).abs() < 1e-9, "{} au lieu de {}", shared.pos_now(), e.pos);
+        // Sans horodatage : l'instant du calcul, comme avant.
+        e.process(&mut buf);
+        assert_eq!(shared.pos_snapshot().1, shared.now_ns());
+    }
+
+    #[test]
+    fn meme_son_apres_six_heures() {
+        // La mesure 10 808 (6 h à 120 bpm) doit sonner comme la mesure 8 : si une position ou une
+        // phase était calculée avec trop peu de chiffres, les coups glisseraient au fil de la nuit.
+        let src = "bpm 120\nkick \"bd*4\" gain 1.1\nhats \"[~ hh]*4\" gain 0.6\nclap \"~ cp ~ cp\"\nbass saw \"c2 ~ eb2 [g1 c2]\" lpf sin 300 3000 8 res 0.6 env 0.5 duck kick 0.8\nlead pluck \"<c4 eb4 g4 bb4>*8\" delay 0.4\n";
+        let render = |from: f64| -> Vec<f32> {
+            let mut e = Engine::new(48000.0, Arc::new(Shared::new()), None, None);
+            e.handle(Cmd::Load { deck: 0, set: Box::new(crate::lang::parse(src, Arc::new(SampleBank::default())).unwrap()) });
+            let mut buf = vec![0f32; 512 * 2];
+            // Le set entre à la mesure suivante : on la laisse passer, puis on saute.
+            while e.pos < 1.5 {
+                e.process(&mut buf);
+            }
+            e.handle(Cmd::Seek(from));
+            // 4 mesures à 120 bpm : 8 s, soit 750 blocs.
+            let mut out = Vec::with_capacity(750 * buf.len());
+            for _ in 0..750 {
+                e.process(&mut buf);
+                out.extend_from_slice(&buf);
+            }
+            out
+        };
+        let (a, b) = (render(8.0), render(10808.0));
+        // Niveau par fenêtre de 10 ms. On ne compare pas échantillon par échantillon : selon
+        // l'arrondi de la position, un coup tombe à un échantillon près (21 µs), ce qui suffit à
+        // changer chaque valeur d'un bruit sans rien changer à ce qu'on entend.
+        let env = |v: &[f32]| -> Vec<f64> { v.chunks(960).map(|w| (w.iter().map(|x| (*x as f64).powi(2)).sum::<f64>() / w.len() as f64).sqrt()).collect() };
+        let (ea, eb) = (env(&a), env(&b));
+        let top = ea.iter().cloned().fold(0.0, f64::max);
+        assert!(top > 0.1, "le set joue : {top}");
+        let worst = ea.iter().zip(&eb).map(|(x, y)| (x - y).abs()).fold(0.0, f64::max);
+        assert!(worst < top * 0.01, "le son a changé : écart de niveau {worst:.3e} pour une crête de {top:.3e}");
+        // Et un coup ne glisse jamais de plus d'un échantillon : décalé d'un cran, le son de la
+        // mesure 10 808 retombe sur celui de la mesure 8, ou il lui était déjà identique.
+        let rms = |v: &mut dyn Iterator<Item = f32>| -> f64 {
+            let (mut s, mut n) = (0.0f64, 0usize);
+            for x in v {
+                s += (x as f64).powi(2);
+                n += 1;
+            }
+            (s / n.max(1) as f64).sqrt()
+        };
+        let gap = |shift: usize| rms(&mut a[shift * 2..].iter().zip(&b).map(|(x, y)| x - y)).min(rms(&mut b[shift * 2..].iter().zip(&a).map(|(x, y)| x - y)));
+        let best = gap(0).min(gap(1));
+        eprintln!("écart de niveau {worst:.3e} (crête {top:.3e}) · écart du son : {:.3e} tel quel, {:.3e} à un échantillon près", gap(0), gap(1));
+        assert!(best < rms(&mut a.iter().copied()) * 0.05, "les coups ont glissé de plus d'un échantillon : {best:.3e}");
     }
 
     #[test]

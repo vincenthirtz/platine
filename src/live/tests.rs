@@ -75,17 +75,108 @@ fn rappel_en_retard() {
 }
 
 #[test]
+fn latence_lissee() {
+    let mut m = LatencyMeter::new();
+    assert_eq!(m.tick(None), None, "la carte ne donne rien : pas de mesure");
+    assert_eq!(m.tick(Some(0.0)), None, "zéro n'est pas une mesure");
+    assert_eq!(m.tick(Some(0.020)), Some(0.020), "la première mesure est prise telle quelle");
+    // Une valeur isolée ne fait pas sauter la latence ; une valeur durable finit par s'imposer.
+    let l = m.tick(Some(0.030)).unwrap();
+    assert!(l > 0.020 && l < 0.0206, "{l}");
+    for _ in 0..200 {
+        m.tick(Some(0.030));
+    }
+    assert!((m.tick(Some(0.030)).unwrap() - 0.030).abs() < 1e-5);
+    // Les mesures absurdes sont ignorées, la dernière bonne valeur est gardée.
+    let keep = m.tick(None).unwrap();
+    assert_eq!(m.tick(Some(f64::NAN)), Some(keep));
+    assert_eq!(m.tick(Some(3.0)), Some(keep));
+    assert_eq!(m.tick(Some(-0.01)), Some(keep));
+    // Dans le diagnostic.
+    let mut v = DiagView { sr: 48000, block: 480, ..Default::default() };
+    assert!(v.latency_text().contains("estimée") && v.latency_text().contains("10.0 ms"), "{}", v.latency_text());
+    v.latency_ms = Some(23.4);
+    assert!(v.latency_text().contains("23.4 ms (mesurée"), "{}", v.latency_text());
+}
+
+#[test]
+fn relais_des_commandes() {
+    // Plusieurs émetteurs, un anneau minuscule et un lecteur lent : tout arrive, dans l'ordre de
+    // chaque émetteur, et rien n'est perdu quand l'anneau est plein.
+    let (tx, rx) = mpsc::channel::<(u8, u32)>();
+    let (ring, mut out) = rtrb::RingBuffer::new(4);
+    let relais = thread::spawn(move || relay(rx, ring));
+    let senders: Vec<_> = (0..3u8)
+        .map(|who| {
+            let tx = tx.clone();
+            thread::spawn(move || {
+                for n in 0..500u32 {
+                    tx.send((who, n)).unwrap();
+                }
+            })
+        })
+        .collect();
+    drop(tx);
+    let mut next = [0u32; 3];
+    let mut got = 0;
+    let t = Instant::now();
+    while got < 1500 {
+        assert!(t.elapsed() < Duration::from_secs(20), "le relais n'avance plus ({got} reçus)");
+        match out.pop() {
+            Ok((who, n)) => {
+                assert_eq!(n, next[who as usize], "ordre de l'émetteur {who}");
+                next[who as usize] += 1;
+                got += 1;
+            }
+            Err(_) => thread::yield_now(),
+        }
+    }
+    for s in senders {
+        s.join().unwrap();
+    }
+    relais.join().unwrap(); // tous les émetteurs partis : le relais s'arrête
+    assert!(out.pop().is_err());
+
+    // Plus personne ne lit l'anneau (carte son fermée pour de bon) : le relais s'arrête aussi.
+    let (tx, rx) = mpsc::channel::<u32>();
+    let (ring, out) = rtrb::RingBuffer::new(2);
+    let relais = thread::spawn(move || relay(rx, ring));
+    drop(out);
+    for n in 0..10 {
+        let _ = tx.send(n);
+    }
+    relais.join().unwrap();
+}
+
+#[test]
+fn canal_vide_sans_s_endormir() {
+    let (tx, rx) = mpsc::sync_channel::<u32>(4);
+    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen2 = seen.clone();
+    let t = thread::spawn(move || drain(rx, |x| seen2.lock().unwrap().push(x)));
+    for n in 0..20 {
+        // Comme le fil audio : jamais d'attente, on réessaie plus tard si c'est plein.
+        while tx.try_send(n).is_err() {
+            thread::sleep(Duration::from_millis(1));
+        }
+    }
+    drop(tx);
+    t.join().unwrap(); // l'émetteur parti : le fil s'arrête
+    assert_eq!(*seen.lock().unwrap(), (0..20).collect::<Vec<_>>());
+}
+
+#[test]
 fn diagnostic_conseils() {
     use crate::engine::Diag;
     let mut v = DiagView { sr: 48000, block: 480, ..Default::default() };
     assert!((v.buffer_ms() - 10.0).abs() < 1e-4);
-    assert_eq!(v.advice(&[0; 8]), None);
+    assert_eq!(v.advice(&[0; crate::engine::DIAGS]), None);
     v.counts[Diag::LateCallback as usize] = 2;
-    assert!(v.advice(&[0; 8]).unwrap().contains("en retard"));
+    assert!(v.advice(&[0; crate::engine::DIAGS]).unwrap().contains("en retard"));
     // Déjà vus avant la remise à zéro : plus de conseil.
     assert_eq!(v.advice(&v.counts.clone()), None);
     v.counts[Diag::Overload as usize] = 1;
-    assert!(v.advice(&[0; 8]).unwrap().contains("dépassé"), "la surcharge passe avant");
+    assert!(v.advice(&[0; crate::engine::DIAGS]).unwrap().contains("dépassé"), "la surcharge passe avant");
     assert_eq!(DiagView::default().buffer_ms(), 0.0);
 }
 
@@ -1983,5 +2074,59 @@ fn bibliotheque_tags_listes_intelligentes_et_sante() {
     assert_eq!((h.total, h.new, h.tagged, h.doubt, h.dup_groups), (5, 1, 2, 1, 1));
     exec("list smart rapide off", &ctl, &tx, &sh);
     assert!(ctl.lock().unwrap().smart.is_empty());
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// `load b jungle` : un set tout fait posé sur un deck, écrit à côté des sets déjà chargés, sans
+/// jamais écraser un fichier retouché ; le même style sur deux decks donne deux fichiers.
+#[test]
+fn set_tout_fait_sur_un_deck() {
+    let dir = std::env::temp_dir().join(format!("platine-toutfait-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let mine = dir.join("monset.dj");
+    std::fs::write(&mine, "bpm 120\nkick \"bd*4\"\n").unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let ctl = Mutex::new(Control::new(tx.clone(), false, Vec::new()));
+    let sh = Shared::new();
+    ctl.lock().unwrap().load(0, &mine).unwrap();
+    let on = |d: usize| ctl.lock().unwrap().decks[d].as_ref().map(|f| f.path.clone());
+    let real = |p: &Path| std::fs::canonicalize(p).unwrap();
+    let jungle = crate::catalogue::find("jungle").unwrap();
+
+    exec("load b jungle", &ctl, &tx, &sh);
+    let file = dir.join("jungle.dj");
+    assert_eq!(on(1), Some(real(&file)), "créé à côté du set du deck A, chargé sur B");
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), jungle.src);
+    assert!(dir.join("samples/brk.wav").exists() && dir.join("samples/stab.wav").exists(), "avec ses samples");
+    {
+        let c = ctl.lock().unwrap();
+        let f = c.decks[1].as_ref().unwrap();
+        assert!(f.error.is_none(), "{:?}", f.error);
+        assert!(f.bank.names.contains_key("brk"), "le set trouve ses samples");
+    }
+    // Le même style sur un autre deck : une copie neuve, le premier fichier reste où il est.
+    exec("load c Jungle", &ctl, &tx, &sh);
+    assert_eq!(on(2), Some(real(&dir.join("jungle 2.dj"))));
+    assert_eq!(on(1), Some(real(&file)));
+    // Retouché, éjecté, redemandé : repris tel quel.
+    exec("eject b", &ctl, &tx, &sh);
+    let edited = "bpm 150\nkick \"bd*4\"\n";
+    std::fs::write(&file, edited).unwrap();
+    exec("load b jungle", &ctl, &tx, &sh);
+    assert_eq!(on(1), Some(real(&file)));
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), edited, "rien n'est écrasé");
+    assert!(!dir.join("jungle 3.dj").exists());
+    // Nom inconnu : rien n'est écrit, le deck garde son set.
+    exec("load b jungel", &ctl, &tx, &sh);
+    assert_eq!(on(1), Some(real(&file)));
+    assert!(ctl.lock().unwrap().load_style(3, "jungel", &sh, false).unwrap_err().contains("jungle"), "suggestion");
+    assert_eq!(crate::catalogue::folder(&dir).len(), 3, "monset, jungle, jungle 2");
+    // Un fichier du même nom passe avant le catalogue.
+    std::fs::write(dir.join("techno"), "bpm 99\nkick \"bd*4\"\n").unwrap();
+    exec("load d techno", &ctl, &tx, &sh);
+    assert_eq!(on(3), Some(real(&dir.join("techno"))));
+    assert!(!dir.join("techno.dj").exists());
+    exec("sets", &ctl, &tx, &sh);
     let _ = std::fs::remove_dir_all(&dir);
 }

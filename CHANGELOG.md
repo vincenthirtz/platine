@@ -2,6 +2,43 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.26.0 — 2026-12-18
+
+25 nouveaux sets tout faits, qu'on pose sur un deck en un geste, et les trois derniers chantiers « temps réel » de la feuille de route.
+
+**Sets tout faits**
+- 25 nouveaux sets, soit 36 en tout, rangés par famille : house et disco (`deephouse`, `techhouse`, `acidhouse`, `disco`, `funk`, `progressive`, `amapiano`, `latin`), techno et trance (`acidtechno`, `industriel`, `dubtechno`, `electro`, `psytrance`, `eurodance`, `hardcore`), breaks et basses (`jungle`, `breakbeat`, `dubstep`, `footwork`), hip-hop et tempos lents (`trap`, `reggaeton`, `triphop`, `dub`), ambiances (`synthwave`, `idm`). Chacun est commenté et se joue en scènes.
+- Bouton **SETS** en tête de chaque deck, et **POSER UN SET TOUT FAIT** sur un deck vide : un menu par famille, puis « Tes sets », les fichiers `.dj` de ton dossier.
+- Onglet **SETS** dans la bibliothèque : chaque set se glisse sur un deck, se pose par double-clic sur le deck actif, ou par clic droit sur le deck de ton choix. En grand panneau, chaque set a sa présentation et ses boutons A B C D.
+- Console : `load b jungle` pose le set sur le deck B, `sets` donne la liste. Le fichier est écrit à côté de tes sets, avec les samples de démo. Rien n'est écrasé : un `jungle.dj` déjà là est repris avec tes retouches, et le même set sur un deuxième deck donne `jungle 2.dj`.
+- `platine styles` liste les sets avec leur tempo ; `platine new` propose le bon nom quand il est mal tapé.
+- `platine render set.dj --scene drop` rend une seule scène.
+- Corrigé dans `trance` : les accords hachés et l'arpège faisaient défiler les quatre accords dans chaque mesure au lieu de suivre la basse. Ils tiennent maintenant l'accord de la mesure.
+- Le README a une liste « À savoir » sur les motifs (`<a b>*4` fait défiler l'alternance dans la mesure, `<a b>!4` répète l'élément de la mesure, entre autres), et dit ce que contiennent les samples de démo.
+- **À savoir** : ces sets ont été vérifiés par le programme (aucune erreur, aucune remarque, niveaux mesurés scène par scène), pas à l'oreille.
+
+**Latence réelle**
+- La latence de sortie n'est plus estimée à un tampon : Platine lit celle que la carte son annonce à chaque rappel (ce qui attend dans son tampon, plus son délai propre) et la lisse. L'horloge MIDI, Ableton Link, le tap tempo et la position audible s'en servent. Sur la machine de développement : 43 ms annoncés pour un tampon de 10 ms.
+- Le diagnostic (`diag`, fenêtre DIAGNOSTIC) affiche cette latence, et dit « estimée » quand la carte ne la donne pas.
+- Quand la carte son demande plusieurs blocs d'un coup, chacun porte son propre horodatage : la position lue par l'interface et l'horloge MIDI ne saute plus en avant.
+- **À savoir** : si tu avais réglé `--midi-offset` à l'oreille, il compensait en partie l'ancienne estimation. Il est sans doute à réduire.
+
+**Fil audio**
+- Les commandes arrivent au fil audio par un anneau préalloué, alimenté par un fil relais : il n'y libère plus les blocs internes du canal. Rien ne change pour le reste du programme, et aucune commande n'est perdue si la carte son s'arrête (le relais patiente).
+- Les fils de la corbeille et des notifications ne s'endorment plus sur leur canal : le fil audio n'a plus personne à réveiller (un réveil prend un verrou et un appel au système).
+- L'allocateur compte les appels de chaque fil. Le diagnostic a un nouvel incident : « rappels où le fil audio a alloué de la mémoire ».
+
+**Soirée simulée**
+- `platine endurance [heures]` : toute une soirée calculée sans carte son (6 h par défaut, en 20 minutes environ), avec un scénario de DJ qui se répète, et les vérifications qu'un test court ne peut pas faire : son sain, tempo sans dérive, niveau et mémoire stables, rien de perdu, aucun appel à l'allocateur sur le chemin audio.
+- Résultat sur la machine de développement : 6 h 05 de son en 18 min 44, niveau sonore et mémoire (72 Mo) identiques du début à la fin, tempo dérivé de 0,02 millionième (une demi-milliseconde en 6 h), aucun appel à l'allocateur sur le chemin audio, rien de perdu, pointe du moteur à 1,2 ms (11 % d'un bloc).
+- Nouveau test : la mesure 10 808 (6 h à 120 bpm) sonne comme la mesure 8. Mesuré au passage : un coup tombe à un échantillon près (21 µs) selon l'arrondi de la position, et cet écart ne grandit pas avec la durée.
+
+**Fenêtre**
+- Corrigé : fermée pendant qu'elle était réduite, Platine se rouvrait dans une fenêtre de 80 × 103 pixels dans le coin de l'écran (la taille enregistrée valait 0 × 0). Au lancement, une taille plus petite que le minimum est remplacée par la taille de départ.
+- La table de mixage ne calcule plus de taille négative quand la fenêtre est minuscule.
+
+Tests : 272 (Rust) + extension VS Code.
+
 ## 0.25.0 — 2026-12-18
 
 Audit du dépôt et feuille de route : [PLATINE_ROADMAP.md](PLATINE_ROADMAP.md). Premier incrément :

@@ -1,0 +1,51 @@
+// Funk électronique, 108 bpm en mi dorien : tout part du premier temps, la basse rebondit, le clavinet gratte.
+// En live : « scene intro », « scene groove », « scene refrain », « scene pont » (« scene all » : tout).
+bpm 108
+swing 0.2          // les doubles-croches faibles traînent : c'est ce retard qui fait danser
+quant 4
+delaytime 0.75
+delayfb 0.3
+master 0.9
+
+// Le vamp : deux mesures de mi mineur 9, deux mesures de la 9. Le piano électrique et les cuivres le partagent.
+let vamp = "<e3'min9 e3'min9 a2'9 a2'9>"
+
+// Le kick marque « le un », puis tourne autour de la caisse claire ; son dernier coup ne vient qu'une mesure sur deux.
+kick   "bd ~ ~ ~ ~ ~ ~ bd ~ ~ bd ~ ~ ~ ~ <~ bd>"      gain 1.0
+snare  "~ sn ~ sn"                                    gain 0.7 verb 0.12
+// Notes fantômes : de petits coups de caisse claire entre les vrais, dont deux ne sortent qu'une fois sur deux.
+ghost  "~ ~ ~ sn? ~ ~ ~ sn . ~ sn ~ ~ ~ ~ sn? ~"      gain rand 0.06 0.16 hpf 800 pan -0.2
+// Charley en doubles-croches, accentué par le hasard ; l'ouvert tombe sur le « et » du 2e temps et le fermé le coupe.
+hats   "hh*16"                                        gain rand 0.12 0.38 hpf 5000 pan 0.25 cut 1
+open   "~ ~ ~ ~ ~ ~ oh ~ ~ ~ ~ ~ ~ ~ <~ oh> ~"        gain 0.3 dec 0.8 cut 1
+// Le dernier clap choisit sa figure à chaque mesure.
+clap   "~ cp ~ [cp | cp ~ ~ cp | ~ cp]"               gain 0.35 verb 0.3
+// Cloche : 5 coups sur 8, décalés d'un pas ; une mesure sur quatre, la moitié disparaît.
+cow    "cb(5,8,1)" every 4 degrade 0.5                gain 0.12 speed 1.25 pan -0.5
+
+// Basse : la tonique sur le un, l'octave qui claque, puis une remontée. Quatre mesures, quatre fins différentes.
+bass   saw "0 ~ ~ 7 ~ 0 ~ ~ . ~ <~ 6> 2 ~ <3 3 3 5> ~ <4 [4 6] 4 [6 4]> <6 7 6 ~>" scale dorian root e1
+       lpf 500 res 0.35 env 0.6 dec 0.14 sus 0.3 legato 0.55 dist 0.15 duck kick 0.3 gain 0.8
+
+// Clavinet : une onde carrée très courte dont le filtre se referme d'un coup (« env »), d'où le « couac ».
+clav   square "~ [e4,g4] ~ [e4,g4] ~ ~ [d4,g4] ~ . <[[e4,a4] ~ ~ [e4,g4] ~ [d4,f#4] ~ ~] [[e4,a4] ~ [e4,a4] ~ [e4,b4] ~ [e4,g4] [d4,g4]]>"
+       lpf 600 res 0.55 env 0.8 dec 0.09 sus 0 rel 0.05 legato 0.4 hpf 250 phaser 0.3 pan -0.3 gain 0.36
+// Guitare étouffée : un accord de trois notes en 5 contre 16, il tourne autour du temps sans jamais s'y poser.
+gratte pluck "{[b4,d5,g5] ~ [b4,d5,g5] [b4,d5,g5] ~}%16"
+       legato 0.2 hpf 1500 gain rand 0.1 0.26 pan 0.5
+// Piano électrique : FM douce (rapport 1) et phaser. L'accord arrive entre les temps, puis se pose sur le 3e.
+keys   fm "~ $vamp ~ ~ $vamp _ ~ ~"                   ratio 1 index 1.2 att 0.005 dec 0.5 sus 0.3 rel 0.3
+       phaser 0.5 chorus 0.3 verb 0.25 gain 0.3 duck kick 0.3
+// Cuivres : dents de scie empilées, attaque un peu molle, filtre qui s'ouvre sur la note. Ils répondent une mesure sur deux.
+brass  supersaw "<~ [~ ~ ~ $vamp ~ ~ $vamp _] ~ [$vamp ~ ~ $vamp ~ $vamp _ _]>" oct 1
+       detune 0.15 att 0.03 dec 0.2 sus 0.6 rel 0.12 lpf 1800 env 0.6 chorus 0.3 verb 0.2 gain 0.27
+// Lead « parlant » : beaucoup de résonance et un filtre qui balaie en deux mesures, comme une pédale wah.
+lead   saw "[4 ~ ~ 6 7 ~ 4 ~ . ~ 3 ~ 2 0 ~ ~ ~ . 4 ~ ~ 6 7 ~ 9 ~ . ~ 7 ~ 6 4 ~ ~ ~]/2" scale dorian root e4
+       every 4 degrade 0.4 lpf sin 500 2600 2 res 0.75 legato 0.9 att 0.01 rel 0.1 delay 0.25 gain 0.2 pan 0.2
+// Coup de cuivres samplé (le stab de démo, accordé en mi mineur) : il relance la phrase toutes les quatre mesures.
+hit    "<~ ~ ~ [~ ~ ~ ~ ~ ~ ~ stab]>"                 speed 1.26 hpf 300 verb 0.3 delay 0.3 gain 0.5
+
+scene intro   kick hats ghost clav gratte
+scene groove  kick snare ghost hats open cow bass clav keys
+scene refrain kick snare ghost hats open clap cow bass clav gratte keys brass lead hit
+scene pont    clap cow bass gratte keys lead hit

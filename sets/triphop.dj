@@ -1,0 +1,43 @@
+// Trip-hop, 86 bpm : batterie lourde qui traîne, basse sombre, accords mineurs mélancoliques.
+// En live : « scene intro », « scene brume », « scene plein », « scene break ».
+bpm 86
+swing 0.24         // la batterie est en retard sur le temps : c'est voulu
+quant 4
+delaytime 0.75
+delayfb 0.5
+master 0.9
+
+// Batterie accordée plus bas (speed) et allongée (dec) : elle pèse au lieu de claquer.
+kick    "bd ~ ~ ~ ~ ~ ~ bd? . ~ ~ bd ~ ~ [~ bd?0.6] ~ ~"      gain 0.85 speed 0.8 dec 1.3 lpf 1600 dist 0.2
+snare   "~ ~ ~ ~ sn ~ ~ ~ . ~ ~ ~ ~ sn ~ ~ [~ sn?0.6]"        gain 0.6 speed 0.8 dec 1.5 lpf 4500 verb 0.4
+// Notes fantômes : des coups de baguette très doux, différents à chaque mesure.
+ghost   "<rim(5,16,1) rim(5,16,3) rim(3,16,6)>" degrade 0.3   gain rand 0.1 0.25 lpf 3500 pan -0.3 verb 0.3
+// Charley en croches ; la fin de la quatrième mesure passe en doubles-croches.
+hats    "<hh*8 hh*8 hh*8 [hh*4 hh*8]>"                        gain rand 0.2 0.5 lpf 7000 pan 0.3 cut 1
+open    "~ ~ ~ ~ ~ ~ ~ oh?0.4"                                gain 0.3 dec 0.7 lpf 6000 pan 0.3 cut 1
+// Le break de démo calé par sa vitesse, comme un vinyle ralenti : il descend et devient granuleux.
+vinyl   "brk" fit 1                                           gain 0.45 lpf sin 900 2600 8 hpf 180 crush 9 pan -0.15
+
+// Basse sombre : une onde sinus saturée et tenue. Elle pose la fondamentale, puis glisse vers la quinte ou la tierce.
+bass    sine "<f#1 d2 b1 c#2> _ _ ~ ~ ~ <f#1 d2 b1 c#2> ~ . ~ ~ <c#2 a1 d2 g#1> _ _ ~ ~ ~"
+        legato 0.9 att 0.02 rel 0.3 dist 0.3 lpf 500 gain 0.65
+// Piano électrique : quatre accords, en coups euclidiens ; le dernier, plus serré, relance la boucle.
+keys    fm "<f#3'min9(3,8) d3'maj7(3,8,3) b2'min7(3,8) c#3'sus4(5,8,2)>" ratio 1 index 1.2
+        att 0.01 dec 0.8 sus 0.3 rel 1 legato 1.2 lpf 1500 phaser 0.4 verb 0.35 gain 0.3
+// Cordes : les mêmes accords tenus, le filtre s'ouvre et se referme sur 16 mesures.
+strings supersaw "<f#3'min9 d3'maj7 b2'min7 c#3'sus4>" oct 1
+        att 1.2 sus 0.9 rel 2.5 detune 0.3 lpf sin 500 1900 16 hpf 250 chorus 0.6 verb 0.6 gain 0.13
+// Guitare : l'accord égrené vers le bas, avec des trous, une mesure sur trois à l'envers.
+guitar  pluck "<f#3'min7 d3'maj7 b2'min7 c#3'min7>*2" arp down degrade 0.3 every 3 rev
+        lpf 2400 delay 0.4 verb 0.3 gain 0.3 pan sin -0.5 0.5 6
+// Voix lointaine : une onde sinus à l'attaque lente, trois phrases puis une mesure de silence, noyée dans l'écho.
+voice   sine "<[~ ~ 4 _ _ 2 _ _] [~ ~ ~ ~ 5 _ 4 _] [~ ~ 7 _ _ 4 _ 2] ~>" scale minor root f#4
+        att 0.15 sus 0.9 rel 0.6 legato 1 delay 0.55 verb 0.6 gain 0.2 pan sin 0.3 -0.3 8
+// Boîte à musique : 5 notes sur une grille de 6, le motif se décale à chaque mesure.
+box     fm "{0 4 2 7 ~}%6" scale minor root f#5 degrade 0.35
+        ratio 5 index 0.8 dec 0.6 sus 0 rel 0.8 delay 0.5 verb 0.6 gain 0.12 pan sin 0.6 -0.6 10
+
+scene intro  vinyl keys strings box
+scene brume  kick snare ghost hats bass keys guitar
+scene plein  kick snare ghost hats open vinyl bass keys strings guitar voice
+scene break  strings guitar voice box ghost open

@@ -1,0 +1,43 @@
+// Acid techno, 140 bpm en la phrygien : deux lignes acides qui se répondent, kick dur, filtres qui ne tiennent pas en place.
+// En live : « scene intro », « scene dialogue », « scene drop », « scene break » (« scene all » : tout).
+bpm 140
+quant 4            // les changements de code tombent toutes les 4 mesures
+delaytime 0.75
+delayfb 0.45
+master 0.9
+
+kick   "bd*4"                                  gain 0.85 dist 0.3 lpf 6000
+// Une sinus courte sur chaque contretemps : le « second kick », plus mou, qui fait rouler le grave.
+sub    sine "[~ a1]*4"                         dec 0.12 sus 0 legato 0.5 lpf 200 gain 0.7 duck kick 0.8
+clap   "~ cp ~ cp" every 8 fast 2              gain 0.45 verb 0.2
+hats   "hh*16"                                 gain rand 0.1 0.38 hpf 7000 pan sin -0.3 0.3 2 cut 1
+open   "[~ oh]*4" every 4 degrade 0.4          gain 0.28 hpf 5000 dec 0.6 cut 1
+// Claves en polymétrie : 5 pas contre 16, le motif fait le tour en 5 mesures.
+clave  "{cl ~ cl ~ ~}%16"                      gain 0.2 speed 1.3 pan sin -0.6 0.6 6 delay 0.3
+// Deux toms euclidiens qui se croisent, deux fois plus serrés une mesure sur quatre.
+toms   "ht(3,8) . mt(3,8,2)" every 4 fast 2    gain 0.35 speed 0.9 pan 0.35 delay 0.2
+// Roulement de montée : le volume, la hauteur et le filtre grimpent ensemble sur 4 mesures.
+roll   "sn*16"                                 gain saw 0.05 0.4 4 speed saw 0.8 1.5 4 hpf saw 300 2500 4 verb 0.25
+
+// La question : dent de scie grave, dense une mesure, trouée la suivante pour laisser répondre.
+acid1  saw "<[0 0 7 0 . ~ 1 0 ~ . 0 3 ~ 0 . 7 ~ 1 ~] [0 ~ 0 7 . ~ 0 1 ~ . 0 ~ ~ ~ . ~ ~ ~ 0]>"
+       scale phrygian root a1 every 8 rev
+       lpf tri 200 1900 8 res 0.85 env 0.7 dec 0.11 sus 0.2 legato 0.45
+       dist 0.35 duck kick 0.6 gain 0.5 pan -0.15
+// La réponse : onde carrée une octave plus haut, qui se glisse dans les trous de la première.
+// Les deux filtres tournent sur 8 et 12 mesures : le dialogue ne sonne jamais deux fois pareil.
+acid2  square "<[~ ~ ~ ~ . ~ ~ ~ 7 . ~ ~ 4 ~ . ~ ~ ~ ~] [~ ~ ~ ~ . ~ ~ ~ ~ . 7 5 4 7 . 3 4 [1 0] _]>"
+       scale phrygian root a2
+       lpf sin 400 3600 12 res 0.8 env 0.6 dec 0.14 sus 0.3 legato 0.6
+       dist 0.25 delay 0.25 duck kick 0.5 gain 0.36 pan 0.25
+// Coup de métal FM sur le dernier contretemps, une mesure sur deux, noyé dans l'écho.
+stab   fm "<~ [~ ~ ~ [~ [a3,e4]]]>"            ratio 2.5 index 5 dec 0.18 sus 0 rel 0.25
+       delay 0.55 verb 0.35 gain 0.32
+// Bourdon : la fondamentale, et le demi-ton phrygien (si bémol) à la quatrième mesure.
+drone  square "<a1 a1 a1 bb1>"                 att 0.4 sus 1 rel 1.2 legato 1 lpf sin 150 650 16
+       phaser 0.5 verb 0.45 gain 0.16 duck kick 0.8
+
+scene intro    kick hats clave acid1 drone
+scene dialogue kick sub hats open clave acid1 acid2
+scene drop     kick sub clap hats open clave toms acid1 acid2 stab drone
+scene break    drone acid2 clave stab roll

@@ -1,0 +1,46 @@
+// Techno industrielle, 142 bpm en ré : kick cassé et saturé, tôles FM, bruit écrasé, triton qui grince.
+// En live : « scene intro », « scene usine », « scene drop », « scene break » (« scene all » : tout).
+bpm 142
+quant 4
+delaytime 0.5
+delayfb 0.35
+master 0.88
+
+// Kick cassé : 3 + 3 + 4 + 3 + 3 doubles-croches, et une rafale à la fin une mesure sur deux.
+kick   "<[bd ~ ~ bd ~ ~ bd ~ . ~ ~ bd ~ ~ bd ~ ~] [bd ~ ~ bd ~ ~ bd ~ . ~ bd ~ ~ bd ~ bd bd]>"
+       gain 0.55 dist 0.55 speed 0.9 crush 10
+// Un coup de masse toutes les 4 mesures : la 808 accordée très bas, saturée.
+boom   "<808 ~ ~ ~>"                           speed 0.6 dec 1.8 dist 0.5 gain 0.4
+snare  "~ ~ ~ ~ sn ~ ~ ~ . ~ ~ ~ sn*2? sn ~ ~ ~" gain 0.33 dist 0.5 crush 6 verb 0.2
+// Charleys euclidiens (11 sur 16), sous-échantillonnés : un crachat plus qu'un charley.
+hats   "hh(11,16)" every 4 fast 2              gain rand 0.12 0.32 coarse 4 hpf 5000 pan sin -0.4 0.4 3
+// La tôle : une cloche accordée très bas, saturée et écrasée à 6 bits.
+tole   "cb(5,16,2)"                            speed 0.45 dist 0.7 crush 6 verb 0.35 gain 0.22 pan -0.4
+// L'enclume : FM à rapport non entier (son de métal), 7 pas contre 16.
+metal  fm "{d4 ~ ~ d4 ~ a4 ~}%16"              ratio 3.71 index 7 dec 0.06 sus 0 rel 0.08
+       dist 0.4 crush 8 delay 0.2 gain 0.2 pan sin 0.6 -0.6 5
+// Lit de bruit : une cymbale ralentie, réduite à 5 bits, dont le filtre respire.
+bruit  "cy*4"                                  speed 0.5 dec 1.5 crush 5 coarse 4 lpf sin 3000 9000 8
+       hpf 300 gain 0.6 duck kick 0.8
+// Le break de démo passé à la broyeuse : deux découpes en alternance.
+cuts   "<[0 ~ 2 ~ 0 0 ~ 7] [0 0 0 0 4 ~ [6 6] 7]>" sample brk slice 8 fit 1 cut 2
+       crush 5 dist 0.6 hpf 500 degrade 0.1 pan 0.3 gain 0.3
+
+// Basse en polymétrie : deux notes, un silence, en doubles-croches ; un demi-ton plus haut à la 4e mesure.
+bass   saw "{d1 d1 ~}%16" trans <0 0 0 1>      lpf sin 250 750 8 res 0.3 dec 0.1 sus 0.3 legato 0.5
+       dist 0.6 duck kick 0.7 gain 0.45
+// La scie : ré contre la bémol (triton), filtre en créneau qui claque toutes les mesures.
+scie   square "<[d2 ~ ~ ab2 ~ ~ d2 ~] [d2 ~ ~ ab2 ~ ~ eb2 f2]>"
+       lpf sqr 600 2400 2 res 0.5 legato 0.6 dist 0.8 crush 6 phaser 0.6 gain 0.2 duck kick 0.5
+// Alarme : deux notes qui se répètent, une mesure sur deux.
+alarme square "<[a4 ~ d5 ~]*2 ~>"              legato 0.9 lpf 1800 hpf 600 dist 0.5
+       delay 0.5 verb 0.5 gain 0.13 pan 0.4
+drone  saw "<[d1,a1] [d1,ab1]>/4"              att 2 sus 1 rel 3 legato 1 lpf sin 120 520 32
+       dist 0.6 crush 8 verb 0.6 gain 0.1
+// Jet de vapeur : un shaker dont le volume et le filtre montent sur 4 mesures.
+vapeur "sh*16"                                 gain saw 0.02 0.4 4 hpf saw 500 8000 4 verb 0.4 pan -0.2
+
+scene intro  boom tole metal bruit drone
+scene usine  kick snare hats tole metal bruit bass
+scene drop   kick boom snare hats tole metal bruit cuts bass scie alarme drone
+scene break  drone bruit alarme tole vapeur cuts

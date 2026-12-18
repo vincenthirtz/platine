@@ -1,6 +1,6 @@
 # Platine — feuille de route technique
 
-Dernière mise à jour : 2026-12-18 (version 0.25.0).
+Dernière mise à jour : 2026-12-18 (version 0.26.0).
 
 Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
 
@@ -16,11 +16,11 @@ Au moment de l'audit (0.24.0) :
 - **Tests** : 227. La couverture est très inégale : `live.rs` en a 43 et `engine.rs` 30, mais `gui.rs` (6 100 lignes) n'en a que 2.
 - **Concentration** : deux fichiers font 44 % du code. `live.rs` (11 300 lignes) contient le contrôleur, les commandes, les transitions, le pilote, les sorties audio et la session ; `gui.rs` (6 100 lignes) contient toute l'interface.
 
-Aujourd'hui (après les deux incréments) :
+Aujourd'hui (après les trois incréments) :
 
-- **Taille** : 43 600 lignes de Rust en 58 fichiers.
-- **Tests** : 256 (dont 51 pour le contrôleur, 37 pour le moteur, 15 pour le lecteur, 6 pour la bibliothèque, 5 pour la fenêtre).
-- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 250 lignes. `gui.rs` (6 960 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
+- **Taille** : 45 170 lignes de Rust en 61 fichiers, et 36 sets tout faits compilés dans le programme.
+- **Tests** : 272 (dont 55 pour le contrôleur, 40 pour le moteur, 15 pour le lecteur, 6 pour la bibliothèque, 6 pour la fenêtre).
+- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 270 lignes. `gui.rs` (7 260 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
 
 ### 1.2 Fils d'exécution
 
@@ -62,9 +62,9 @@ Aujourd'hui (après les deux incréments) :
 | A2 | `run_due` balaie les 256 actions datées **à chaque échantillon** dès qu'une seule est en attente (environ 12 millions de tests par seconde pendant une transition) | coût CPU constant | **fait** (§4) |
 | A3 | `dispose` : si la corbeille (16 places) est pleine, l'objet (un set entier, un morceau) est libéré **sur le fil audio** | rare, mais pic de latence | **fait** (§4) |
 | A4 | Aucun décrochage n'est compté : un bloc rendu muet quand le verrou est pris, un callback en retard, un débordement de l'enregistreur ou de l'entrée passent tous inaperçus | observabilité nulle | **fait** (§4) |
-| A5 | La latence affichée vaut `bloc / fréquence` ; les horodatages de cpal sont ignorés | mesure approximative | à faire |
+| A5 | La latence affichée vaut `bloc / fréquence` ; les horodatages de cpal sont ignorés | mesure approximative | **fait** (§4) : latence annoncée par la carte son (WASAPI : tampon en attente + délai du périphérique), lissée ; chaque bloc d'un même rappel a son horodatage. Reste : la latence d'entrée (platine vinyle, micro) n'est pas mesurée |
 | A6 | Une voix peut tenir la dernière référence d'un sample après un rechargement : le sample est alors libéré sur le fil audio (`voice.rs`) | rare | **fait** (§4) |
-| A7 | Le canal `mpsc` libère ses blocs internes côté récepteur (environ une libération toutes les 31 commandes) | mineur | à faire (passer à `rtrb` ou à un canal borné préalloué) |
+| A7 | Le canal `mpsc` libère ses blocs internes côté récepteur (environ une libération toutes les 31 commandes) | mineur | **fait** (§4) : anneau `rtrb` préalloué alimenté par un fil relais ; corbeille et notifications vidées sans s'endormir. Vérifié par le compteur d'allocations : zéro appel sur le chemin audio |
 | A8 | Les sorties casque et entrée ne se reconnectent pas après une erreur (seule la sortie principale le fait) | fiabilité | **fait** (§4) — logique testée ; le débranchement réel d'un périphérique reste à essayer à la main |
 | A9 | Le limiteur cherche un minimum sur 72 valeurs à chaque échantillon ; le ducking parcourt 128 pistes à chaque échantillon | mineur | mesuré (§2.6) : pas un goulot, rien à faire pour l'instant |
 | A10 | Trouvé par le banc d'essai : moteur à l'arrêt plus coûteux qu'un set dense (nombres dénormalisés dans les traînes d'effets) | coût CPU | **fait** (§4) : 8,5 % → 0,9 % |
@@ -105,7 +105,8 @@ Aujourd'hui (après les deux incréments) :
 - **Concentration** : `live.rs` concentrait tout. **Fait** : il est découpé en `src/live/` (un `impl Control` par fichier, même comportement, mêmes tests) : `mod`, `console`, `transitions`, `pilote`, `file`, `diffusion`, `remix`, `jeu`, `pads`, `reglages`, `commandes`, `generatif`, `diag`, `instantanes`, `biblio`, `lancement`, `audio`, `tests`.
 - **Tests difficiles à fiabiliser** : `capture_mashup_et_transcription` dépendait de l'horloge réelle et échouait quand la machine était chargée. **Fait** : `Shared` accepte une horloge imposée pour les tests ; la suite complète passe sur tous les cœurs, trois fois de suite.
 - **Benchmarks** : **fait** (`platine bench`, §2.6).
-- **Absent** : aucun test de longue durée (une soirée de 6 h simulée).
+- **Longue durée** : **fait**. `platine endurance [heures]` simule une soirée entière (§2.7) ; un test en fait une miniature à chaque `cargo test` ; un autre compare la mesure 10 808 à la mesure 8.
+- **Allocations** : **fait**. L'allocateur compte les appels de chaque fil (`alloc.rs`) : la règle « le fil audio n'alloue pas » est mesurée par les tests, par la soirée simulée et, en vrai, par le diagnostic.
 
 ### 2.6 Mesures (`platine bench`)
 
@@ -120,6 +121,27 @@ Blocs de 512 images à 48 kHz (10,7 ms de son par bloc), version optimisée, sur
 | soirée chargée : 2 decks keylock + set dense + 5 effets master | 687 µs | 1 072 µs | 1 163 µs | 6,4 % |
 
 Lecture : même le pire bloc mesuré (2,2 ms) reste cinq fois sous la durée du bloc. Avant la correction des nombres dénormalisés, le moteur au repos coûtait 909 µs (8,5 %).
+
+### 2.7 Soirée simulée (`platine endurance`)
+
+Une soirée entière calculée sans carte son, version optimisée, sur la machine de développement. Scénario de 32 mesures répété 360 fois à 126 bpm : entrée d'un morceau (sync, keylock), transition datée, sortie de l'ancien, code du set remplacé, écho, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
+
+| Mesure | Résultat |
+|---|---|
+| Son calculé | 6 h 05 min 43 s, en 18 min 44 s (charge moyenne 5,1 %) |
+| Échantillons infinis, NaN ou au-delà du plein niveau | 0 (crête 0,908) |
+| Niveau efficace par tranche de 10 minutes | de 0,2666 à 0,2676 (0,2674 pour la première, 0,2667 pour la dernière) |
+| Mémoire vivante | 72,0 Mo à chaque tranche, de la première à la dernière |
+| Appels à l'allocateur sur le chemin audio | 0 pendant le calcul des blocs, 0 pendant la prise des commandes |
+| Dérive du tempo | 0,02 millionième : 2,5 dix-millièmes de mesure, soit 0,5 ms en 6 h |
+| Commandes, objets passés par la corbeille, captures | 12 961, 1 079, 360 ; aucune action datée, aucun coup, aucun objet perdu |
+| Pointe du moteur (pire bloc qui revient à chaque cycle) | 1 157 µs, soit 11 % d'un bloc, pendant la transition |
+
+Lecture de la pointe : au chronomètre, quelques blocs sur des centaines de milliers prennent 15 à 25 ms. Ils ne tombent jamais au même endroit d'une exécution à l'autre alors que le calcul est identique : c'est le système qui interrompt un fil ordinaire lancé à pleine vitesse (le vrai fil audio, lui, est prioritaire et ne calcule que 5 % du temps). La simulation les écarte en ne gardant, pour chaque pas du scénario, que le pire bloc qui revient à chaque cycle.
+
+Ce que la simulation ne couvre pas : la carte son elle-même (retards de rappel, débranchement), l'interface, les stems, l'entrée audio, Link et l'horloge MIDI. Elle dit que le moteur tient la durée, pas que la machine la tient.
+
+Mesuré au passage : la position avance par additions en double précision. L'arrondi fait tomber un coup à un échantillon près (21 µs à 48 kHz) selon l'endroit de la soirée ; l'écart ne s'accumule pas (la mesure 10 808 sonne comme la mesure 8, test `meme_son_apres_six_heures`).
 
 ---
 
@@ -138,9 +160,11 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Benchmarks : `platine bench [secondes] [filtre]`, cinq scénarios (A9) ; nombres dénormalisés neutralisés (A10)
 - [x] Horloge imposée pour fiabiliser les tests temps réel
 - [x] Découpage de `live.rs` (même comportement, mêmes tests)
-- [ ] Échéances par horodatage cpal pour la latence réelle (A5)
-- [ ] Canal de commandes sans allocation (A7)
-- [ ] Test de longue durée (une soirée simulée)
+- [x] Horodatage cpal pour la latence réelle (A5)
+- [x] Canal de commandes sans allocation (A7)
+- [x] Test de longue durée : `platine endurance`, soirée miniature dans les tests, compteur d'allocations
+- [ ] Latence d'entrée mesurée (horodatage de capture)
+- [ ] Débranchement réel d'un périphérique, à essayer à la main (A8)
 
 ### Phase 3 — Expérience utilisateur
 
@@ -149,11 +173,13 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [ ] Raccourcis personnalisables (`raccourcis.txt`) et aide générée depuis la même table (U3)
 - [ ] Notifications d'erreur visibles (bandeau temporaire) (U4)
 - [x] Espaces de travail : PERFORMANCE DJ · LIVE CODING · HYBRIDE · PRÉPARATION · ANALYSE (Alt+1 … 5). Mêmes `Control` et `Snap`, dispositions différentes ; l'éditeur de code peut être flottant, ancré à droite ou au centre (U6)
+- [x] Sets tout faits posés sur un deck en un geste : bouton SETS de chaque deck, onglet SETS (glisser, double-clic, clic droit), `load b jungle`. Le catalogue (36 sets, par famille) est dans `catalogue.rs` ; un set posé est écrit à côté de ceux de l'utilisateur, sans jamais rien écraser (test `set_tout_fait_sur_un_deck`). Vérifié à l'écran sur une instance muette ; le glisser-déposer lui-même n'a pas pu être simulé
 - [ ] Découper `gui.rs` en un fichier par panneau (U5) ; dispositions enregistrables par l'utilisateur
 
 ### Phase 4 — Live coding
 
 - [x] Variables de motif (`let groove = "…"`, puis `$groove`) et presets de paramètres (`preset dub = lpf 400 res 0.6`) (L1), coloration dans la fenêtre et dans VS Code, complétion de `$nom`
+- [x] 25 sets tout faits de plus (36 en tout), chacun vérifié par `check` (aucune remarque) et par un rendu de chaque scène ; le test `sets_d_exemple_sans_erreur_ni_remarque` vérifie aussi que chaque scène ne nomme que des pistes qui existent et que chaque piste sert. Aucun n'a été écouté
 - [ ] Plusieurs `every` par piste, avec décalage ; `sometimes`, `ply`, `off` (L2, L3)
 - [ ] Verrouiller des pistes pendant `varie` et `morph`
 - [ ] Différence visuelle entre le code qui joue et le code proposé (variations, morphing)
@@ -185,4 +211,4 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 ## 4. Journal des incréments
 
-Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), version 0.25.0.
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 et 0.26.0.

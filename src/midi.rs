@@ -113,9 +113,9 @@ fn clock_loop(shared: &Shared, offset_ms: f64, stop: &AtomicBool, mut send: impl
         was_running = running;
         if running {
             // Le bloc calculé maintenant sera entendu une période audio plus tard.
-            let latency = shared.block.load(SeqCst) as f64 / shared.sr.load(SeqCst).max(1) as f64 + offset_ms / 1000.0;
+            let latency = shared.latency() + offset_ms / 1000.0;
             let (p, t) = shared.pos_snapshot();
-            let dt = shared.now_ns().saturating_sub(t) as f64 * 1e-9 - latency;
+            let dt = shared.secs_since(t) - latency;
             let audible = p + dt * shared.bpm() as f64 / 240.0;
             for _ in 0..sched.due(audible) {
                 send(0xF8);

@@ -1,0 +1,48 @@
+// Jungle, 165 bpm en sol mineur : break redécoupé qui change à chaque mesure, sub profond, stabs rave.
+// En live : « scene intro », « scene roule », « scene drop », « scene break ».
+bpm 165
+quant 4
+delaytime 0.75
+delayfb 0.45
+master 0.9
+
+// Quatre découpes du break de démo (16 tranches) : droit, retour en arrière, bégaiement, trous.
+let droit  = "0 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15"
+let retour = "0 1 2 3 4 5 2 3 4 5 6 7 11 12 13 14"
+let begaie = "0 1 0 1 4 5 6 7 9 10 9 10 12 12 [12 12] [12 12 12 12]"
+let troue  = "0 1 ~ 3 4 ~ ~ 7 ~ 9 10 ~ 12 ~ 14 [4 4]"
+// Sur 4 mesures : droit, retour, droit, puis bégaiement ou trous, tirés au hasard.
+chop   "<$droit $retour $droit [$begaie | $troue]>" sample brk slice 16 fit 1 cut 2
+       hpf 150 gain 1.4
+// Un kick sous le break pour le poids : le deuxième coup tombe à côté du temps.
+kick   "bd ~ ~ ~ ~ ~ ~ ~ ~ ~ bd ~ ~ <~ bd> ~ ~"    gain 0.8 lpf 2500
+// Roulement de caisse claire en fin de phrase : le volume monte avec la mesure (dent de scie).
+roll   "<~ ~ ~ [~ ~ ~ sn*4] ~ ~ ~ [~ ~ sn*6 sn*8]>" gain saw 0.05 0.5 1 hpf 300 verb 0.2
+shak   "sh*16"                                    gain rand 0.08 0.28 pan 0.35
+// Polymétries : 5 pas (tambourin) et 7 pas (toms) glissent contre les 16 doubles-croches.
+tamb   "{hh hh ~ hh ~}%16"                        gain 0.4 hpf 5000 pan -0.3 cut 1
+toms   "{ht ~ mt ~ ~ lt ~}%16" degrade 0.35       gain 0.28 pan sin -0.6 0.6 3 verb 0.2
+crash  "<cy ~ ~ ~>"                               gain 0.3 dec 1.5 verb 0.4
+
+// Sub : de longues notes tenues, la dernière change à chaque mesure.
+sub    sine "g1 _ _ _ _ _ ~ g1 _ _ ~ ~ <bb1 f1 d2 [f1 bb1]> _ _ ~"
+       att 0.01 rel 0.12 dist 0.15 duck kick 0.3 gain 0.7
+// Réponse très désaccordée, façon rave, une mesure sur quatre seulement.
+buzz   supersaw "<~ ~ ~ [g2 _ _ bb2 _ _ f2 _]>"   detune 0.8 lpf sin 900 3000 8 res 0.3
+       dist 0.3 phaser 0.5 gain 0.3
+// Stab rave (l'accord de démo, un do mineur 7) : accordé en sol mineur, puis laissé tel quel.
+rave   "~ ~ ~ stab ~ ~ stab ~ ~ ~ ~ ~ ~ <~ stab> ~ ~" speed <1.498 0.749 1 1>
+       dec 0.6 hpf 250 delay 0.35 verb 0.25 gain 0.5 pan sin 0.4 -0.4 8
+
+pad    supersaw "<g3'min9 eb3'maj9>" slow 2       att 1.2 sus 0.8 rel 2.5 detune 0.35
+       lpf sin 700 2600 16 chorus 0.5 verb 0.6 gain 0.2 duck kick 0.4
+// Piano électrique en arpège descendant : quatre accords de quatre notes par mesure.
+keys   fm "<g4'min7 g4'min7 eb4'maj7 eb4'maj7>*4" arp down degrade 0.4 every 4 rev
+       ratio 2 index 1.6 dec 0.25 sus 0 rel 0.4 delay 0.5 verb 0.4 gain 0.2 pan sin -0.5 0.5 6
+// Rimshot perdu dans l'écho, une mesure sur deux.
+echo   "<~ [~ ~ ~ rim ~ ~ ~ ~]>"                  gain 0.4 delay 0.8 verb 0.4 pan -0.5
+
+scene intro pad keys shak echo rave
+scene roule chop shak tamb sub pad echo
+scene drop  chop kick roll shak tamb toms crash sub buzz rave keys
+scene break pad keys rave echo roll

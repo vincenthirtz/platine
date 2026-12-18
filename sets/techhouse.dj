@@ -1,0 +1,43 @@
+// Tech house, 126 bpm en ré mineur : batterie sèche, toms qui parlent, basse qui rebondit entre les kicks.
+// En live : « scene intro », « scene montee », « scene drop », « scene break ».
+bpm 126
+swing 0.1
+quant 4
+delaytime 0.5
+delayfb 0.3
+master 0.9
+
+kick   "bd*4"                                  gain 1.05 dist 0.08
+clap   "~ cp ~ cp"                             gain 0.5 verb 0.15
+hats   "[~ hh]*4"                              gain 0.4 hpf 7000 cut 1
+// Charleys en doubles-croches : trois façons de les jouer, une tirée au hasard à chaque mesure.
+tops   "[hh*16 | hh(11,16) | hh*8 hh*8?0.4]"   gain rand 0.1 0.3 hpf 8000 speed 1.3 pan sin -0.5 0.5 2
+open   "~ ~ ~ [~ oh]" every 4 fast 2           gain 0.28 hpf 5000 dec 0.5 cut 1
+// Les toms font la mélodie du groove : deux phrases qui se répondent, une mesure sur quatre s'allège.
+toms   "<[lt ~ ~ mt ~ ~ lt ~ . ~ ~ ht ~ ~ mt ~ ~] [~ ~ lt ~ ~ mt ~ ~ . ht ~ ~ mt ~ lt ~ ~]>"
+       every 4 degrade 0.5                     gain 0.4 speed 1.15 dec 0.7 pan sin -0.3 0.3 3
+// Conga en polymétrie : 7 pas contre 16, le motif fait le tour en 7 mesures.
+conga  "{mt ~ ht ~ ~ ht ~}%16"                 gain rand 0.15 0.3 speed 1.6 dec 0.5 pan 0.45 hpf 300
+rim    "rim(5,16,2)"                           gain 0.24 pan -0.45 hpf 800 delay 0.2
+// Roulement de caisse claire : volume et hauteur montent en dent de scie sur 8 mesures.
+roll   "sn*16"                                 gain saw 0.02 0.3 8 speed saw 0.9 1.5 8 hpf 500 verb 0.2
+
+// Basse carrée, courte et filtrée : elle tombe dans les trous du kick, la fin de mesure change à chaque fois.
+bass   square "~ d2 ~ d2 . ~ d2 [~ d3] ~ . ~ d2 ~ d2 . ~ <f2 c2 f2 a1> [~ d2] <c2 d3 a1 c3>"
+       lpf 520 res 0.3 env 0.5 dec 0.12 sus 0.2 rel 0.08 legato 0.55 dist 0.2 duck kick 0.6 gain 0.6
+sub    sine "~ d1 ~ d1 . ~ d1 ~ ~ . ~ d1 ~ d1 . ~ ~ [~ d1] ~"
+       lpf 160 dec 0.15 sus 0.5 legato 0.7 duck kick 0.6 gain 0.6
+// Le gimmick : quatre notes FM en syncope, une mesure sur deux, avec un écho court.
+hook   fm "<[~ ~ ~ ~ ~ a3 ~ a3 . ~ c4 ~ ~ a3 ~ ~ ~] ~>"
+       ratio 2 index 2.5 dec 0.1 sus 0 rel 0.12 delay 0.4 gain 0.3 pan sin 0.4 -0.4 4
+// Le stab de démo haché très court, écrasé et accordé en ré mineur : une voix de robot, 3 coups sur 8.
+vox    "stab(3,8,2)" speed <1.122 1.122 1.498 0.841> end 0.12
+       crush 9 hpf 500 lpf sin 1200 6000 8 delay 0.3 gain 0.4 pan -0.2
+// Souffle de fond : une quinte tenue, filtrée très haut, qui s'ouvre sur 16 mesures.
+air    supersaw "[d3,a3,d4]"                   detune 0.6 att 1.5 sus 1 rel 2
+       hpf 700 lpf sin 1200 5000 16 phaser 0.4 verb 0.6 gain 0.16 duck kick 0.8
+
+scene intro  kick tops rim conga air
+scene montee kick hats tops conga rim toms roll sub vox air
+scene drop   kick clap hats tops open toms conga rim bass sub hook vox
+scene break  air vox hook toms conga rim roll

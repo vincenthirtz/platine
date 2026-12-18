@@ -1,0 +1,47 @@
+// Amapiano, 112 bpm : shaker et bois qui ne s'arrêtent jamais, « log drum » grave et percussive, piano jazzy.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
+bpm 112
+swing 0.08
+quant 4
+delaytime 0.5
+delayfb 0.4
+master 0.9
+
+// Ici la grosse caisse reste discrète : c'est la log drum qui porte le grave.
+kick    "bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ bd?0.7"       gain 0.7 lpf 1800
+// Shaker en doubles-croches, le moteur du style. L'accent du contretemps : deux coups superposés.
+shak    "[sh sh [sh,sh] sh]*4"                           gain rand 0.12 0.22 pan 0.35
+// Bois : deux rythmes euclidiens (5 et 7 coups sur 16) qui se croisent, à gauche et à droite.
+wood    "rim(5,16,2)"                                    gain 0.32 speed 1.1 pan -0.45 verb 0.15
+clave   "<cl(7,16) cl(7,16,3)>"                          gain 0.2 pan 0.5 delay 0.2
+hats    "~ hh ~ [hh hh] ~ hh ~ hh" every 4 degrade 0.5   gain 0.3 hpf 2000 pan -0.2
+clap    "~ ~ ~ ~ cp ~ ~ ~ ~ ~ ~ ~ cp ~ ~ cp?0.6"         gain 0.4 verb 0.3
+// Toms : 5 pas qui tournent contre les 16 de la mesure ; le motif ne retombe sur ses pieds que toutes les 5 mesures.
+toms    "{ht ~ ~ mt ~}%16" degrade 0.2                   gain rand 0.15 0.3 pan sin 0.5 -0.5 4 verb 0.2
+cow     "<~ [~ ~ ~ cb ~ ~ cb ~]>"                        gain 0.14 speed 1.3 delay 0.3 pan 0.2
+
+// Log drum : un synthé FM très court et saturé, dont le timbre se referme à chaque note (env).
+// Deux phrases d'une mesure qui alternent, et qui parlent dans les trous du piano.
+let l1 = "bb1 ~ ~ bb1 ~ ~ db2 ~ . ~ ~ bb1 ~ ~ f1 ~ ab1"
+let l2 = "bb1 ~ ~ bb1 ~ ~ ~ eb2 . ~ db2 ~ ~ bb1 ~ [ab1 bb1] ~"
+log     fm "<$l1 $l2>"
+        ratio 1 index 3.5 att 0.002 dec 0.22 sus 0 rel 0.12 legato 1 env 0.6 lpf 900 dist 0.35 gain 0.62
+// Sous-basse : la fondamentale de l'accord, tenue, pour que le grave ne se vide jamais.
+sub     sine "<bb1 eb2 gb1 f1>" legato 0.95 att 0.03 rel 0.3 lpf 200 duck kick 0.4 gain 0.4
+// Piano jazzy : accords de neuvième frappés en 5 coups euclidiens, le dernier accord change de rythme.
+keys    pluck "<bb3'min9(5,16,2) eb3'9(5,16,2) gb3'maj9(5,16,2) f3'7(3,8,1)>"
+        lpf 3200 chorus 0.3 verb 0.3 delay 0.15 gain 0.55 pan -0.15
+// Nappe douce derrière le piano : elle s'ouvre et se referme sur 16 mesures.
+pad     tri "<bb3'min9 eb3'9 gb3'maj9 f3'7>"
+        att 0.8 sus 0.9 rel 2 lpf sin 700 2200 16 chorus 0.6 verb 0.5 gain 0.1
+// Flûte : une phrase pentatonique trouée par le hasard, une mesure sur quatre à l'envers.
+flute   sine "~ 4 ~ [5 4] 2 ~ 0 ~ . ~ ~ 2 4 ~ 7 _ ~" scale pentamin root bb4 degrade 0.35 every 4 rev
+        att 0.04 sus 0.8 rel 0.2 legato 0.9 delay 0.4 verb 0.4 gain 0.16 pan sin -0.4 0.4 8
+// Sifflet : une seule note haute, de temps en temps, qui rebondit dans l'écho.
+whistle fm "<~ ~ [~ ~ ~ ~ ~ ~ f6 ~] [~ bb6? ~ ~]>" ratio 2 index 0.6
+        att 0.01 dec 0.2 sus 0.3 rel 0.2 delay 0.6 verb 0.4 gain 0.12 pan 0.5
+
+scene intro  shak wood keys pad
+scene groove kick shak wood clave hats log sub keys
+scene drop   kick shak wood clave hats clap toms cow log sub keys flute whistle
+scene break  shak clave keys pad flute whistle

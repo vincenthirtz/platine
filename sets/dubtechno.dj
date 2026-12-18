@@ -1,0 +1,44 @@
+// Dub techno, 122 bpm en fa mineur : accords filtrés qui se perdent dans l'écho, sub rond, beaucoup d'air.
+// En live : « scene intro », « scene brume », « scene drop », « scene break » (« scene all » : tout).
+bpm 122
+swing 0.06
+quant 8            // on change peu, et lentement : toutes les 8 mesures
+delaytime 0.75
+delayfb 0.68
+master 0.9
+
+kick   "bd*4"                                  gain 0.95 lpf 1800
+// Sub : trois notes par mesure, loin les unes des autres ; la dernière change une mesure sur deux.
+sub    sine "f1 ~ ~ ~ ~ ~ f1 ~ . ~ ~ ~ <ab1 eb1> ~ ~ ~ ~"
+       lpf 170 att 0.01 sus 0.9 rel 0.2 legato 1.6 duck kick 0.6 gain 0.75
+rim    "~ ~ ~ ~ rim ~ ~ ~ . ~ ~ ~ ~ rim ~ ~ rim?" gain 0.3 delay 0.45 verb 0.5 pan 0.2
+hats   "[~ hh]*4"                              gain rand 0.2 0.4 hpf 7000 verb 0.2 pan -0.2
+// Le souffle : un shaker presque inaudible, le « bruit de bande » qui remplit les silences.
+souffle "sh*16"                                gain rand 0.02 0.09 hpf 3000 pan sin -0.7 0.7 8 verb 0.4
+// Clics en polymétrie : 7 pas contre 16, renvoyés dans l'écho.
+tick   "{cl ~ ~ ~ cl ~ ~}%16" degrade 0.2      gain 0.12 speed 1.4 delay 0.5 pan sin 0.6 -0.6 5
+// Tom grave euclidien, très loin dans la réverbération.
+tom    "lt(3,16,7)"                            speed 0.7 dec 1.4 gain 0.14 verb 0.7 pan -0.3
+
+// L'accord dub : deux coups secs par mesure, c'est l'écho (68 % de retour) qui fait le reste.
+// Quatre mesures de fa mineur, deux de ré bémol, deux de la bémol ; le filtre respire sur 16 mesures.
+let accord = "<f3'min7!4 db3'maj7!2 ab2'maj7!2>"
+chord  saw "~ [$accord ~ ~ $accord] ~ ~"
+       lpf sin 400 2400 16 res 0.4 dec 0.16 sus 0 rel 0.25 legato 0.5
+       delay 0.8 verb 0.6 chorus 0.3 gain 0.38 duck kick 0.5
+// La réponse, de l'autre côté : un seul coup en fin de mesure, une mesure sur 8 à l'envers.
+echo   square "~ ~ ~ [~ c4'min7]" every 8 rev  lpf sin 2000 600 12 res 0.3 dec 0.2 sus 0 rel 0.3
+       delay 0.7 verb 0.6 gain 0.14 pan sin 0.5 -0.5 6 duck kick 0.4
+// Le stab de démo, ralenti d'une quinte (il tombe en fa mineur) et assourdi : une fois toutes les 4 mesures.
+stab   "<~ ~ ~ [~ ~ ~ stab]>"                  speed 0.667 lpf 1400 hpf 300 delay 0.85 verb 0.7 gain 0.45 pan -0.4
+// Gouttes FM : 11 pas contre 8 croches, des notes retirées au hasard.
+goutte fm "{0 ~ ~ 4 ~ ~ ~ 2 ~ ~ ~}%8" scale minor root f4 degrade 0.3
+       ratio 2 index 1.2 dec 0.25 sus 0 rel 0.4 delay 0.7 verb 0.7 gain 0.16 pan sin -0.6 0.6 7
+// Nappe : deux accords sur 8 mesures, filtre très lent (32 mesures).
+pad    supersaw "<f2'min9 db2'maj7>/4"         detune 0.3 att 3 sus 0.9 rel 5 legato 1
+       lpf sin 350 1400 32 chorus 0.6 verb 0.8 gain 0.2 duck kick 0.4
+
+scene intro  souffle tick chord pad
+scene brume  kick sub hats souffle tick chord goutte pad
+scene drop   kick sub rim hats souffle tick tom chord echo stab goutte pad
+scene break  souffle chord echo stab goutte pad

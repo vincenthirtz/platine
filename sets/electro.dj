@@ -1,0 +1,45 @@
+// Electro, 128 bpm en sol mineur : boîte à rythmes syncopée, basse carrée, leads secs, zaps et cloche.
+// En live : « scene intro », « scene groove », « scene drop », « scene break » (« scene all » : tout).
+bpm 128
+quant 4
+delaytime 0.375
+delayfb 0.3
+master 0.9
+
+// Le rythme electro : le kick ne tombe sur le temps qu'au début de la mesure, ensuite il joue à côté.
+// Un coup de plus une mesure sur deux ; la caisse claire tient les temps 2 et 4.
+kick   "bd ~ ~ ~ ~ ~ bd ~ . ~ ~ bd ~ ~ <~ bd> ~ ~"       gain 1.05
+snare  "~ ~ ~ ~ sn ~ ~ ~ . ~ ~ ~ ~ sn ~ ~ <~ ~ ~ sn*2>"  gain 0.7
+clap   "~ cp ~ cp" every 4 degrade 0.5                   gain 0.45 pan 0.15
+// Charleys de boîte à rythmes : doubles-croches, un roulement au hasard, accents tirés à chaque note.
+hats   "[hh*16 | hh*16 | hh*8 hh*16 | hh*12 hh*8]"       gain rand 0.12 0.38 hpf 6000 pan -0.2 cut 1
+open   "~ ~ ~ ~ ~ ~ oh ~ . ~ ~ ~ ~ ~ ~ ~ oh?"            gain 0.4 dec 0.6 cut 1
+// La cloche : 5 coups euclidiens sur 16, un cran plus aigu une mesure sur deux.
+cow    "cb(5,16)"                                        gain 0.2 speed <1.1 1.25> pan 0.45
+// Descente de toms à la quatrième mesure, pour relancer.
+toms   "<~ ~ ~ [~ ~ ~ ~ ~ ~ ~ ~ . ht ht mt mt lt lt lt*2 ~]>" gain 0.5 pan sin -0.5 0.5 1
+
+// Basse carrée, sèche, qui saute d'une octave ; la quatrième mesure descend : fa, mi bémol, ré.
+bass   square "<[g1 ~ g1 g2 ~ g1 ~ bb1 . ~ g1 ~ g2 ~ f1 f2 ~]!3 [g1 ~ g1 g2 ~ g1 ~ bb1 . ~ f1 ~ f2 ~ eb1 eb2 d2]>"
+       lpf 1100 res 0.3 env 0.45 dec 0.1 sus 0.3 legato 0.5 duck kick 0.4 gain 0.7
+// Accords hachés : deux coups par mesure, tous deux sur un contretemps, et un phaser qui tourne.
+let accord = "<g3'min7 g3'min7 eb3'maj7 f3'sus4>"
+stabs  saw "~ $accord ~ ~ ~ ~ ~ $accord"
+       lpf 2600 dec 0.12 sus 0 rel 0.08 legato 0.4 phaser 0.5 gain 0.3 pan -0.3
+// Mélodie en degrés de la gamme, sur deux mesures, notes très courtes.
+lead   square "[0 ~ ~ 3 ~ 2 ~ 0 . ~ ~ 4 ~ [6 4] ~ 2 ~ . 0 ~ ~ 3 ~ 2 ~ 4 . ~ 7 ~ 6 ~ 4 ~ ~]/2"
+       scale minor root g4 lpf 3500 dec 0.1 sus 0.4 rel 0.05 legato 0.35 delay 0.2 gain 0.25 pan 0.2
+// Arpège tiré au hasard dans l'accord, en doubles-croches, des notes en moins une mesure sur quatre.
+arp    saw "$accord*4" arp random every 4 degrade 0.4
+       lpf sin 900 4000 8 res 0.4 dec 0.08 sus 0 rel 0.05 legato 0.4 gain 0.22 pan sin 0.5 -0.5 4
+// Zaps : FM très aiguë et très courte, 5 pas contre 8, l'index (le timbre) change à chaque note.
+zap    fm "{g5 ~ ~ d5 ~}%8" degrade 0.2                  ratio 7 index rand 2 9 dec 0.05 sus 0 rel 0.04
+       delay 0.3 gain 0.25 pan sin -0.7 0.7 3
+// Cordes de synthé, minces et hautes : le seul son tenu, pour le break.
+cordes saw "<[g4,d5] [g4,d5] [g4,eb5] [f4,c5]>"          att 0.3 sus 0.8 rel 0.6 legato 1
+       hpf 700 lpf 4000 chorus 0.6 verb 0.25 gain 0.14
+
+scene intro  kick hats cow bass
+scene groove kick snare hats open cow bass stabs zap
+scene drop   kick snare clap hats open cow toms bass stabs lead arp zap
+scene break  clap cow toms cordes arp zap lead

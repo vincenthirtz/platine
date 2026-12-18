@@ -1,0 +1,43 @@
+// Footwork, 160 bpm en do dièse mineur : kicks en rafales, triolets contre doubles-croches, accord haché.
+// En live : « scene intro », « scene battle », « scene drop », « scene break ».
+bpm 160
+quant 4
+delaytime 0.5
+delayfb 0.35
+master 0.9
+
+// Le kick compte 3-3-4-3-3 en doubles-croches, puis part en rafales de triolets (écrites en croches).
+// « cut 5 » : chaque coup coupe le précédent, pour que les rafales restent nettes.
+let base   = "bd ~ ~ bd ~ ~ bd ~ ~ ~ bd ~ ~ bd ~ ~"
+let rafale = "[bd ~] [~ bd] ~ [bd ~] [bd bd bd] [bd bd bd] bd [bd bd]"
+let casse  = "[bd bd bd] ~ [bd bd bd] ~ bd [~ bd] [~ bd] [bd ~]"
+kick   "<$base $rafale $base [$rafale | $casse]>"       gain 0.8 dec 0.7 cut 5
+// 808 accordée avec « speed » : do dièse, do dièse, la, si (1 = sol).
+boom   "808 ~ ~ ~ ~ ~ 808 ~ ~ ~ ~ ~ ~ <~ 808> ~ ~"       speed <1.414 1.414 1.122 1.26> dec 1.1 cut 3 gain 0.65
+clap   "~ cp ~ <cp [cp cp cp] cp [~ cp*2]>"             gain 0.55 verb 0.2
+// Douze coups par mesure : des triolets, pendant que le kick compte en doubles-croches (3 contre 4).
+rims   "rim*12?0.45"                                    gain rand 0.15 0.38 pan -0.3 hpf 800
+hats   "hh(11,16)"                                      gain rand 0.15 0.38 pan 0.3 cut 1
+open   "[~ oh]*2" every 3 degrade 0.5                   gain 0.3 dec 0.6 cut 1
+// Toms : 5 pas qui tournent sur la grille de triolets.
+toms   "{lt ~ mt ht ~}%12"                              gain 0.22 speed <1 1.2> pan sin -0.6 0.6 2 verb 0.15
+roll   "<~ [~ ~ ~ sn*3] ~ [~ ~ sn*6 sn*3]>"             gain saw 0.05 0.45 1 hpf 300 verb 0.15
+
+// L'accord de démo (do mineur 7) haché en 8 tranches et rejoué en rafales, comme une voix découpée ;
+// « speed » le réaccorde : do dièse mineur 7, puis sol dièse mineur 7 sur le si.
+vox    "0*3 ~ 0*2 ~ 1 ~ [0 0 0] 2" sample stab slice 8 cut 4 speed <1.059 1.059 1.059 0.794>
+       every 4 fast 2 hpf 300 delay 0.3 verb 0.2 gain 0.6 pan sin 0.4 -0.4 4
+// Piano électrique FM : trois coups d'accord syncopés, l'accord change à chaque mesure.
+let acc = "<c#4'min9 c#4'min9 a3'maj7 b3'six>"
+keys   fm "~ ~ $acc ~ ~ $acc ~ ~ ~ $acc ~ ~ ~ ~ ~ ~"     ratio 1 index 1.5 dec 0.3 sus 0.2 rel 0.3
+       legato 0.8 chorus 0.5 verb 0.3 gain 0.3 duck kick 0.4
+// Arpège en triolets : trois accords de quatre notes par mesure, soit 12 notes.
+arp    pluck "<c#4'min7 c#4'min7 a3'maj7 b3'six>*3" arp up degrade 0.3
+       delay 0.4 verb 0.3 gain 0.36 pan sin -0.5 0.5 6
+pad    supersaw "<c#3'min9 c#3'min9 a2'maj7 b2'six>"    att 1 sus 0.8 rel 2 detune 0.3
+       lpf sin 600 2400 16 chorus 0.5 verb 0.5 gain 0.2 duck kick 0.5
+
+scene intro  pad arp rims vox
+scene battle kick boom clap rims hats toms vox
+scene drop   kick boom clap rims hats open toms roll vox keys arp
+scene break  pad keys arp roll

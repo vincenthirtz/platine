@@ -11,11 +11,13 @@ pub struct DiagView {
     pub sr: u32,
     /// Taille du tampon de sortie (échantillons par canal).
     pub block: u32,
+    /// Latence de sortie mesurée par la carte son, en ms (None : elle ne la donne pas).
+    pub latency_ms: Option<f32>,
     /// Charge audio : dernier bloc, crête récente qui retombe d'elle-même (1.0 = tout le temps du bloc).
     pub cpu: (f32, f32),
     pub voices: u32,
     /// Incidents cumulés depuis le lancement, dans l'ordre de `engine::Diag::ALL`.
-    pub counts: [u32; 8],
+    pub counts: [u32; crate::engine::DIAGS],
     pub link: Option<usize>,
     pub external: bool,
     pub running: bool,
@@ -27,8 +29,16 @@ impl DiagView {
         if self.sr == 0 { 0.0 } else { self.block as f32 * 1000.0 / self.sr as f32 }
     }
 
+    /// La latence de sortie en clair : mesurée par la carte son, sinon estimée à un tampon.
+    pub fn latency_text(&self) -> String {
+        match self.latency_ms {
+            Some(ms) => format!("{ms:.1} ms (mesurée par la carte son)"),
+            None => format!("≈ {:.1} ms (estimée : un tampon)", self.buffer_ms()),
+        }
+    }
+
     /// Un conseil d'après les incidents survenus depuis `base` (une lecture précédente).
-    pub fn advice(&self, base: &[u32; 8]) -> Option<&'static str> {
+    pub fn advice(&self, base: &[u32; crate::engine::DIAGS]) -> Option<&'static str> {
         use crate::engine::Diag as D;
         let new = |d: D| self.counts[d as usize].saturating_sub(base[d as usize]);
         if new(D::Overload) > 0 {
@@ -53,6 +63,7 @@ impl Control {
             input_deck: self.input_deck,
             sr: shared.sr.load(Ordering::Relaxed),
             block: shared.block.load(Ordering::Relaxed),
+            latency_ms: shared.measured_latency().map(|s| (s * 1000.0) as f32),
             cpu: shared.cpu_diag(),
             voices: shared.voices.load(Ordering::Relaxed),
             counts: shared.diag_counts(),
@@ -66,11 +77,12 @@ impl Control {
     pub fn diag_say(&self, shared: &Shared) {
         let v = self.diag_view(shared);
         say(format!(
-            "  sortie « {} » · {} Hz · tampon {} échantillons ({:.1} ms) · casque {}",
+            "  sortie « {} » · {} Hz · tampon {} échantillons ({:.1} ms) · latence {} · casque {}",
             if v.out.is_empty() { "?" } else { &v.out },
             v.sr,
             v.block,
             v.buffer_ms(),
+            v.latency_text(),
             v.cue.as_deref().unwrap_or("aucun")
         ));
         let lim = shared.take_limiter_db();
@@ -91,7 +103,7 @@ impl Control {
             say("  aucun incident audio depuis le lancement ✓");
         } else {
             say(format!("  incidents depuis le lancement — {}", incidents.join(" · ")));
-            if let Some(a) = v.advice(&[0; 8]) {
+            if let Some(a) = v.advice(&[0; crate::engine::DIAGS]) {
                 say(format!("  → {a}"));
             }
         }

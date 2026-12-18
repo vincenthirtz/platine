@@ -1,0 +1,49 @@
+// Eurodance, 134 bpm en si mineur : basse sur le contretemps, riff d'accords syncopé, arpège, et une montée avant le drop.
+// En live : « scene intro », « scene montee », « scene drop », « scene break » (« scene all » : tout).
+bpm 134
+quant 4
+delaytime 0.75
+delayfb 0.45
+master 0.88
+
+// La grille (si mineur, sol, la, fa dièse mineur), écrite une fois pour le riff et le piano.
+let acc = "<b3'min g3'maj a3'maj f#3'min>"
+
+kick   "bd*4"                                         gain 1.05
+// Le clap se dédouble à la fin de chaque phrase de quatre mesures.
+clap   "~ cp ~ <cp cp cp [cp cp]>"                    gain 0.5 verb 0.3
+open   "[~ oh]*4"                                     gain 0.28 hpf 4000 cut 1
+shak   "sh*16"                                        gain rand 0.06 0.22 pan sin -0.4 0.4 2
+// Cymbale d'entrée de phrase : une mesure sur quatre.
+crash  "<cy ~ ~ ~>"                                   gain 0.3 dec 1.5 verb 0.4
+
+// Basse à contretemps : rien sur le temps (le kick y est), la note grave puis son octave juste après.
+bass   saw "<[~ ~ b1 b2]*4 [~ ~ g1 g2]*4 [~ ~ a1 a2]*4 [~ ~ f#1 f#2]*4>"
+       lpf 900 res 0.3 env 0.4 dec 0.12 sus 0.3 legato 0.6 duck kick 0.6 gain 0.95
+
+// Le riff : les accords plaqués sur un rythme 3 + 3 + 3 + 3 + 2 + 2 (en doubles-croches), la signature du genre.
+riff   supersaw "$acc ~ ~ $acc ~ ~ $acc ~ . ~ $acc ~ ~ $acc ~ $acc ~"
+       detune 0.35 legato 0.8 att 0.005 dec 0.15 sus 0.6 rel 0.1 lpf 5000
+       chorus 0.3 verb 0.25 delay 0.15 duck kick 0.5 gain 0.34
+// Arpège en doubles-croches sur des accords de quatre notes, filtre qui respire ; une mesure sur huit à l'envers.
+arp    square "<b4'min7 g4'maj7 a4'six f#4'min7>!4" arp up every 8 rev
+       lpf sin 800 4000 8 res 0.3 legato 0.5 dec 0.1 sus 0.3 delay 0.4 verb 0.3 gain 0.12 pan sin -0.6 0.6 4
+// La mélodie du refrain : quatre mesures, une par accord.
+lead   saw "<[4 ~ 4 2 ~ 4 ~ 5] [~ 4 ~ 2 ~ 0 ~ ~] [3 ~ 3 1 ~ 3 ~ 4] [~ 4 ~ 1 ~ 1 ~ ~]>" scale minor root b4
+       lpf 4500 legato 0.9 att 0.01 sus 0.7 rel 0.2 chorus 0.4 delay 0.4 verb 0.35 duck kick 0.3 gain 0.34
+// Piano sur les contretemps, avec un rebond à la fin de la mesure.
+piano  pluck "~ $acc ~ $acc ~ $acc ~ [$acc $acc]" oct 1 lpf 5000 verb 0.3 gain 0.32 pan 0.2
+pad    supersaw "<b2'min9 g2'maj7 a2'add9 f#2'min7>"  att 1.5 sus 0.9 rel 2.5
+       lpf sin 900 3000 16 chorus 0.5 verb 0.6 gain 0.15 duck kick 0.5
+// Montée : la caisse claire se resserre sur 4 mesures…
+roll   "<sn*4 sn*8 sn*16 [sn*16 sn*32]>"              gain <0.2 0.26 0.33 0.42> hpf 400 verb 0.25
+// … pendant qu'une gamme grimpe, chaque mesure partant plus haut que la précédente.
+rise   saw "<[0..7]*2 [2..9]*2 [4..11]*2 [7..14]*2>" scale minor root b3
+       lpf saw 600 8000 4 hpf 300 legato 0.6 delay 0.3 verb 0.4 gain 0.15
+// Coup d'orchestre (le stab de démo, accordé en si mineur) sur le premier temps, une mesure sur quatre.
+hit    "<stab ~ ~ ~>"                                 speed 0.944 verb 0.4 delay 0.3 gain 0.4
+
+scene intro  kick open shak bass arp
+scene montee roll rise riff arp pad
+scene drop   kick clap open shak crash bass riff arp lead hit
+scene break  crash piano lead pad

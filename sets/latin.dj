@@ -1,0 +1,56 @@
+// House latine, 124 bpm : clave 2-3, congas, montuno de piano, basse tumbao qui anticipe le temps.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
+bpm 124
+quant 4
+delaytime 0.5
+delayfb 0.35
+master 0.9
+
+kick    "bd*4"                                   gain 0.95
+clap    "~ cp ~ cp"                              gain 0.4 verb 0.3
+hats    "[~ oh]*4"                               gain 0.22 dec 0.5 hpf 1500 pan 0.2
+// Clave « son 2-3 » : deux coups puis trois. Tous les autres instruments s'alignent dessus.
+clave   "~ ~ cl ~ cl ~ ~ ~ cl ~ ~ cl ~ ~ cl ~"   gain 0.32 pan -0.35 verb 0.15
+// Congas, le « tumbao » : un coup claqué aigu, puis deux coups graves qui amènent le temps suivant ; la 2e mesure répond.
+congas  "<[~ mt ht ~ ~ mt lt lt]*2 [~ mt ht ~ ~ mt lt lt . ~ mt ht ~ lt lt ~ lt]>"
+        gain rand 0.22 0.4 pan sin -0.4 0.4 4 verb 0.15
+// Güiro : un coup, puis deux serrés. La longueur de chaque raclement est tirée au hasard (dec).
+guiro   "[sh ~ sh sh]*4"                         gain rand 0.14 0.26 dec rand 0.8 1.8 pan 0.45 hpf 800
+// Cloche : 7 coups sur 16, le motif tourne d'une mesure à l'autre.
+bell    "<cb(7,16) cb(7,16,2)>"                  gain 0.14 speed 0.9 pan 0.3
+// Timbales : un roulement toutes les 4 mesures, sinon un simple coup de cercle.
+timbal  "<[~ ~ ~ rim] [~ ~ ~ rim] [~ ~ ~ rim] [~ ~ [ht ht] [ht mt] . mt [mt lt] lt ~]>"
+        gain 0.35 speed 1.3 dec 0.8 verb 0.25 pan -0.2
+
+// Basse tumbao : elle saute le premier temps et tombe en avance sur l'accord suivant.
+let t1 = "~ ~ ~ g2 ~ ~ f2 _"
+let t2 = "~ ~ ~ c3 ~ ~ bb1 _"
+let t3 = "~ ~ ~ f2 ~ ~ g2 _"
+let t4 = "~ ~ ~ d2 ~ g1 c2 _"
+bass    sine "<$t1 $t2 $t3 $t4>"
+        legato 0.85 att 0.008 rel 0.12 dist 0.2 lpf 700 duck kick 0.6 gain 0.9
+// Montuno : une octave et un accord de deux notes en alternance, syncopés contre la clave. Un synthé pincé imite le piano.
+let m1 = "[c4,c5] ~ [eb4,g4] ~ [c4,c5] [eb4,g4] ~ [c4,c5] . ~ [eb4,g4] ~ [c4,c5] ~ [eb4,g4] [c4,c5] ~"
+let m2 = "[c4,c5] ~ [f4,ab4] ~ [c4,c5] [f4,ab4] ~ [c4,c5] . ~ [f4,ab4] ~ [c4,c5] ~ [f4,ab4] [c4,c5] ~"
+let m3 = "[d4,d5] ~ [f4,bb4] ~ [d4,d5] [f4,bb4] ~ [d4,d5] . ~ [f4,bb4] ~ [d4,d5] ~ [f4,bb4] [d4,d5] ~"
+let m4 = "[d4,d5] ~ [f4,b4] ~ [d4,d5] [f4,b4] ~ [d4,d5] . ~ [f4,b4] ~ [d4,d5] ~ [g4,b4] [d4,d5] ~"
+montuno pluck "<$m1 $m2 $m3 $m4>"
+        lpf 3800 chorus 0.25 verb 0.25 delay 0.1 gain 0.65 pan -0.1 duck kick 0.3
+// Cuivres : des coups secs à l'unisson avec les trois derniers coups de la clave, absents une mesure sur trois.
+let h1 = "~ . c4'min7 ~ ~ c4'min7 ~ ~ ~ ~"
+let h2 = "~ . f3'min'2 ~ ~ f3'min'2 ~ ~ f3'min'2 ~"
+let h3 = "~ . bb3'maj'1 ~ ~ bb3'maj'1 ~ ~ ~ ~"
+let h4 = "~ . g3'7'1 ~ ~ g3'7'1 ~ ~ g3'7'1 ~"
+brass   saw "<$h1 $h2 $h3 $h4>" every 3 mute
+        att 0.015 dec 0.15 sus 0.5 rel 0.1 legato 0.9 lpf 2800 env 0.4 res 0.15 chorus 0.4 verb 0.25 gain 0.2 pan 0.3
+// Nappe de cordes : do mineur, fa mineur, si bémol septième, sol septième. Elle pompe avec la grosse caisse.
+pad     supersaw "<c3'min9 f3'min7 bb2'7 g2'7>"
+        att 0.5 sus 0.9 rel 1.2 detune 0.35 lpf sin 700 2400 16 chorus 0.5 verb 0.45 gain 0.11 duck kick 0.6
+// Flûte : une phrase en do mineur, trouée par le hasard et renversée une mesure sur quatre.
+flute   tri "~ 4 [5 4] 2 ~ 4 ~ 7 . ~ ~ 6 4 ~ 2 1 ~" scale minor root c5 degrade 0.3 every 4 rev
+        att 0.03 sus 0.8 rel 0.15 legato 0.9 lpf 4000 delay 0.35 verb 0.35 gain 0.2 pan sin 0.4 -0.4 8
+
+scene intro  clave congas guiro montuno pad
+scene groove kick hats clave congas guiro bell bass montuno
+scene drop   kick clap hats clave congas guiro bell timbal bass montuno brass pad flute
+scene break  clave guiro timbal montuno pad flute

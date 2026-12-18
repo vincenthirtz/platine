@@ -1,0 +1,45 @@
+// Dubstep, 140 bpm en fa dièse mineur, joué en demi-tempo : caisse claire sur le 3e temps, basse qui « wobble ».
+// En live : « scene intro », « scene tension », « scene drop », « scene break ».
+bpm 140
+quant 4
+delaytime 0.75
+delayfb 0.55
+master 0.9
+
+kick   "bd ~ ~ ~ ~ ~ ~ <~ bd> ~ ~ ~ ~ ~ <~ ~ ~ bd> ~ ~"  gain 1.0
+// Demi-tempo : une seule caisse claire par mesure, sur le 3e temps, longue et réverbérée.
+snare  "~ ~ [sn,cp] ~"                                 gain 0.7 dec 1.4 verb 0.35
+// Charleys clairsemés : croches, un triolet, et une fin de mesure qui change.
+hats   "hh*2 [hh hh hh] hh*2 <hh*2 hh*4 hh*2 [hh hh hh]>" degrade 0.2
+       gain rand 0.2 0.45 pan 0.3 cut 1
+// Polymétrie : 7 pas contre 8, le rimshot ne retombe jamais au même endroit, et l'écho le prolonge.
+rim    "{~ rim ~ ~ rim ~ ~}%8"                         gain 0.36 pan -0.4 delay 0.5 verb 0.3
+crash  "<cy ~ ~ ~ ~ ~ ~ ~>"                            gain 0.3 dec 2 verb 0.5
+
+// Le « wobble » : un LFO est lu à chaque note. La note est donc rejouée 4, 8 ou 6 fois par mesure,
+// et le filtre s'ouvre et se referme par paliers ; sa période de 0,75 mesure le décale contre la mesure.
+wob    saw "<f#1*4 f#1*8 f#1*6 [d1*4 e1*3]>"           lpf sin 140 2200 0.75 res 0.55 env 0.3
+       att 0.02 dec 0.18 sus 0.8 rel 0.05 dist 0.45 phaser 0.3 duck kick 0.5 gain 0.45
+sub    sine "<f#1 f#1 f#1 [d1 e1]>"                    att 0.02 rel 0.1 duck kick 0.4 gain 0.75
+// Réponse FM une mesure sur deux : l'index tiré au hasard à chaque note change le timbre, comme une voix.
+growl  fm "<~ [~ ~ ~ f#2*2] ~ [f#2*3 ~ a2*2 ~ c#3 ~ b2*4 ~]>" ratio 1 index rand 2 9
+       lpf 3200 dec 0.1 sus 0.5 rel 0.05 dist 0.4 crush 8 gain 0.3 pan rand -0.3 0.3
+
+// Accord « dub » à contretemps, une mesure sur deux, noyé dans un long écho.
+chord  saw "<[~ [~ f#3'min9] ~ ~] ~ [~ [~ d3'maj7] ~ ~] ~>" lpf 1400 env 0.4 dec 0.2 sus 0 rel 0.3
+       chorus 0.4 delay 0.7 verb 0.5 gain 0.38 pan sin -0.5 0.5 8
+pad    supersaw "<f#3'min9 d3'maj7 b2'min7 e3'sus2>" slow 2 att 1.5 sus 0.8 rel 3 detune 0.3
+       lpf sin 400 1600 16 chorus 0.4 verb 0.6 gain 0.2
+// Sifflement en sinus, une mesure sur deux : des notes longues (« @3 » = un pas trois fois plus long).
+lead   sine "<[c#5@3 b4@3 a4@2] ~ [f#5@3 e5@2 c#5@3] ~>" att 0.04 rel 0.4 delay 0.5 verb 0.5
+       gain 0.26 pan sin 0.5 -0.5 8
+// L'accord de démo joué à l'envers (vitesse négative), accordé en fa dièse : il enfle à la fin
+// de la 4e mesure et s'arrête net sur le premier temps suivant.
+swell  "<~ ~ ~ stab>" speed -0.707                     hpf 200 verb 0.4 gain 0.9
+// Roulement qui double à chaque mesure, puis un silence avant le drop.
+roule  "<sn*4 sn*8 sn*16 [sn*4 sn*8 ~ ~]>"             gain saw 0.05 0.45 4 hpf 400 verb 0.25
+
+scene intro   pad lead rim chord
+scene tension kick hats rim sub pad chord swell roule
+scene drop    kick snare hats rim crash wob sub growl chord swell
+scene break   snare pad lead chord swell

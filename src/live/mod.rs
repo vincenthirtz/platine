@@ -1981,12 +1981,38 @@ impl Control {
     /// Charge un fichier, sauf sur un deck dont le morceau joue (`force` pour passer outre) :
     /// en soirée, une fausse manip ne coupe pas la musique.
     pub fn load_checked(&mut self, deck: usize, path: &Path, shared: &Shared, force: bool) -> Result<(), String> {
+        self.loadable(deck, shared, force)?;
+        self.load(deck, path)
+    }
+
+    /// Refuse de remplacer un morceau qui joue (sauf `load!`).
+    fn loadable(&self, deck: usize, shared: &Shared, force: bool) -> Result<(), String> {
         let v = shared.deck(deck);
         if !force && v.player && (v.playing || v.waiting) {
             let dl = deck_letter(deck).to_ascii_lowercase();
             return Err(format!("{} joue : `pause {dl}` d'abord (ou `load! {dl} …` pour forcer)", deck_letter(deck)));
         }
-        self.load(deck, path)
+        Ok(())
+    }
+
+    /// `load b jungle` : un set tout fait posé sur un deck. Son fichier est écrit dans le dossier
+    /// des sets, avec les samples de démo, ou repris tel quel s'il y est déjà (rien n'est écrasé) ;
+    /// si ce fichier joue sur un autre deck, une copie neuve (`jungle 2.dj`) est faite à côté.
+    pub fn load_style(&mut self, deck: usize, name: &str, shared: &Shared, force: bool) -> Result<PathBuf, String> {
+        let style = crate::catalogue::find(name)
+            .ok_or_else(|| format!("set tout fait inconnu « {name} »{} — `sets` les liste", crate::lang::did_you_mean(name, crate::catalogue::names().into_iter())))?;
+        self.loadable(deck, shared, force)?;
+        let dir = self.sets_dir();
+        let held: Vec<PathBuf> = (0..DECKS).filter(|k| *k != deck).filter_map(|k| self.decks[k].as_ref().map(|f| f.path.clone())).collect();
+        let (file, created) = crate::catalogue::install(&dir, style, |p| std::fs::canonicalize(p).is_ok_and(|c| held.contains(&c)))?;
+        self.load(deck, &file)?;
+        let short = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        if created {
+            say(format!("  ＋ {} : {short} créé dans {} — {}", deck_letter(deck), crate::catalogue::shown(&dir), style.blurb()));
+        } else {
+            say(format!("  ✓ {} : {short} était déjà dans {} : repris tel quel (tes retouches sont gardées)", deck_letter(deck), crate::catalogue::shown(&dir)));
+        }
+        Ok(file)
     }
 
     /// Deck où charger le prochain morceau : A ou B vide, sinon A ou B arrêté, sinon C ou D.

@@ -1,0 +1,56 @@
+// IDM, 116 bpm en mi bémol lydien : des rythmes qui se décalent, des polymétries empilées, des mélodies de verre.
+// En live : « scene intro », « scene rouages », « scene drop », « scene break » (« scene all » : tout).
+bpm 116
+quant 4
+delaytime 0.375    // écho court (une double-croche pointée) : il brouille les rythmes sans les noyer
+delayfb 0.55
+master 0.9
+
+// Les quatre accords du morceau, écrits une fois : la nappe et la harpe les réutilisent.
+let accords = "<eb3'maj9 d3'min7 c3'min9 f3'7'1>"
+// Les notes de basse qui vont avec : la fondamentale, puis une note de passage.
+let fond    = "<eb2 d2 c2 f1>"
+let passe   = "<bb1 a1 g1 c2>"
+// Un timbre de cloche FM, sous forme de preset.
+preset verre = ratio 3.5 index 1.8 dec 0.3 sus 0 rel 0.5
+
+// Trois kicks possibles, un tiré au hasard à chaque mesure : 3 coups sur 8, 5 sur 16 décalés, ou écrit à la main.
+kick   "[bd(3,8) | bd(5,16,2) | bd ~ ~ bd ~ ~ ~ ~ ~ ~ bd ~ ~ bd ~ ~]"   gain 1.0 lpf 3000
+// La caisse claire hésite : deux coups changent de place une mesure sur deux, et la fin bégaie parfois.
+snare  "~ ~ ~ ~ sn ~ ~ <~ sn> . ~ ~ <sn ~> ~ sn ~ ~ sn*4?0.6"            gain 0.55 verb 0.2 crush 10
+// Charleys en 5 contre 16, volume tiré au hasard à chaque coup.
+hats   "{hh hh ~ hh ~}%16"                     gain rand 0.12 0.4 hpf 5000 pan sin -0.5 0.5 3 cut 1
+// Rafales : chaque case choisit entre le silence et une salve plus ou moins serrée.
+burst  "~ [~ | hh*6 | hh*8] ~ [hh*12 | ~ | hh*3]" gain 0.22 speed 1.4 crush 8 pan sin 0.6 -0.6 5
+// Deux couches de clics, 11 pas et 7 pas, contre les 16 de la mesure : l'ensemble ne se répète qu'après 77 mesures.
+clics  "{rim ~ ~ cl ~ ~ rim ~ cl ~ ~, cb ~ ~ ~ ~ ~ ~}%16" gain 0.2 hpf 900 pan rand -0.7 0.7 delay 0.3
+// Toms euclidiens : trois motifs sur trois mesures, quatre accordages sur quatre. Le tout fait un cycle de 12.
+toms   "<lt(3,8) mt(5,16,3) ht(3,16,7)>"       speed <1 0.8 1.2 0.9> gain 0.35 verb 0.3 pan sin -0.4 0.4 7
+// Le break de démo en morceaux : trois découpes qui tournent, une mesure sur quatre à l'envers, le tout réduit en bits.
+cuts   "<[0 3 2 [1 1] . 6 ~ 4 7] [7 6 5 4 . 0 [2 2 2] ~ 3] [0 0 [0 0] 0 . 5 ~ [6 6] 1]>" every 4 rev
+       sample brk slice 8 fit 1 cut 2 crush 6 hpf 500 pan -0.3 gain 0.4
+
+// Sub : la fondamentale tenue trois pas (« _ »), puis la note de passage. Il suit les accords.
+sub    sine "$fond _ _ ~ ~ ~ $passe ~ . ~ ~ $fond _ ~ ~ [~ $passe] ~"
+       dist 0.15 legato 0.9 rel 0.1 duck kick 0.5 gain 0.7
+
+// Mélodie de verre : 11 pas de la gamme lydienne joués 8 par mesure. Elle glisse et ne retombe qu'après 11 mesures.
+verre  fm "{0 ~ 4 6 ~ 3 7 ~ 2 ~ 9}%8" scale lydian root eb4 preset verre degrade 0.2
+       delay 0.45 verb 0.4 gain 0.3 pan sin -0.5 0.5 6
+// Harpe : chaque accord égrené dans le désordre, deux fois par mesure, une octave au-dessus.
+harpe  pluck "$accords!2" arp random oct 1 degrade 0.15
+       delay 0.4 verb 0.4 gain 0.2 pan 0.4
+// Boîte à musique 8 bits : cinq notes qui montent, en 5 contre 16. Une mesure sur trois à l'envers, la moitié des notes retirées.
+bits   square "{0..4}%16" scale lydian root eb5 degrade 0.5 every 3 rev
+       crush 5 coarse 2 dec 0.06 sus 0 rel 0.05 legato 0.3 gain 0.1 pan sin 0.7 -0.7 2
+// Contre-chant lent : une seule phrase étalée sur 4 mesures (« /4 »), tenue, presque sans attaque.
+chant  tri "[4 _ 6 _ 7 _ _ 4 . 3 _ _ 2 _ _ 0 _]/4" scale lydian root eb4
+       att 0.3 rel 1 legato 1 chorus 0.4 phaser 0.3 verb 0.6 delay 0.3 gain 0.26
+// Nappe : le filtre met 16 mesures à s'ouvrir et se refermer, le phaser la fait tourner.
+nappe  supersaw $accords                       detune 0.3 att 1.5 sus 0.8 rel 2.5
+       lpf sin 500 2400 16 phaser 0.4 verb 0.6 gain 0.17 duck kick 0.4
+
+scene intro   clics verre chant nappe
+scene rouages kick hats burst clics toms sub verre bits
+scene drop    kick snare hats burst clics toms cuts sub verre harpe bits nappe
+scene break   burst harpe chant nappe sub

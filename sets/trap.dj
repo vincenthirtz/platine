@@ -1,0 +1,42 @@
+// Trap sombre, 148 bpm en si bémol mineur harmonique, en demi-tempo : 808 qui chante, charleys en roulements, cloches.
+// En live : « scene intro », « scene couplet », « scene drop », « scene pont ».
+bpm 148
+quant 4
+delaytime 0.75
+delayfb 0.35
+master 0.9
+
+// 808 faite au synthé : un sinus saturé à longue queue, pour écrire la ligne en notes
+// (elle suit les accords, saute d'octave une mesure sur deux, et sa fin de phrase change).
+sub   sine "<bb1 bb1 gb1 f1> _ _ _ ~ ~ ~ <bb1 bb1 gb1 f1> _ _ <bb2 ~> ~ <gb1 f1 db2 [f1 a1]> _ _ _"
+      att 0.003 dec 1.2 sus 0.6 rel 0.25 dist 0.5 lpf 900 cut 2 gain 0.65
+kick  "bd ~ ~ ~ ~ ~ ~ bd ~ ~ ~ ~ <~ bd> ~ ~ ~"            gain 0.85 lpf 3500
+// Demi-tempo : la caisse claire ne tombe que sur le 3e temps.
+snare "~ ~ [sn,cp] ~"                                   gain 0.65 verb 0.25
+// Charleys en croches ; un triolet une mesure sur deux, et une fin de mesure tirée au hasard.
+hats  "hh hh <hh [hh hh hh]> hh hh <hh*2 hh> hh [hh | hh*3 | hh*4]" gain rand 0.2 0.42 pan 0.25 cut 1
+// Roulement de fin de phrase : « speed » en dent de scie fait monter la hauteur à chaque temps.
+roll  "<~ [~ ~ ~ hh*6] ~ [~ ~ hh*8 hh*12]>"             speed saw 0.7 1.8 0.25 gain 0.5 pan -0.2 cut 1
+open  "~ ~ ~ ~ ~ ~ oh ~" every 2 rev                    gain 0.35 dec 0.7 cut 1
+rim   "~ rim ~ ~ rim ~ ~ rim ~ ~ rim ~ ~ ~ <rim rim*2> ~" gain 0.3 pan -0.4 delay 0.2
+crash "<cy ~ ~ ~>"                                      gain 0.25 dec 1.5 verb 0.4
+// Triolets de caisse claire pour relancer, toutes les 8 mesures.
+fill  "<~ ~ ~ ~ ~ ~ ~ [~ ~ ~ [sn sn sn]*2]>"            gain saw 0.2 0.6 1 hpf 300 verb 0.2
+
+// Cloches FM : la sensible (la bécarre, degré 6) donne la couleur harmonique.
+bells fm "<[4 ~ 5 4 ~ 2 ~ 0] [4 ~ 5 4 ~ 6 7 ~] [4 ~ 5 4 ~ 2 ~ 0] [~ 6 ~ 5 ~ 4 2 ~]>"
+      scale harmonic root bb4 ratio 4 index 2 dec 0.5 sus 0 rel 0.6
+      delay 0.3 verb 0.4 gain 0.26 pan sin -0.4 0.4 8
+pad   supersaw "<bb2'min9 bb2'min9 gb2'maj7 f2'7>"      att 0.8 sus 0.8 rel 1.5 detune 0.3
+      lpf sin 500 1500 16 chorus 0.5 verb 0.5 gain 0.22
+// Cuivres : un coup d'accord sec en tête de mesure, et une levée en fin de phrase.
+brass saw "<[bb2,f3,bb3] ~ [gb2,db3,gb3] [~ ~ ~ [f2,c3,f3]]>" lpf 1800 env 0.5 dec 0.25 sus 0.3 rel 0.2
+      legato 0.3 dist 0.2 chorus 0.3 verb 0.3 gain 0.3
+// Flûte (triangle) : elle répond aux cloches une mesure sur deux.
+flute tri "<~ [7 _ 6 5 4 _ _ _] ~ [4 _ 6 5 _ 4 _ _]>" scale harmonic root bb4
+      att 0.04 rel 0.3 lpf 3000 delay 0.4 verb 0.4 gain 0.28 pan 0.3
+
+scene intro   pad bells rim
+scene couplet sub kick snare hats rim pad bells
+scene drop    sub kick snare hats roll open rim crash fill bells brass flute
+scene pont    pad flute brass roll fill

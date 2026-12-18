@@ -43,6 +43,7 @@ Commandes (le fichier reste la source de vérité : ce sont des « boutons » de
   mute kick hats b.kick    unmute kick | unmute all   (b. c. d. = pistes des decks B, C, D)
   fader bass 0.6           volume de live d'une piste (0..1)
   load b suite.dj          charge un set, un morceau (mp3, flac, wav…) ou « input » sur un deck | eject b
+  sets | load b jungle     les sets tout faits, par famille | en pose un sur un deck (fichier créé à côté des tiens, jamais écrasé)
   xf 0.5 | xf b 16         crossfader : position 0 (A) … 1 (B) | fondu vers B en 16 mesures
   scene drop | scene all   lance une scène du set à la prochaine mesure | toutes les pistes
   cue b | cue kick | cue off  pré-écoute au casque (avec --cue <sortie>)
@@ -1255,12 +1256,25 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
                 {
                     p = dir.join(&p);
                 }
-                if let Err(e) = c.load_checked(d, &p, shared, *verb == "load!") {
-                    say(format!("  ✗ {e}"));
+                // Ni fichier ni numéro : le nom d'un set tout fait (`load b jungle`).
+                let res = if !p.exists() && crate::catalogue::find(&file).is_some() {
+                    c.load_style(d, &file, shared, *verb == "load!").map(|_| ())
+                } else {
+                    c.load_checked(d, &p, shared, *verb == "load!")
+                };
+                if let Err(e) = res {
+                    let hint = if !p.exists() && p.extension().is_none() { " — `sets` liste les sets tout faits" } else { "" };
+                    say(format!("  ✗ {e}{hint}"));
                 }
             }
-            None => say("  usage : load a|b|c|d fichier.dj | morceau.mp3 | N (résultat de find) | input"),
+            None => say("  usage : load a|b|c|d fichier.dj | morceau.mp3 | jungle (set tout fait : `sets`) | N (résultat de find) | input"),
         },
+        ["sets" | "styles"] => {
+            say(format!("  sets tout faits — `load b NOM` en pose un sur un deck (écrit dans {}) :", crate::catalogue::shown(&c.sets_dir())));
+            for l in crate::catalogue::listing().lines() {
+                say(format!("  {l}"));
+            }
+        }
         ["scene"] => {
             let names = c.scene_names();
             if names.is_empty() {

@@ -58,8 +58,8 @@ pub fn run(
     let opts = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title("Platine")
-            .with_inner_size([1480.0, 940.0])
-            .with_min_inner_size([1180.0, 720.0]),
+            .with_inner_size(WIN_SIZE)
+            .with_min_inner_size(WIN_MIN),
         ..Default::default()
     };
     eframe::run_native(
@@ -493,7 +493,13 @@ enum Tab {
     Sampler,
     Fx,
     Timeline,
+    /// Les sets tout faits et les sets du dossier, à poser sur un deck.
+    Sets,
 }
+
+/// Un set tout fait qu'on glisse de l'onglet SETS vers un deck.
+#[derive(Clone, Copy)]
+struct StylePick(&'static str);
 
 /// La timeline ouverte : le script, son fichier, et le point qu'on déplace.
 struct TlView {
@@ -566,6 +572,7 @@ impl Tab {
             Tab::Sampler => "sampler",
             Tab::Fx => "effets",
             Tab::Timeline => "timeline",
+            Tab::Sets => "sets",
         }
     }
     fn from_key(s: &str) -> Tab {
@@ -578,6 +585,7 @@ impl Tab {
             "sampler" => Tab::Sampler,
             "effets" => Tab::Fx,
             "timeline" => Tab::Timeline,
+            "sets" => Tab::Sets,
             _ => Tab::Tracks,
         }
     }
@@ -646,10 +654,16 @@ struct Gui {
     help: bool,
     /// Fenêtre « Diagnostic audio », incidents au moment de la remise à zéro, charge affichée (dernière, crête qui retombe).
     diag_open: bool,
-    diag_base: [u32; 8],
+    /// La taille de la fenêtre retrouvée au lancement a été vérifiée (voir `window_too_small`).
+    size_checked: bool,
+    diag_base: [u32; crate::engine::DIAGS],
     cpu_show: (f32, f32),
     spot: Arc<Mutex<SpotPanel>>,
     spot_ok: (bool, Instant),
+    /// Les .dj du dossier des sets (« tes sets »), relus au plus toutes les 2 s tant qu'un
+    /// menu ou l'onglet SETS les montre.
+    my_sets: (PathBuf, Vec<PathBuf>, Option<Instant>),
+    sets_wanted: bool,
     client_id: String,
     music_edit: String,
     /// Sampler qui enregistre : (pad 0 … 7, fin prévue).
@@ -769,10 +783,13 @@ impl Gui {
             settings: false,
             help: false,
             diag_open: false,
-            diag_base: [0; 8],
+            size_checked: false,
+            diag_base: [0; crate::engine::DIAGS],
             cpu_show: (0.0, 0.0),
             spot: Arc::default(),
             spot_ok: (false, Instant::now() - Duration::from_secs(10)),
+            my_sets: (PathBuf::new(), Vec::new(), None),
+            sets_wanted: false,
             client_id: String::new(),
             music_edit: String::new(),
             sampling: None,
@@ -890,6 +907,11 @@ impl Gui {
         // Connexion Spotify : un fichier sur le disque, relu toutes les 2 s seulement.
         if self.spot_ok.1.elapsed() > Duration::from_secs(2) {
             self.spot_ok = (crate::spotify::connected(), Instant::now());
+        }
+        // Tes sets : un dossier à lire, seulement quand on les regarde.
+        if std::mem::take(&mut self.sets_wanted) && self.my_sets.2.is_none_or(|t| t.elapsed() > Duration::from_secs(2)) {
+            let dir = self.ctl.lock().unwrap().sets_dir();
+            self.my_sets = (dir.clone(), crate::catalogue::folder(&dir), Some(Instant::now()));
         }
         let shared = self.shared.clone();
         let c = self.ctl.lock().unwrap();
@@ -1165,9 +1187,30 @@ impl Gui {
     }
 }
 
+/// Taille de la fenêtre au premier lancement, et taille minimale (en points).
+const WIN_SIZE: [f32; 2] = [1480.0, 940.0];
+const WIN_MIN: [f32; 2] = [1180.0, 720.0];
+
+/// La taille retrouvée au lancement est-elle inutilisable ? Une fenêtre fermée pendant qu'elle
+/// était réduite est enregistrée en 0 × 0, et se rouvrirait grande comme un timbre.
+fn window_too_small(size: Vec2) -> bool {
+    size.x < WIN_MIN[0] - 1.0 || size.y < WIN_MIN[1] - 1.0
+}
+
 impl eframe::App for Gui {
     fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
         let ctx = ui.ctx().clone();
+        // Une seule fois, dès que la fenêtre est affichée : une taille enregistrée inutilisable
+        // est remplacée par celle du premier lancement.
+        if !self.size_checked {
+            let (rect, minimized) = ctx.input(|i| (i.viewport().inner_rect, i.viewport().minimized.unwrap_or(false)));
+            if let Some(r) = rect.filter(|_| !minimized) {
+                self.size_checked = true;
+                if window_too_small(r.size()) {
+                    ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(WIN_SIZE.into()));
+                }
+            }
+        }
         self.pump();
         let snap = self.snapshot();
         let mut acts = Acts::default();
@@ -1525,6 +1568,7 @@ impl Gui {
                     row(ui, "Entrée", v.input_deck.map_or("aucune".into(), |d| format!("sur le deck {}", deck_letter(d))));
                     row(ui, "Fréquence", format!("{} Hz", v.sr));
                     row(ui, "Tampon", format!("{} échantillons · {:.1} ms", v.block, v.buffer_ms()));
+                    row(ui, "Latence", v.latency_text());
                     row(
                         ui,
                         "Synchro",
@@ -1536,7 +1580,7 @@ impl Gui {
                     );
                     row(ui, "Transport", if v.running { "en marche".into() } else { "arrêté".into() });
                 });
-                ui.label(RichText::new("La latence totale ajoute celle du pilote de la carte son, que Platine ne peut pas mesurer.").small().color(DIM));
+                ui.label(RichText::new("La latence est celle que la carte son annonce (tampon en attente + délai du périphérique) ; ce qui vient après elle reste invisible.").small().color(DIM));
                 section(ui, "Charge");
                 let (last, peak) = self.cpu_show;
                 ui.horizontal(|ui| {
@@ -2265,7 +2309,10 @@ fn draw_zoom(p: &egui::Painter, r: Rect, t: &TrackSnap, w: &Wave, ds: &DeckSnap,
 
 /// Un morceau lâché depuis la bibliothèque sur cette zone : chargé sur le deck.
 fn drop_track(resp: &egui::Response, d: usize, acts: &mut Acts) {
-    if resp.dnd_hover_payload::<PathBuf>().is_some() {
+    if let Some(pick) = resp.dnd_release_payload::<StylePick>() {
+        acts.cmd(load_style_line(d, pick.0));
+    }
+    if resp.dnd_hover_payload::<PathBuf>().is_some() || resp.dnd_hover_payload::<StylePick>().is_some() {
         resp.ctx
             .layer_painter(egui::LayerId::new(egui::Order::Foreground, resp.id))
             .rect_stroke(
@@ -2283,6 +2330,63 @@ fn drop_track(resp: &egui::Response, d: usize, acts: &mut Acts) {
             }
         });
     }
+}
+
+/// La ligne de console qui pose un set tout fait sur un deck.
+fn load_style_line(d: usize, name: &str) -> String {
+    format!("load {} {name}", deck_letter(d).to_ascii_lowercase())
+}
+
+/// Charge un fichier (set du dossier, morceau) sur un deck.
+fn load_file(d: usize, path: PathBuf, acts: &mut Acts) {
+    acts.op(move |c, sh| {
+        if let Err(e) = c.load_checked(d, &path, sh, false) {
+            say(format!("  ✗ {e}"));
+        }
+    });
+}
+
+/// Une couleur par famille de sets tout faits.
+const SET_COLORS: [Color32; crate::catalogue::FAMILIES.len()] = [GOLD, DECK[0], VIOLET, ORANGE, GREEN, TEAL];
+
+/// Étiquette d'un set dans l'onglet SETS : elle se glisse sur un deck ; rend ses clics.
+fn set_chip<P: std::any::Any + Send + Sync>(ui: &mut Ui, id: egui::Id, payload: P, name: &str, bpm: Option<f32>, color: Color32) -> egui::Response {
+    let resp = ui
+        .dnd_drag_source(id, payload, |ui| {
+            egui::Frame::new()
+                .fill(Color32::from_rgb(24, 27, 36))
+                .stroke(Stroke::new(1.0, color.gamma_multiply(0.55)))
+                .corner_radius(CornerRadius::same(6))
+                .inner_margin(egui::Margin::symmetric(7, 1))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        ui.add(egui::Label::new(RichText::new(name).color(TEXT)).selectable(false));
+                        if let Some(b) = bpm {
+                            ui.add(egui::Label::new(RichText::new(format!("{b:.0}")).small().color(color)).selectable(false));
+                        }
+                    });
+                });
+        })
+        .response;
+    ui.interact(resp.rect, id.with("clic"), Sense::click())
+}
+
+/// Menu du clic droit d'un set : le deck où le poser.
+fn deck_choice(ui: &mut Ui) -> Option<usize> {
+    let mut pick = None;
+    for (d, color) in DECK.iter().enumerate().take(DECKS) {
+        if ui.button(RichText::new(format!("Poser sur le deck {}", deck_letter(d))).color(*color)).clicked() {
+            pick = Some(d);
+            ui.close();
+        }
+    }
+    pick
+}
+
+/// Nom d'un set du dossier, sans son extension.
+fn set_name(p: &Path) -> String {
+    p.file_stem().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default()
 }
 
 // ─── Decks et table de mixage ──────────────────────────────────────────────
@@ -2365,6 +2469,9 @@ impl Gui {
                                 self.set_focus(o);
                             }
                         }
+                        ui.add_space(8.0);
+                        let sets = ui.add(pill("SETS", false, DECK[d])).on_hover_text("Poser un set sur ce deck : un set tout fait (36 styles, par famille) ou un de tes sets .dj");
+                        egui::Popup::menu(&sets).show(|ui| self.sets_menu(ui, d, acts));
                         if matches!(ds.content, Content::Track(_)) {
                             ui.add_space(8.0);
                             if ui.add(pill("VINYL", self.vinyl, TEAL)).on_hover_text("Mode vinyle (tous les decks) : le disque et la forme d'onde scratchent. Coupé : ils poussent ou retiennent le morceau (pour caler à l'oreille)").clicked() {
@@ -2422,6 +2529,11 @@ impl Gui {
                                 )
                                 .color(DIM),
                             );
+                            ui.add_space(14.0);
+                            let sets = ui.add(big("POSER UN SET TOUT FAIT", false, DECK[d])).on_hover_text("36 sets prêts à jouer, par famille, et tes sets .dj : le set choisi entre sur la prochaine mesure");
+                            egui::Popup::menu(&sets).show(|ui| self.sets_menu(ui, d, acts));
+                            ui.add_space(4.0);
+                            ui.label(RichText::new(format!("ou dans la console : load {} jungle   ·   sets en donne la liste", deck_letter(d).to_ascii_lowercase())).small().color(DIM));
                         });
                     }
                 }
@@ -2437,6 +2549,180 @@ impl Gui {
         if ui.input(|i| i.pointer.primary_pressed() && i.pointer.interact_pos().is_some_and(|p| resp.rect.contains(p))) {
             self.focus = d;
         }
+    }
+
+    /// Menu « SETS » d'un deck : les sets tout faits par famille, puis les .dj du dossier.
+    fn sets_menu(&mut self, ui: &mut Ui, d: usize, acts: &mut Acts) {
+        self.sets_wanted = true;
+        ui.set_min_width(210.0);
+        ui.label(RichText::new(format!("Poser sur le deck {}", deck_letter(d))).small().color(DECK[d]));
+        for (f, title) in crate::catalogue::FAMILIES.iter().enumerate() {
+            ui.menu_button(*title, |ui| {
+                for st in crate::catalogue::family(f) {
+                    let bpm = st.bpm().map(|b| format!("   {b:.0} bpm")).unwrap_or_default();
+                    if ui.button(format!("{}{bpm}", st.name)).on_hover_text(st.blurb()).clicked() {
+                        acts.cmd(load_style_line(d, st.name));
+                        ui.close();
+                    }
+                }
+            });
+        }
+        ui.separator();
+        let (dir, mine) = (self.my_sets.0.clone(), self.my_sets.1.clone());
+        ui.menu_button(format!("Tes sets ({})", mine.len()), |ui| {
+            if mine.is_empty() {
+                ui.label(RichText::new("Aucun fichier .dj dans le dossier des sets pour l'instant.").small().color(DIM));
+            }
+            egui::ScrollArea::vertical().max_height(360.0).show(ui, |ui| {
+                for p in &mine {
+                    if ui.button(set_name(p)).on_hover_text(crate::catalogue::shown(p)).clicked() {
+                        load_file(d, p.clone(), acts);
+                        ui.close();
+                    }
+                }
+            });
+        })
+        .response
+        .on_hover_text(format!("Les fichiers .dj de {}", crate::catalogue::shown(&dir)));
+    }
+
+    /// Onglet SETS : tout le catalogue, avec sa présentation, et les sets du dossier. Chaque
+    /// ligne se glisse sur un deck, se pose par double-clic sur le deck actif, ou par A B C D.
+    fn sets_tab(&mut self, ui: &mut Ui, s: &Snap, acts: &mut Acts) {
+        self.sets_wanted = true;
+        let focus = self.focus;
+        ui.horizontal(|ui| {
+            self.tabs(ui, s, acts);
+            ui.label(
+                RichText::new(format!("Glisse un set sur un deck · double-clic : deck actif ({}) · clic droit : choisir le deck. Il entre sur la prochaine mesure.", deck_letter(focus)))
+                    .small()
+                    .color(DIM),
+            );
+        });
+        const H: f32 = 22.0;
+        let w = ui.available_width();
+        let text_w = (w - 150.0 - 60.0 - 4.0 * 34.0 - 40.0).max(160.0);
+        // Les quatre boutons de deck d'une ligne ; rend le deck choisi.
+        let deck_buttons = |ui: &mut Ui| -> Option<usize> {
+            let mut pick = None;
+            for (d, color) in DECK.iter().enumerate().take(DECKS) {
+                if ui.add(pill(&deck_letter(d).to_string(), false, *color)).on_hover_text(format!("Poser sur le deck {}", deck_letter(d))).clicked() {
+                    pick = Some(d);
+                }
+            }
+            pick
+        };
+        let (dir, mine) = (self.my_sets.0.clone(), self.my_sets.1.clone());
+        // Panneau bas (le cas en soirée) : tout le catalogue en étiquettes, sur quelques lignes.
+        if ui.available_height() < 260.0 {
+            egui::ScrollArea::vertical().id_salt("sets serrés").auto_shrink([false; 2]).show(ui, |ui| {
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(5.0, 3.0);
+                    ui.set_row_height(21.0);
+                    // Une étiquette est une petite zone à elle : egui ne la renvoie pas à la ligne
+                    // tout seul, on passe donc à la ligne quand elle ne tiendrait plus.
+                    let chip_w = |name: &str| name.chars().count() as f32 * 8.0 + 46.0;
+                    let fit = |ui: &mut Ui, w: f32| {
+                        if ui.available_size_before_wrap().x < w {
+                            ui.end_row();
+                        }
+                    };
+                    let title_w = |t: &str| t.chars().count() as f32 * 6.0 + 12.0;
+                    for (f, title) in crate::catalogue::FAMILIES.iter().enumerate() {
+                        // Le titre d'une famille ne reste pas seul en bout de ligne.
+                        fit(ui, title_w(title) + crate::catalogue::family(f).next().map_or(0.0, |st| chip_w(st.name)));
+                        ui.label(RichText::new(title.to_uppercase()).small().strong().color(SET_COLORS[f]));
+                        for st in crate::catalogue::family(f) {
+                            fit(ui, chip_w(st.name));
+                            let id = ui.scope_id().with(("étiquette", st.name));
+                            let r = set_chip(ui, id, StylePick(st.name), st.name, st.bpm(), SET_COLORS[f]).on_hover_text(st.blurb());
+                            if r.double_clicked() {
+                                acts.cmd(load_style_line(focus, st.name));
+                            }
+                            r.context_menu(|ui| {
+                                if let Some(d) = deck_choice(ui) {
+                                    acts.cmd(load_style_line(d, st.name));
+                                }
+                            });
+                        }
+                        ui.add_space(8.0);
+                    }
+                    fit(ui, title_w("TES SETS") + mine.first().map_or(0.0, |p| chip_w(&set_name(p))));
+                    ui.label(RichText::new("TES SETS").small().strong().color(TEXT)).on_hover_text(format!("Les fichiers .dj de {}", crate::catalogue::shown(&dir)));
+                    for p in &mine {
+                        fit(ui, chip_w(&set_name(p)));
+                        let id = ui.scope_id().with(("mon étiquette", p));
+                        let r = set_chip(ui, id, p.clone(), &set_name(p), None, DIM).on_hover_text(crate::catalogue::shown(p));
+                        if r.double_clicked() {
+                            load_file(focus, p.clone(), acts);
+                        }
+                        r.context_menu(|ui| {
+                            if let Some(d) = deck_choice(ui) {
+                                load_file(d, p.clone(), acts);
+                            }
+                        });
+                    }
+                });
+            });
+            return;
+        }
+        egui::ScrollArea::vertical().id_salt("sets").auto_shrink([false; 2]).show(ui, |ui| {
+            for (f, title) in crate::catalogue::FAMILIES.iter().enumerate() {
+                ui.add_space(4.0);
+                ui.label(RichText::new(title.to_uppercase()).small().strong().color(SET_COLORS[f]));
+                for st in crate::catalogue::family(f) {
+                    ui.horizontal(|ui| {
+                        let id = ui.scope_id().with(("set tout fait", st.name));
+                        let resp = ui
+                            .dnd_drag_source(id, StylePick(st.name), |ui| {
+                                ui.horizontal(|ui| {
+                                    cell(ui, 150.0, H, false, RichText::new(st.name).strong().color(TEXT));
+                                    cell(ui, 60.0, H, true, RichText::new(st.bpm().map(|b| format!("{b:.0}")).unwrap_or_default()).monospace().color(DIM));
+                                    ui.add_space(10.0);
+                                    cell(ui, text_w, H, false, RichText::new(st.blurb()).color(DIM));
+                                });
+                            })
+                            .response;
+                        if ui.interact(resp.rect, id.with("clic"), Sense::click()).double_clicked() {
+                            acts.cmd(load_style_line(focus, st.name));
+                        }
+                        if let Some(d) = deck_buttons(ui) {
+                            acts.cmd(load_style_line(d, st.name));
+                        }
+                    });
+                }
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new(format!("TES SETS  ·  {}", crate::catalogue::shown(&dir))).small().strong().color(TEXT));
+            if mine.is_empty() {
+                ui.label(RichText::new("Aucun fichier .dj ici pour l'instant : un set tout fait posé sur un deck y est écrit, et tu peux le retoucher.").small().color(DIM));
+            }
+            for p in &mine {
+                ui.horizontal(|ui| {
+                    let id = ui.scope_id().with(("mon set", p));
+                    let on = s.decks.iter().position(|ds| matches!(&ds.content, Content::Set { path, .. } if path == p));
+                    let resp = ui
+                        .dnd_drag_source(id, p.clone(), |ui| {
+                            ui.horizontal(|ui| {
+                                cell(ui, 150.0 + 60.0, H, false, RichText::new(set_name(p)).strong().color(TEXT));
+                                ui.add_space(10.0);
+                                let note = match on {
+                                    Some(d) => RichText::new(format!("sur le deck {}", deck_letter(d))).color(DECK[d]),
+                                    None => RichText::new("").color(DIM),
+                                };
+                                cell(ui, text_w, H, false, note);
+                            });
+                        })
+                        .response;
+                    if ui.interact(resp.rect, id.with("clic"), Sense::click()).double_clicked() {
+                        load_file(focus, p.clone(), acts);
+                    }
+                    if let Some(d) = deck_buttons(ui) {
+                        load_file(d, p.clone(), acts);
+                    }
+                });
+            }
+        });
     }
 
     /// Petite fenêtre de correction de la grille d'un deck (tempo, premier temps).
@@ -3491,9 +3777,10 @@ impl Gui {
         panel_frame().show(ui, |ui| {
             ui.set_min_size(ui.available_size());
             ui.vertical_centered(|ui| ui.label(RichText::new("MIXER").small().strong().color(DIM)));
-            let strips_h = ui.available_height() - 126.0;
+            // Fenêtre minuscule (réduite, ou pas encore affichée) : jamais de taille négative.
+            let strips_h = (ui.available_height() - 126.0).max(0.0);
             ui.horizontal(|ui| {
-                let w = (ui.available_width() - 40.0) / 2.0;
+                let w = ((ui.available_width() - 40.0) / 2.0).max(0.0);
                 let (l, r) = (self.left, self.right);
                 ui.allocate_ui(Vec2::new(w, strips_h), |ui| {
                     self.strip(ui, l, &s.decks[l], s, acts)
@@ -3736,6 +4023,7 @@ impl Gui {
             Tab::Sampler => self.sampler_tab(ui, s, acts),
             Tab::Fx => self.fx_tab(ui, s, acts),
             Tab::Timeline => self.timeline_tab(ui, s, acts),
+            Tab::Sets => self.sets_tab(ui, s, acts),
         }
     }
 
@@ -3748,7 +4036,7 @@ impl Gui {
         let fx = if on > 0 { format!("EFFETS ({on})") } else { "EFFETS".into() };
         let queue = if s.queue_len > 0 { format!("FILE ({})", s.queue_len) } else { "FILE".into() };
         let achats = if s.achats.is_empty() { "ACHATS".to_string() } else { format!("ACHATS ({})", s.achats.len()) };
-        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Achats, achats, GOLD), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL), (Tab::Timeline, "TIMELINE".into(), VIOLET)] {
+        for (tab, label, color) in [(Tab::Tracks, "MORCEAUX".to_string(), DECK[0]), (Tab::Queue, queue, GOLD), (Tab::Pilot, if s.pilot.is_some() { "PILOTE ●".into() } else { "PILOTE".into() }, GREEN), (Tab::Spotify, "SPOTIFY".into(), GREEN), (Tab::Achats, achats, GOLD), (Tab::Requests, req, VIOLET), (Tab::Sampler, sampler, ORANGE), (Tab::Fx, fx, TEAL), (Tab::Timeline, "TIMELINE".into(), VIOLET), (Tab::Sets, "SETS".into(), DECK[2])] {
             let r = ui.add(pill(&label, self.tab == tab, color));
             if r.clicked() {
                 self.tab = tab;
@@ -6917,6 +7205,16 @@ mod tests {
     }
 
     #[test]
+    fn fenetre_retrouvee_trop_petite() {
+        assert!(window_too_small(Vec2::ZERO), "fermée réduite : 0 × 0");
+        assert!(window_too_small(Vec2::new(64.0, 87.0)));
+        assert!(window_too_small(Vec2::new(1480.0, 300.0)), "une seule dimension suffit");
+        assert!(!window_too_small(WIN_MIN.into()));
+        assert!(!window_too_small(WIN_SIZE.into()));
+        assert!(!window_too_small(Vec2::new(2560.0, 1400.0)));
+    }
+
+    #[test]
     fn espaces_de_travail() {
         for w in Workspace::ALL {
             assert_eq!(Workspace::from_key(w.key()), w);
@@ -6934,7 +7232,7 @@ mod tests {
 
     #[test]
     fn onglets_et_modes_de_pads_aller_retour() {
-        for t in [Tab::Tracks, Tab::Spotify, Tab::Achats, Tab::Requests, Tab::Sampler] {
+        for t in [Tab::Tracks, Tab::Queue, Tab::Pilot, Tab::Spotify, Tab::Achats, Tab::Requests, Tab::Sampler, Tab::Fx, Tab::Timeline, Tab::Sets] {
             assert!(Tab::from_key(t.key()) == t);
         }
         for m in [PadMode::Hot, PadMode::Loop, PadMode::Roll, PadMode::Repeat, PadMode::Fx, PadMode::Edit, PadMode::Accords] {

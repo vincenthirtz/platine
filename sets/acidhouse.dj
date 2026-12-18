@@ -1,0 +1,46 @@
+// Acid house, 124 bpm en mi phrygien : une ligne acide qui couine, sa réponse une octave au-dessus, boîte à rythmes brute.
+// En live : « scene intro », « scene acide », « scene drop », « scene break ».
+bpm 124
+swing 0.06
+quant 4
+delaytime 0.75
+delayfb 0.45
+master 0.9
+
+// Les deux accords du piano : trois mesures de mi mineur, une de fa majeur.
+let pia = "<[e3,g3,b3,e4]!3 [f3,a3,c4,f4]>"
+
+kick   "bd*4"                                  gain 1.0 dist 0.15
+// Le dernier clap de la mesure change : simple, doublé ou en avance, au hasard.
+clap   "~ cp ~ [cp | cp cp | ~ cp ~ cp]"       gain 0.5 verb 0.3
+hats   "hh*16"                                 gain rand 0.08 0.3 hpf 6500 pan 0.2 cut 1
+open   "[~ oh]*4" every 4 degrade 0.4          gain 0.3 hpf 4500 dec 0.6 cut 1
+// Cloche en polymétrie : 5 pas contre 16, le motif fait le tour en 5 mesures.
+cow    "{cb ~ cb ~ ~}%16"                      gain 0.16 speed 1.1 pan -0.4 delay 0.15
+rim    "rim(5,16,3)"                           gain 0.25 pan 0.45 hpf 700
+// Descente de toms : à la fin d'une mesure sur quatre, pour relancer la phrase.
+toms   "<~ ~ ~ [~ ~ ~ ~ ~ ht mt lt]>"          gain 0.5 dec 0.8 verb 0.2
+
+sub    sine "[~ e1]*4"                         lpf 150 dec 0.15 sus 0.6 legato 0.8 duck kick 0.5 gain 0.6
+// La ligne acide : filtre très résonant qui s'ouvre et se referme sur 16 mesures.
+// « legato rand » tire la durée de chaque note : courtes et liées se mélangent, comme des glissés.
+acid   saw "0 0 7 0 ~ 1 0 7 . 0 ~ 3 0 6 _ 0 <1 5 1 [8 7]>" scale phrygian root e2
+       lpf sin 220 2600 16 res 0.88 env 0.75 dec 0.11 sus 0.2 legato rand 0.3 1.1
+       dist 0.35 duck kick 0.5 gain 0.5
+// La réponse : 7 pas contre 16 en onde carrée, son filtre tourne sur 6 mesures, jamais calé sur l'autre.
+acid2  square "{0 ~ 4 0 7 ~ 6}%16" scale phrygian root e3 degrade 0.15
+       lpf tri 400 3200 6 res 0.8 env 0.6 dec 0.09 sus 0.1 legato 0.5
+       delay 0.4 pan sin -0.6 0.6 4 duck kick 0.4 gain 0.26
+// Accords plaqués façon piano, en syncope : le fa majeur du mode phrygien vient frotter.
+piano  pluck "~ ~ $pia ~ ~ $pia ~ ~ . ~ $pia ~ ~ $pia ~ ~ ~"
+       legato 0.5 hpf 250 chorus 0.3 verb 0.3 delay 0.2 gain 0.3 duck kick 0.4
+// Cordes pour le break : deux accords, quatre mesures chacun.
+pad    supersaw "<[e3,b3,g4] [f3,c4,a4]>" slow 4
+       detune 0.35 att 1.5 sus 0.9 rel 3 hpf 200 lpf sin 700 3500 8 chorus 0.4 verb 0.6 gain 0.16
+// Le break de batterie de démo, étalé sur deux mesures et filtré : la couleur « rave » du fond.
+loop   "brk" slow 2 fit 2                      hpf 900 crush 10 gain 0.4 pan 0.25
+
+scene intro  kick hats cow rim acid
+scene acide  kick hats open cow rim sub acid acid2 toms
+scene drop   kick clap hats open cow rim toms sub acid acid2 piano loop
+scene break  pad piano acid2 loop cow

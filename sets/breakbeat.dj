@@ -1,0 +1,46 @@
+// Breakbeat, 132 bpm en ré dorien : batterie cassée (jamais de kick sur tous les temps), basse acide, stabs d'orgue.
+// En live : « scene intro », « scene groove », « scene drop », « scene break ».
+bpm 132
+swing 0.06
+quant 4
+delaytime 0.75
+delayfb 0.4
+master 0.9
+
+// Le kick pose le 1 puis tombe à côté des temps : deux mesures qui se répondent.
+kick  "<[bd ~ ~ ~ ~ ~ ~ bd ~ ~ bd ~ ~ ~ ~ ~] [bd ~ ~ bd ~ ~ ~ ~ ~ ~ bd ~ ~ bd ~ ~]>" gain 1.0
+// Caisse claire sur 2 et 4, avec un rappel en fin de phrase.
+snare "~ ~ ~ ~ sn ~ ~ ~ ~ ~ ~ ~ sn ~ ~ <~ ~ ~ [sn sn]>"  gain 0.6 dist 0.15 verb 0.2
+// Ghost notes euclidiennes : 5 petits coups sur 16, dont une partie saute au hasard.
+ghost "sn(5,16,2)" degrade 0.3                          gain rand 0.08 0.2 hpf 1200 pan -0.25
+hats  "hh*8" every 4 fast 2                             gain rand 0.2 0.4 pan 0.3 cut 1
+open  "~ ~ ~ oh ~ ~ ~ <oh ~>"                           gain 0.35 dec 0.8 cut 1
+// Le break de démo en boucle, filtré, par-dessus la batterie ; il redémarre à mi-mesure une fois sur quatre.
+loop  "<brk brk brk [brk brk]>" stretch 1 cut 2         hpf 900 gain 1.1 pan -0.2
+// Polymétrie : 5 pas en doubles-croches glissent contre la mesure.
+perc  "{cb ~ rim ~ rim}%16"                             gain 0.22 hpf 700 pan sin -0.6 0.6 6 delay 0.2
+
+// Basse acide en ré dorien : le filtre respire sur 8 mesures, la fin de phrase alterne.
+bass  saw "0 ~ ~ 0 ~ ~ 7 ~ ~ 6 ~ 4 ~ <2 3> ~ ~" scale dorian root d2
+      lpf sin 350 1500 8 res 0.6 env 0.5 dec 0.12 sus 0.4 legato 0.6
+      dist 0.3 duck kick 0.5 gain 0.5
+sub   sine "0 _ _ ~ ~ ~ ~ ~ ~ ~ ~ ~ ~ <2 3> _ ~" scale dorian root d2
+      att 0.01 rel 0.1 duck kick 0.5 gain 0.85
+
+// Stabs d'orgue : l'accord change à chaque mesure, le sol 7 donne la couleur dorienne.
+let acc = "<d3'min7 d3'min7 g3'7 e3'min7>"
+organ square "~ ~ ~ $acc ~ ~ $acc ~ ~ ~ $acc ~ ~ ~ ~ ~"
+      lpf 2400 dec 0.15 sus 0.3 rel 0.2 legato 0.6 chorus 0.5 phaser 0.3
+      delay 0.3 verb 0.2 gain 0.3 duck kick 0.4
+// Riff FM : une mesure sur quatre, il se joue à l'envers.
+lead  fm "7 ~ 4 ~ ~ [6 7] ~ 4 ~ 2 ~ ~ 3 ~ [4 2] ~" scale dorian root d4 every 4 rev
+      ratio 2 index rand 1.5 4 dec 0.2 sus 0.1 rel 0.3 delay 0.4 verb 0.2 gain 0.26 pan sin 0.5 -0.5 4
+pad   supersaw "<d3'min9 g2'9>" slow 2                  att 1 sus 0.8 rel 2
+      lpf sin 500 2200 16 chorus 0.5 verb 0.5 gain 0.19 duck kick 0.6
+// Montée en shakers : volume et filtre grimpent en dent de scie sur 4 mesures, puis retombent.
+rise  "sh*32"                                           gain saw 0 0.4 4 hpf saw 1500 8000 4 pan sin -0.4 0.4 1
+
+scene intro  loop hats perc organ pad
+scene groove kick snare hats open perc bass sub organ rise
+scene drop   kick snare ghost hats open loop perc bass sub organ lead
+scene break  pad lead organ ghost rise

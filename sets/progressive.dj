@@ -1,0 +1,52 @@
+// Progressive house, 128 bpm en do dièse mineur : tout s'ouvre lentement, arpège en polymétrie, nappes et longue montée.
+// En live : « scene intro », « scene montee », « scene drop », « scene break ».
+bpm 128
+quant 4
+delaytime 0.75
+delayfb 0.5
+master 0.9
+
+// Quatre accords, deux mesures chacun : une phrase de huit mesures. La basse en suit la fondamentale.
+let acc  = "<c#3'min7!2 a2'maj7!2 e3'add9!2 b2'sus4 b2'maj>"
+let fond = "<c#2!2 a1!2 e2!2 b1!2>"
+
+kick   "bd*4"                                  gain 1.0
+clap   "~ cp ~ cp"                             gain 0.45 verb 0.45
+hats   "[~ hh]*4"                              gain 0.38 hpf 7000 cut 1
+shak   "sh*16"                                 gain rand 0.06 0.2 pan sin -0.5 0.5 8
+// Petites percussions : 5 pas contre 16, noyées dans l'écho.
+perc   "{rim ~ ~ cl ~}%16" degrade 0.2         gain 0.2 hpf 900 pan sin 0.6 -0.6 6 delay 0.35
+// Cymbale : un seul coup, au début de chaque phrase de huit mesures.
+crash  "<cy ~ ~ ~ ~ ~ ~ ~>"                    gain 0.3 dec 2 hpf 3000 verb 0.6
+
+// Basse roulante : trois doubles-croches entre chaque kick, le filtre s'entrouvre sur 8 mesures.
+bass   saw "[~ $fond $fond $fond]!4"
+       lpf sin 400 1100 8 res 0.2 env 0.3 dec 0.1 sus 0.3 rel 0.05 legato 0.7 duck kick 0.8 gain 0.9
+sub    sine "$fond _ _ $fond _ _ $fond _"      lpf 140 att 0.02 sus 0.9 legato 0.9 duck kick 0.9 gain 0.55
+
+// L'arpège : 6 notes contre 16 doubles-croches. Il fait le tour en 3 mesures, les accords changent toutes les 2.
+// Son filtre met 32 mesures à s'ouvrir et à se refermer : c'est lui qui porte le morceau.
+arp    pluck "{0 2 4 7 4 9}%16" scale minor root c#4
+       lpf sin 500 6000 32 res 0.3 delay 0.5 verb 0.3 gain 0.3 pan sin -0.4 0.4 4 duck kick 0.3
+// Nappe hachée : l'accord tenu, découpé en 11 coups sur 16, comme un « gate » rythmique.
+gate   supersaw "$acc(11,16)"                  detune 0.3 att 0.005 dec 0.08 sus 0.5 rel 0.08 legato 0.6
+       hpf 300 lpf sin 800 4500 16 chorus 0.4 verb 0.3 gain 0.24 pan 0.25 duck kick 0.5
+// Nappe : les mêmes accords, tenus deux mesures d'un seul souffle.
+pad    supersaw "<c#3'min7 a2'maj7 e3'add9 b2'sus4>" slow 2
+       detune 0.35 att 2 sus 0.9 rel 3
+       lpf sin 400 3000 32 chorus 0.5 verb 0.6 gain 0.16 duck kick 0.7
+// Thème : de longues notes, une phrase de quatre mesures puis quatre mesures de silence pour l'écho.
+lead   supersaw "<[4 _ _ _ _ _ 7 _] [6 _ _ _ 4 _ _ _] [2 _ _ _ _ _ 4 _] [5 _ _ _ 2 _ _ _] ~ ~ ~ ~>"
+       scale minor root c#4 detune 0.2 att 0.05 dec 0.3 sus 0.7 rel 0.8 legato 0.9
+       lpf 3500 delay 0.5 verb 0.5 gain 0.2 duck kick 0.4
+// Clochettes FM : les notes de l'accord tirées au hasard, très haut, et plus de la moitié s'effacent.
+bells  fm "$acc!4" arp random oct 2 degrade 0.55
+       ratio 3.5 index 1 dec 0.2 sus 0 rel 0.4 delay 0.6 verb 0.5 gain 0.12 pan sin 0.6 -0.6 5
+// Montée : une quinte désaccordée dont le filtre et le volume grimpent ensemble sur 8 mesures.
+rise   supersaw "[c#4,g#4,c#5]"                detune 1 att 0.5 sus 1 rel 1
+       hpf 400 lpf saw 300 9000 8 gain saw 0.01 0.16 8 phaser 0.5 verb 0.5
+
+scene intro  kick shak perc arp pad
+scene montee kick hats shak perc bass arp gate rise
+scene drop   kick clap hats shak perc crash bass sub arp gate pad lead bells
+scene break  pad arp lead bells rise perc
