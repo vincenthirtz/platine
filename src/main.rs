@@ -17,6 +17,7 @@ mod live;
 mod media;
 mod mixcode;
 mod midi;
+mod montee;
 mod now;
 mod pattern;
 mod pads;
@@ -34,6 +35,8 @@ mod structure;
 mod samples;
 mod timeline;
 mod tui;
+mod style;
+mod varie;
 mod vj;
 mod voice;
 

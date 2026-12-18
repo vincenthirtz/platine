@@ -228,6 +228,12 @@ struct Snap {
     script: Option<(PathBuf, bool)>,
     /// Clavier armé : deck, piste, et l'enregistrement (mesures, notes).
     keys: Option<KeysPill>,
+    /// Séquenceur en « nouveau set » : deck et fichier de la copie de travail de chaque deck.
+    forks: [Option<(usize, PathBuf)>; DECKS],
+    /// Decks qui varient tout seuls, montée en cours, style appris (résumé, en marche).
+    varies: [bool; DECKS],
+    montee: bool,
+    style: Option<(String, bool)>,
     /// Pads du sampler : nom du son (None : vide), en boucle ?
     pads: Vec<Option<(String, bool)>>,
     pads_on: u32,
@@ -560,6 +566,16 @@ struct Gui {
     editor: Option<Editor>,
     /// Séquenceur ouvert par deck, et le fichier lu (chemin, texte, quand).
     steps_open: [bool; DECKS],
+    /// Clavier virtuel : ouvert, le clavier de l'ordinateur joue aussi, octave du do de gauche,
+    /// vélocité des touches, note tenue à la souris et notes tenues au clavier.
+    piano_open: bool,
+    piano_kbd: bool,
+    piano_oct: i32,
+    piano_vel: f32,
+    piano_mouse: Option<u8>,
+    piano_keys: std::collections::HashMap<egui::Key, u8>,
+    /// Séquenceur : les modifications vont dans une copie du set sur un autre deck (vrai) ou dans le set qui joue.
+    steps_new: [bool; DECKS],
     /// Vue code en direct dans le panneau d'un deck .dj, et ce qu'on y touche.
     code_live: [bool; DECKS],
     code_first: [Option<usize>; DECKS],
@@ -654,6 +670,13 @@ impl Gui {
             timeline: None,
             editor: None,
             steps_open: [false; DECKS],
+            steps_new: [false; DECKS],
+            piano_open: false,
+            piano_kbd: true,
+            piano_oct: 4,
+            piano_vel: 0.8,
+            piano_mouse: None,
+            piano_keys: Default::default(),
             code_live: [true; DECKS],
             code_first: [None; DECKS],
             code_rest: Default::default(),
@@ -831,6 +854,14 @@ impl Gui {
             rehearse: (c.rehearse_busy.load(std::sync::atomic::Ordering::Relaxed), Some(shared.rehearse.load(std::sync::atomic::Ordering::Relaxed)).filter(|x| *x != u32::MAX)),
             script: c.script_file(),
             keys: c.keys.as_ref().map(|k| (k.deck, k.track.clone(), k.rec.as_ref().map(|r| (r.take.bars, r.take.notes())), k.harm)),
+            forks: std::array::from_fn(|d| c.forks[d].clone().filter(|(k, p)| c.decks[*k].as_ref().is_some_and(|f| f.path() == p.as_path()))),
+            varies: std::array::from_fn(|d| c.varies[d].is_some()),
+            montee: c.montee.is_some(),
+            style: c.style.as_ref().map(|p| {
+                let total = p.total().max(1);
+                let top: Vec<String> = p.kinds.iter().take(4).map(|(k, n, b)| format!("{k} {} % ({b} m)", n * 100 / total)).collect();
+                (format!("{} transitions apprises sur {} soirée(s) : {}", p.total(), p.scripts, top.join(" · ")), p.on)
+            }),
             loop_size: c.loop_size,
             code: if c.screen || self.code_live.iter().any(|x| *x) {
                 (0..DECKS)
@@ -1004,6 +1035,9 @@ impl eframe::App for Gui {
         let mut acts = Acts::default();
         self.keys_harm = snap.keys.as_ref().map(|k| k.3);
         self.keys(&ctx, &snap, &mut acts);
+        if self.piano_open {
+            self.piano_window(&ctx, &snap, &mut acts);
+        }
         self.flush_code(&mut acts, false);
         // Pilote : les decks qu'il fait jouer ou prépare (C, D) s'affichent à la place d'un deck inactif.
         if let Some(p) = &snap.pilot {
@@ -1145,6 +1179,10 @@ impl Gui {
             let egui::Event::Key { key, physical_key, pressed, repeat, modifiers: m } = ev else {
                 continue;
             };
+            // Clavier virtuel ouvert : les lettres jouent des notes (jamais pendant qu'on tape).
+            if self.piano_open && self.piano_kbd && !typing && !m.alt && !m.ctrl && !m.command && self.piano_event(physical_key.unwrap_or(key), pressed, repeat, acts) {
+                continue;
+            }
             if !pressed {
                 if key == Key::R && self.roll_key {
                     self.roll_key = false;
@@ -2044,15 +2082,30 @@ impl Gui {
                     Content::Track(t) => self.track_deck(ui, d, t, ds, s, acts),
                     Content::Set { name, versions, cursor, tracks, path, scenes, error } => {
                         let editing = self.editor.as_ref().is_some_and(|e| e.deck == d);
-                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d]), s.keys.as_ref().filter(|k| k.0 == d).map(|k| (k.1.as_str(), k.2)), acts) {
+                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d], s.varies[d], self.piano_open), s.keys.as_ref().filter(|k| k.0 == d).map(|k| (k.1.as_str(), k.2)), acts) {
                             Some(SetOpen::Code) if editing => self.editor = None,
                             Some(SetOpen::Code) => self.open_editor(d, path, name),
                             Some(SetOpen::Steps) => self.steps_open[d] = !self.steps_open[d],
                             Some(SetOpen::Live) => self.code_live[d] = !self.code_live[d],
+                            Some(SetOpen::Piano) => {
+                                self.piano_open = !self.piano_open;
+                                if !self.piano_open {
+                                    self.piano_release(acts);
+                                } else if s.keys.is_none() {
+                                    // Rien d'armé : le clavier virtuel joue la piste `lead` de ce set.
+                                    acts.cmd(format!("clavier {} lead", deck_letter(d).to_ascii_lowercase()));
+                                }
+                            }
                             None => {}
                         }
                         if self.steps_open[d] {
-                            self.steps_window(ui.ctx(), d, path, name, tracks, acts);
+                            // En « nouveau set », la fenêtre montre et modifie la copie (une fois faite).
+                            let fork = s.forks[d].clone().filter(|_| self.steps_new[d]);
+                            let shown = fork.as_ref().and_then(|(k, _)| match &s.decks.get(*k)?.content {
+                                Content::Set { tracks, .. } => Some(tracks.clone()),
+                                _ => None,
+                            });
+                            self.steps_window(ui.ctx(), d, path, name, shown.as_deref().unwrap_or(tracks), fork, acts);
                         }
                         if self.code_live[d] {
                             self.code_view(ui, d, s, acts);
@@ -2272,8 +2325,15 @@ impl Gui {
     }
 
     /// Séquenceur 16 pas du set du deck `d` : les motifs simples deviennent des grilles à cliquer.
-    fn steps_window(&mut self, ctx: &egui::Context, d: usize, path: &Path, name: &str, tracks: &[(String, bool)], acts: &mut Acts) {
+    #[allow(clippy::too_many_arguments)]
+    fn steps_window(&mut self, ctx: &egui::Context, d: usize, path: &Path, name: &str, tracks: &[(String, bool)], fork: Option<(usize, PathBuf)>, acts: &mut Acts) {
         use crate::steps::{STEPS, from_steps, main_sound, replace, rows, to_steps};
+        let new_set = self.steps_new[d];
+        // Le deck dont on montre le code : celui du set, ou celui de sa copie de travail.
+        let (sd, path) = match &fork {
+            Some((k, p)) => (*k, p.as_path()),
+            None => (d, path),
+        };
         // Le fichier est relu souvent : l'éditeur, VS Code ou une sauvegarde le changent.
         let fresh = self.steps_src[d].as_ref().is_some_and(|(p, _, at)| p == path && at.elapsed() < Duration::from_millis(400));
         if !fresh {
@@ -2292,7 +2352,31 @@ impl Gui {
             .default_pos(egui::pos2(x, screen.top() + 120.0))
             .resizable(false)
             .show(ctx, |ui| {
-                ui.label(RichText::new("Clic : pose ou enlève un coup · le motif est réécrit dans le fichier et joue à la prochaine mesure").small().color(DIM));
+                ui.horizontal(|ui| {
+                    ui.label(RichText::new("Modifier").small().color(DIM));
+                    if ui.add(pill("SUR LE SET", !new_set, GOLD)).on_hover_text("Les coups posés changent le set qui joue, à la prochaine mesure").clicked() {
+                        self.steps_new[d] = false;
+                    }
+                    let other = fork.as_ref().map(|(k, _)| format!("NOUVEAU SET → {}", deck_letter(*k))).unwrap_or_else(|| "NOUVEAU SET".into());
+                    if ui
+                        .add(pill(&other, new_set, TEAL))
+                        .on_hover_text("Le premier coup posé copie le set (« … (copie).dj ») sur un deck libre, en face sur le crossfader (ou muet) : tu le prépares à côté, puis tu l'amènes")
+                        .clicked()
+                    {
+                        self.steps_new[d] = true;
+                    }
+                });
+                ui.label(
+                    RichText::new(if new_set && fork.is_none() {
+                        "Clic : pose ou enlève un coup · le premier coup crée la copie sur un deck libre, le set qui joue ne change pas"
+                    } else if new_set {
+                        "Clic : pose ou enlève un coup dans la copie · amène-la au crossfader (ou à son fader) quand elle est prête"
+                    } else {
+                        "Clic : pose ou enlève un coup · le motif est réécrit dans le fichier et joue à la prochaine mesure"
+                    })
+                    .small()
+                    .color(DIM),
+                );
                 ui.add_space(4.0);
                 let all = rows(&src);
                 if all.is_empty() {
@@ -2300,7 +2384,7 @@ impl Gui {
                 }
                 const CELL: f32 = 22.0;
                 for row in &all {
-                    let full = if d == 0 { row.name.clone() } else { format!("{}.{}", deck_letter(d).to_ascii_lowercase(), row.name) };
+                    let full = if sd == 0 { row.name.clone() } else { format!("{}.{}", deck_letter(sd).to_ascii_lowercase(), row.name) };
                     let muted = tracks.iter().any(|(n, m)| *n == full && *m);
                     ui.horizontal(|ui| {
                         let label = RichText::new(&row.name).monospace().color(if muted { DIM } else { DECK[d] });
@@ -2359,7 +2443,7 @@ impl Gui {
                 self.steps_src[d] = Some((path.to_path_buf(), text, Instant::now()));
             }
             acts.op(move |c, _| {
-                if let Err(e) = c.write_steps(d, &track, &steps) {
+                if let Err(e) = c.steps_edit(d, new_set, &track, &steps) {
                     say(format!("  ✗ {e}"));
                 }
             });
@@ -3202,6 +3286,22 @@ impl Gui {
                 {
                     acts.op(move |c, sh| c.bridge(None, None, pb, sh));
                 }
+                let mb = (bars as u32).clamp(2, 8);
+                let r = ui.add(pill_sized("▲ MONTÉE", s.montee, RED, 10.5)).on_hover_text(if s.montee {
+                    "Montée en cours — clic : l'annuler".to_string()
+                } else {
+                    format!("Une montée codée de {mb} mesures (caisse claire qui se resserre, riser, un temps de silence) qui finit pile sur le prochain drop du morceau qui s'entend ; le morceau monte au passe-haut et revient au drop")
+                });
+                if r.clicked() {
+                    let on = s.montee;
+                    acts.op(move |c, sh| {
+                        if on {
+                            c.montee_stop(sh);
+                        } else {
+                            c.montee(None, mb, sh);
+                        }
+                    });
+                }
                 if s.mixing && ui.add(pill("✕ ANNULER", true, RED)).on_hover_text("Arrête la transition en cours").clicked() {
                     acts.op(|c, _| c.mix_cancel());
                 }
@@ -3815,6 +3915,24 @@ impl Gui {
             }
             if ui.add(pill("AUTRE", false, GOLD)).on_hover_text("Choisir un autre morceau suivant").clicked() {
                 acts.cmd("pilote autre");
+            }
+        });
+        ui.add_space(4.0);
+        ui.horizontal(|ui| {
+            ui.label(RichText::new("TON STYLE").small().color(VIOLET));
+            match &s.style {
+                Some((text, on)) => {
+                    if ui.add(pill(if *on { "● EN MARCHE" } else { "COUPÉ" }, *on, VIOLET)).on_hover_text("Le pilote et AUTO choisissent les transitions comme toi quand rien n'en impose une").clicked() {
+                        acts.cmd(if *on { "style off" } else { "style on" });
+                    }
+                    ui.label(RichText::new(text).small().color(if *on { TEXT } else { DIM }));
+                }
+                None => {
+                    ui.label(RichText::new("rien d'appris : Platine relit tes scripts de soirée (.mix) et retient tes transitions").small().color(DIM));
+                }
+            }
+            if ui.add(pill("APPRENDRE", false, VIOLET)).on_hover_text("Relire les scripts de soirée (Musique\\Platine, `script on` pendant un mix pour en écrire)").clicked() {
+                acts.cmd("style apprends");
             }
         });
         ui.add_space(4.0);
@@ -5254,6 +5372,7 @@ enum SetOpen {
     Code,
     Steps,
     Live,
+    Piano,
 }
 
 /// Deck qui joue un set .dj : versions, scènes, pistes, erreur. Rend la fenêtre à ouvrir ou fermer.
@@ -5265,7 +5384,7 @@ fn set_deck(
     tracks: &[(String, bool)],
     (scenes, current): (&[String], Option<&str>),
     error: Option<&str>,
-    (editing, stepping, live): (bool, bool, bool),
+    (editing, stepping, live, varying, piano): (bool, bool, bool, bool, bool),
     keys: Option<(&str, Option<(u32, usize)>)>,
     acts: &mut Acts,
 ) -> Option<SetOpen> {
@@ -5309,8 +5428,18 @@ fn set_deck(
         {
             open = Some(SetOpen::Live);
         }
-        // Clavier MIDI : arme la piste `lead` (créée au besoin), puis enregistre une boucle.
         let l = deck_letter(d).to_ascii_lowercase();
+        let r = ui.add(pill("✱ VARIE", varying, ORANGE)).on_hover_text(if varying {
+            "Le set varie tout seul toutes les 8 mesures — clic : retour au code du fichier · clic droit : garder la variation qui joue (écrite dans le fichier)"
+        } else {
+            "Variations génératives : toutes les 8 mesures, quelques coups ajoutés, enlevés ou déplacés, une note qui bouge — le fichier ne change pas (`varie c 0.6 toutes 4` pour régler)"
+        });
+        if r.clicked() {
+            acts.cmd(if varying { format!("varie {l} off") } else { format!("varie {l}") });
+        } else if r.secondary_clicked() && varying {
+            acts.cmd(format!("varie {l} garde"));
+        }
+        // Clavier MIDI : arme la piste `lead` (créée au besoin), puis enregistre une boucle.
         let (label, color) = match keys {
             Some((_, Some((b, n)))) => (format!("● REC {b}m · {n}"), RED),
             Some((t, None)) => (format!("♫ {t}"), BLUE),
@@ -5329,6 +5458,13 @@ fn set_deck(
             });
         } else if r.secondary_clicked() {
             acts.cmd("clavier off");
+        }
+        if ui
+            .add(pill("⌨ VIRTUEL", piano, BLUE))
+            .on_hover_text("Clavier virtuel : joue à la souris ou au clavier de l'ordinateur (Q S D F… / Z E T…), comme un clavier MIDI branché")
+            .clicked()
+        {
+            open = Some(SetOpen::Piano);
         }
     });
     if let Some(e) = error {
@@ -5760,6 +5896,217 @@ fn phase_meter(ui: &mut Ui, phase: f32, bpm: f32) {
     }
 }
 
+
+
+/// Clavier de l'ordinateur → note du clavier virtuel (demi-tons au-dessus du do de base), par la
+/// position des touches (comme sur un clavier QWERTY ; en AZERTY : Q S D F G H J K L M pour les
+/// blanches, Z E T Y U O P pour les noires).
+fn piano_key(k: egui::Key) -> Option<i32> {
+    use egui::Key as K;
+    Some(match k {
+        K::A => 0,
+        K::W => 1,
+        K::S => 2,
+        K::E => 3,
+        K::D => 4,
+        K::F => 5,
+        K::T => 6,
+        K::G => 7,
+        K::Y => 8,
+        K::H => 9,
+        K::U => 10,
+        K::J => 11,
+        K::K => 12,
+        K::O => 13,
+        K::L => 14,
+        K::P => 15,
+        K::Semicolon => 16,
+        _ => return None,
+    })
+}
+
+/// Touches blanches d'une octave (demi-tons), et celles suivies d'une noire.
+const WHITE: [i32; 7] = [0, 2, 4, 5, 7, 9, 11];
+/// Lettres AZERTY des touches, par demi-ton au-dessus du do de base (affichées sur le clavier).
+const PIANO_LABELS: [&str; 17] = ["Q", "Z", "S", "E", "D", "F", "T", "G", "Y", "H", "U", "J", "K", "O", "L", "P", "M"];
+
+impl Gui {
+    /// Coupe toutes les notes tenues par le clavier virtuel (fenêtre fermée, octave changée…).
+    fn piano_release(&mut self, acts: &mut Acts) {
+        let mut notes: Vec<u8> = self.piano_keys.drain().map(|(_, n)| n).collect();
+        notes.extend(self.piano_mouse.take());
+        for n in notes {
+            acts.op(move |c, sh| c.key_note(n, 0.0, false, sh));
+        }
+    }
+
+    /// Touches du clavier de l'ordinateur jouées sur le clavier virtuel (rend vrai si l'évènement est pris).
+    fn piano_event(&mut self, key: egui::Key, pressed: bool, repeat: bool, acts: &mut Acts) -> bool {
+        use egui::Key as K;
+        if pressed && !repeat {
+            match key {
+                K::Z | K::X => {
+                    self.piano_release(acts);
+                    self.piano_oct = (self.piano_oct + if key == K::Z { -1 } else { 1 }).clamp(0, 8);
+                    return true;
+                }
+                K::C | K::V => {
+                    self.piano_vel = (self.piano_vel + if key == K::C { -0.1 } else { 0.1 }).clamp(0.1, 1.0);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+        let Some(semi) = piano_key(key) else { return false };
+        if repeat {
+            return true;
+        }
+        if pressed {
+            let note = (12 * (self.piano_oct + 1) + semi).clamp(0, 127) as u8;
+            if self.piano_keys.insert(key, note).is_none() {
+                let vel = self.piano_vel;
+                acts.op(move |c, sh| c.key_note(note, vel, true, sh));
+            }
+        } else if let Some(note) = self.piano_keys.remove(&key) {
+            acts.op(move |c, sh| c.key_note(note, 0.0, false, sh));
+        }
+        true
+    }
+
+    /// Le clavier virtuel : deux octaves à la souris (plus bas sur la touche = plus fort, on glisse
+    /// d'une touche à l'autre), et le clavier de l'ordinateur. Il joue la piste armée (`♫ CLAVIER`),
+    /// avec la gamme ou les accords choisis, et s'enregistre comme un vrai clavier MIDI.
+    fn piano_window(&mut self, ctx: &egui::Context, s: &Snap, acts: &mut Acts) {
+        let mut open = true;
+        let base = 12 * (self.piano_oct + 1);
+        let held: Vec<u8> = self.piano_keys.values().copied().chain(self.piano_mouse).collect();
+        let screen = ctx.content_rect();
+        egui::Window::new(RichText::new("⌨ Clavier virtuel").color(BLUE))
+            .open(&mut open)
+            .default_pos(egui::pos2(screen.center().x - 200.0, screen.bottom() - 260.0))
+            .resizable(false)
+            .show(ctx, |ui| {
+                ui.horizontal(|ui| {
+                    match &s.keys {
+                        Some(k) => {
+                            let harm = match k.3 {
+                                crate::clavier::Harm::Libre => "libre",
+                                crate::clavier::Harm::Gamme => "dans la gamme",
+                                crate::clavier::Harm::Accords => "en accords",
+                            };
+                            ui.label(RichText::new(format!("joue {} · {} — {harm}", deck_letter(k.0), k.1)).color(TEXT));
+                            for (label, cmd, tip) in [("LIBRE", "clavier libre", "Chaque touche joue sa note"), ("GAMME", "clavier gamme", "Les notes hors de la gamme du morceau sont ramenées dedans"), ("ACCORDS", "clavier accords", "Chaque touche joue l'accord de la gamme")] {
+                                let on = harm == match cmd {
+                                    "clavier libre" => "libre",
+                                    "clavier gamme" => "dans la gamme",
+                                    _ => "en accords",
+                                };
+                                if ui.add(pill(label, on, VIOLET)).on_hover_text(tip).clicked() {
+                                    acts.cmd(cmd);
+                                }
+                            }
+                            let rec = k.2.is_some();
+                            if ui.add(pill(if rec { "● REC" } else { "REC 4" }, rec, RED)).on_hover_text("Enregistre une boucle de 4 mesures, écrite dans le set à chaque tour").clicked() {
+                                acts.cmd(if rec { "clavier rec off" } else { "clavier rec 4" });
+                            }
+                        }
+                        None => {
+                            ui.label(RichText::new("Aucune piste armée — jouer sur :").color(DIM));
+                            for (d, ds) in s.decks.iter().enumerate() {
+                                if matches!(ds.content, Content::Set { .. }) && ui.add(pill(&format!("{} · lead", deck_letter(d)), false, BLUE)).on_hover_text("Arme la piste `lead` du set (créée au besoin)").clicked() {
+                                    acts.cmd(format!("clavier {} lead", deck_letter(d).to_ascii_lowercase()));
+                                }
+                            }
+                        }
+                    }
+                });
+                ui.horizontal(|ui| {
+                    if ui.add(pill("◀ oct", false, DIM)).on_hover_text("Octave plus bas (touche W)").clicked() {
+                        self.piano_release(acts);
+                        self.piano_oct = (self.piano_oct - 1).max(0);
+                    }
+                    ui.label(RichText::new(format!("do{}", self.piano_oct)).monospace().color(TEXT));
+                    if ui.add(pill("oct ▶", false, DIM)).on_hover_text("Octave plus haut (touche X)").clicked() {
+                        self.piano_release(acts);
+                        self.piano_oct = (self.piano_oct + 1).min(8);
+                    }
+                    ui.separator();
+                    ui.label(RichText::new("vélocité").small().color(DIM));
+                    ui.add(egui::Slider::new(&mut self.piano_vel, 0.1..=1.0).show_value(false)).on_hover_text("Force des notes jouées au clavier de l'ordinateur (touches C / V)");
+                    ui.separator();
+                    if ui
+                        .add(pill("⌨ CLAVIER", self.piano_kbd, TEAL))
+                        .on_hover_text("Le clavier de l'ordinateur joue aussi (sauf pendant qu'on tape dans un champ) : Q S D F G H J K L M blanches, Z E T Y U O P noires, W / X octave, C / V vélocité")
+                        .clicked()
+                    {
+                        self.piano_kbd = !self.piano_kbd;
+                        if !self.piano_kbd {
+                            self.piano_release(acts);
+                        }
+                    }
+                });
+                ui.add_space(4.0);
+                const WW: f32 = 28.0;
+                const WH: f32 = 120.0;
+                let whites = 15;
+                let (rect, resp) = ui.allocate_exact_size(Vec2::new(WW * whites as f32, WH), Sense::click_and_drag());
+                let white_rect = |i: usize| egui::Rect::from_min_size(egui::pos2(rect.left() + i as f32 * WW, rect.top()), Vec2::new(WW, WH));
+                let white_note = |i: usize| base + 12 * (i / 7) as i32 + WHITE[i % 7];
+                // Les noires : après do, ré, fa, sol, la de chaque octave.
+                let blacks: Vec<(egui::Rect, i32)> = (0..whites - 1)
+                    .filter(|i| matches!(i % 7, 0 | 1 | 3 | 4 | 5))
+                    .map(|i| {
+                        let x = rect.left() + (i + 1) as f32 * WW;
+                        (egui::Rect::from_min_max(egui::pos2(x - WW * 0.3, rect.top()), egui::pos2(x + WW * 0.3, rect.top() + WH * 0.62)), white_note(i) + 1)
+                    })
+                    .collect();
+                let hit = |p: egui::Pos2| -> Option<(i32, f32)> {
+                    if let Some((r, n)) = blacks.iter().find(|(r, _)| r.contains(p)) {
+                        return Some((*n, ((p.y - r.top()) / r.height()).clamp(0.0, 1.0)));
+                    }
+                    (0..whites).find(|&i| white_rect(i).contains(p)).map(|i| (white_note(i), ((p.y - rect.top()) / WH).clamp(0.0, 1.0)))
+                };
+                let now = if resp.is_pointer_button_down_on() { resp.interact_pointer_pos().and_then(hit) } else { None };
+                let note = now.map(|(n, _)| n.clamp(0, 127) as u8);
+                if note != self.piano_mouse {
+                    if let Some(old) = self.piano_mouse.take() {
+                        acts.op(move |c, sh| c.key_note(old, 0.0, false, sh));
+                    }
+                    if let (Some(n), Some((_, y))) = (note, now) {
+                        let vel = 0.35 + 0.65 * y;
+                        acts.op(move |c, sh| c.key_note(n, vel, true, sh));
+                    }
+                    self.piano_mouse = note;
+                }
+                let p = ui.painter_at(rect);
+                let is_held = |n: i32| held.contains(&(n.clamp(0, 127) as u8)) || note == Some(n.clamp(0, 127) as u8);
+                for i in 0..whites {
+                    let r = white_rect(i).shrink2(Vec2::new(1.0, 0.0));
+                    let n = white_note(i);
+                    p.rect_filled(r, CornerRadius::same(3), if is_held(n) { BLUE } else { Color32::from_gray(225) });
+                    if let Some(l) = PIANO_LABELS.get((n - base) as usize).filter(|_| self.piano_kbd) {
+                        p.text(egui::pos2(r.center().x, r.bottom() - 22.0), egui::Align2::CENTER_CENTER, *l, egui::FontId::monospace(10.0), Color32::from_gray(110));
+                    }
+                    if n % 12 == 0 {
+                        p.text(egui::pos2(r.center().x, r.bottom() - 8.0), egui::Align2::CENTER_CENTER, format!("do{}", n / 12 - 1), egui::FontId::proportional(9.0), Color32::from_gray(70));
+                    }
+                }
+                for (r, n) in &blacks {
+                    p.rect_filled(*r, CornerRadius::same(2), if is_held(*n) { BLUE.gamma_multiply(0.8) } else { Color32::from_gray(28) });
+                    if let Some(l) = PIANO_LABELS.get((n - base) as usize).filter(|_| self.piano_kbd) {
+                        p.text(egui::pos2(r.center().x, r.bottom() - 10.0), egui::Align2::CENTER_CENTER, *l, egui::FontId::monospace(9.0), Color32::from_gray(160));
+                    }
+                }
+                if s.keys.is_none() {
+                    ui.label(RichText::new("Arme d'abord une piste (♫ CLAVIER sur un set, ou `clavier a lead`) : le clavier virtuel la joue.").small().color(DIM));
+                }
+            });
+        if !open {
+            self.piano_open = false;
+            self.piano_release(acts);
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

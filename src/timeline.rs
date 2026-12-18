@@ -199,6 +199,30 @@ impl Timeline {
         b + (secs - t) * bpm / 60.0
     }
 
+    /// Le tempo à un instant (le dernier `tempo` noté avant).
+    pub fn bpm_at(&self, secs: f64) -> f64 {
+        self.knots().iter().rev().find(|k| k.0 <= secs).map_or(120.0, |k| k.2)
+    }
+
+    /// Tous les gestes à leur instant, triés : un geste daté au maître (`à 64 b vol 0.5`) est
+    /// placé à son temps et rendu sans le `à 64`.
+    pub fn events(&self) -> Vec<(f64, String)> {
+        let mut out: Vec<(f64, String)> = Vec::new();
+        for r in &self.rows {
+            let Some((t, body)) = &r.timed else { continue };
+            let w: Vec<&str> = body.split_whitespace().collect();
+            if w.first() == Some(&"à") {
+                if let Some(beat) = w.get(1).and_then(|b| b.parse::<f64>().ok()) {
+                    out.push((self.secs_of(beat).max(*t), w[2..].join(" ")));
+                }
+            } else {
+                out.push((*t, body.clone()));
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0));
+        out
+    }
+
     /// Les points des courbes, triés par instant.
     pub fn points(&self) -> Vec<Point> {
         let mut out = Vec::new();

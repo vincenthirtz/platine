@@ -903,6 +903,15 @@ pub struct Control {
     pub mixing: Option<(usize, usize, f64, f64)>,
     /// Pont codé en cours (avec `mixing`).
     pub bridge: Option<BridgeRun>,
+    /// Séquenceur en « nouveau set » : pour chaque deck, le deck de sa copie de travail et son fichier.
+    pub forks: [Option<(usize, PathBuf)>; DECKS],
+    /// Variations génératives par deck, morphing et montée en cours.
+    pub varies: [Option<Varie>; DECKS],
+    pub morph: Option<Morph>,
+    pub montee: Option<Montee>,
+    /// Ton style (appris sur tes scripts de soirée), et combien de transitions il a choisies.
+    pub style: Option<crate::style::Profile>,
+    style_n: std::cell::Cell<u32>,
     /// Une répétition est en train d'être rendue.
     pub rehearse_busy: Arc<AtomicBool>,
     /// Ce que la transition va changer sur la console, et quand (pour l'affichage).
@@ -1091,6 +1100,12 @@ impl Control {
             fx: [(0, 0.125, 0.8); DECKS],
             mixing: None,
             bridge: None,
+            forks: Default::default(),
+            varies: Default::default(),
+            morph: None,
+            montee: None,
+            style: style_at_start(),
+            style_n: Default::default(),
             rehearse_busy: Arc::new(AtomicBool::new(false)),
             mix_fx: None,
             jump_tempo: None,
@@ -1336,6 +1351,9 @@ impl Control {
         self.after_stems_tick(shared);
         self.edits_tick(shared);
         self.keys_tick(shared);
+        self.varie_tick(shared);
+        self.morph_tick(shared);
+        self.montee_tick(shared);
         self.script_tick();
         const HEARD: f32 = 30.0;
         let mut logged = Vec::new();
@@ -1660,7 +1678,6 @@ impl Control {
     }
 
     fn reload_deck(&mut self, deck: usize, force: bool) {
-        let dual = self.dual();
         let Some(d) = self.decks[deck].as_mut() else { return };
         // Les éditeurs verrouillent parfois le fichier un instant pendant l'écriture.
         let mut src = None;
@@ -1679,6 +1696,14 @@ impl Control {
             return;
         }
         d.last_src = src.clone();
+        let _ = self.apply_src(deck, src, false);
+    }
+
+    /// Fait jouer un code sur le deck `deck` (à la prochaine mesure). `transient` : un code de
+    /// passage (variation, morphing) qui n'est ni écrit dans le fichier ni gardé dans l'historique.
+    fn apply_src(&mut self, deck: usize, src: String, transient: bool) -> bool {
+        let dual = self.dual();
+        let Some(d) = self.decks[deck].as_mut() else { return false };
         let tag = if dual || deck > 0 { format!("[{}] ", deck_letter(deck)) } else { String::new() };
         match lang::parse(&src, d.bank.clone()) {
             Ok(mut set) => {
@@ -1715,6 +1740,7 @@ impl Control {
                     })
                     .collect();
                 match d.restoring.take() {
+                    _ if transient => {}
                     Some(i) if d.history.get(i).is_some_and(|v| v.src == src) => {
                         d.cursor = i;
                         say(format!("  {tag}↶ version #{} remise en place — en lecture à la prochaine mesure", i + 1));
@@ -1738,10 +1764,14 @@ impl Control {
                 self.tx.note(code);
                 let _ = self.tx.send(Cmd::Load { deck, set: Box::new(set) });
                 self.rebuild();
+                true
             }
             Err(e) => {
-                d.error = Some(e.to_string());
+                if !transient {
+                    d.error = Some(e.to_string());
+                }
                 say(format!("  {tag}✗ {e}   (l'ancien code continue de jouer)"));
+                false
             }
         }
     }
@@ -2493,6 +2523,16 @@ impl Control {
             let beat = outm.meta.beat_at(v.secs);
             let mut t = crate::pilot::plan(&out_side, &in_side, p.style, beat / 4.0);
             t.kind = crate::pilot::vary(t.kind, p.style, p.mixes, &out_side, &in_side);
+            // Rien n'impose de transition particulière : on la choisit comme tu les fais.
+            let room = (out_side.beats / 4.0 - t.out_bar as f64).max(1.0) as f32;
+            if t.kind == "fondu"
+                && !t.tempo_jump
+                && let Some((k, b, pct)) = self.style_pick(shared, cd, nd)
+            {
+                t.kind = k;
+                t.bars = b.min(room).max(1.0);
+                t.why = format!("{} ; ton style : {k} ({pct} % de tes transitions)", t.why);
+            }
             if matches!(t.kind, "fondu" | "basses") && p.mixes % 2 == 1 && shared.deck(cd).stems.is_some() && shared.deck(nd).stems.is_some() {
                 t.kind = "stems";
             }
@@ -3506,6 +3546,11 @@ impl Control {
                 return false;
             };
             let (k, b, why) = crate::pilot::choose(&o, &i);
+            // Le choix par défaut (rien de particulier entre les deux morceaux) : ton style d'abord.
+            let (k, b, why) = match (k, self.style_pick(shared, from, to)) {
+                ("basses", Some((s, sb, pct))) => (s, sb, format!("{why} ; ton style : {s} ({pct} % de tes transitions)")),
+                _ => (k, b, why),
+            };
             // Deux morceaux séparés : on passe la main couche par couche plutôt que par les seules basses.
             let (k, why) = if k == "basses" && shared.deck(from).stems.is_some() && shared.deck(to).stems.is_some() { ("stems", format!("{why} ; les deux ont leurs stems : couche par couche")) } else { (k, why) };
             say(format!("  auto → {} : {why}", transition_label(k, b as f64)));
@@ -5582,7 +5627,7 @@ impl Control {
             Some(s) => s.to_string(),
             None if names.len() == 1 => "0".into(),
             None if names.is_empty() => {
-                say("  clavier : aucune entrée MIDI branchée — les touches libres d'un contrôleur ouvert avec --midi-ctl jouent aussi");
+                say("  clavier : aucune entrée MIDI branchée — le clavier virtuel ⌨ VIRTUEL (souris, clavier de l'ordinateur) et les touches libres d'un contrôleur ouvert avec --midi-ctl jouent aussi");
                 return;
             }
             None => {
@@ -6980,6 +7025,10 @@ Morceaux
   transcris a [4]          batterie, basse, accords, mélodie et chant de la phrase en cours, en set .dj calé sur le morceau, chargé sur un deck libre
   essai [fondu] [a b] [16]  répète la transition dans le casque (rendue depuis l'état d'ici, la salle n'entend rien) | essai stop
   pontcode a b [16]        pont codé : un set .dj rejoue la batterie, la basse et les accords de A puis de B pendant que A part et que B entre (accord pivot si les tonalités se heurtent)
+  montee [a] [4] | off       montée codée (caisse claire qui se resserre, riser, un temps de silence) qui finit pile sur le prochain drop de A
+  varie c [0.3] [toutes 8]  le set de C varie tout seul autour de son code (coups ajoutés, enlevés, déplacés, notes qui bougent) | varie c off | varie c garde
+  morph c d [8] | morph off  le set de C se transforme pas à pas en celui de D (ou en un fichier .dj) : motifs, réglages et tempo glissent
+  style | style apprends [dossier] | on | off  Platine relit tes scripts de soirée (.mix) et apprend tes transitions : le pilote et AUTO choisissent comme toi
   edit a [long|court|intro x2|break 0|3 16]  edit DJ du morceau (sections : `edit a`), en FLAC dans « Edits Platine », même grille, chargé sur A s'il ne joue pas
   clavier a lead [saw]     ton clavier MIDI joue la piste `lead` du set de A (créée au besoin) ; les touches libres du contrôleur aussi
   clavier rec [4] | rec off | efface  boucle de 4 mesures : ce que tu joues est quantifié et écrit dans le set à chaque tour | fin | prise effacée
@@ -7835,6 +7884,54 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
                 c.bridge(decks.first().copied(), decks.get(1).copied(), nums.first().copied().unwrap_or(16), shared);
             }
         }
+        ["montee" | "montée" | "build" | "buildup", "off" | "stop"] => c.montee_stop(shared),
+        ["montee" | "montée" | "build" | "buildup", rest @ ..] if rest.len() <= 2 => {
+            let decks: Vec<usize> = rest.iter().filter_map(|w| deck_of(w)).collect();
+            let nums: Vec<u32> = rest.iter().filter_map(|w| w.parse::<u32>().ok()).collect();
+            if decks.len() + nums.len() != rest.len() || decks.len() > 1 || nums.len() > 1 {
+                say("  usage : montee [a] [4] — une montée codée qui finit pile sur le prochain drop (montee off pour l'annuler)");
+            } else {
+                c.montee(decks.first().copied(), nums.first().copied().unwrap_or(4), shared);
+            }
+        }
+        ["varie" | "variations" | "vary", w, "off" | "stop" | "origine" | "origin"] if deck_of(w).is_some() => c.varie_stop(deck_of(w).unwrap_or(0), false),
+        ["varie" | "variations" | "vary", w, "garde" | "keep"] if deck_of(w).is_some() => c.varie_stop(deck_of(w).unwrap_or(0), true),
+        ["varie" | "variations" | "vary", w, rest @ ..] if deck_of(w).is_some() && rest.len() <= 3 => {
+            let mut audace = 0.3f32;
+            let mut every = 8u32;
+            let mut ok = true;
+            let mut i = 0;
+            while i < rest.len() {
+                match (rest[i], rest.get(i + 1).and_then(|n| n.parse::<u32>().ok())) {
+                    ("toutes" | "every" | "chaque", Some(n)) => {
+                        every = n;
+                        i += 2;
+                    }
+                    (x, _) => {
+                        match x.trim_end_matches('%').parse::<f32>() {
+                            Ok(a) => audace = if a > 1.0 { a / 100.0 } else { a },
+                            Err(_) => ok = false,
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            if ok {
+                c.varie(deck_of(w).unwrap_or(0), audace, every, shared);
+            } else {
+                say("  usage : varie c [0.3] [toutes 8] | varie c off | varie c garde");
+            }
+        }
+        ["varie" | "variations" | "vary", ..] => say("  usage : varie c [0.3] [toutes 8] — le set varie tout seul autour de son code | varie c off (retour au code) | varie c garde (écrit la variation)"),
+        ["morph" | "morphing", "off" | "stop"] => c.morph_stop(),
+        ["morph" | "morphing", w, to @ .., n] if deck_of(w).is_some() && !to.is_empty() && n.parse::<u32>().is_ok() => c.morph_start(deck_of(w).unwrap_or(0), &to.join(" "), n.parse().unwrap_or(8), shared),
+        ["morph" | "morphing", w, to @ ..] if deck_of(w).is_some() && !to.is_empty() => c.morph_start(deck_of(w).unwrap_or(0), &to.join(" "), 8, shared),
+        ["morph" | "morphing", ..] => say("  usage : morph c d [8] | morph c \"autre set.dj\" [8] — le set de C se transforme pas à pas | morph off"),
+        ["style"] => c.style_show(),
+        ["style", "apprends" | "apprendre" | "learn", dir @ ..] => c.style_learn((!dir.is_empty()).then(|| dir.join(" ")).as_deref().map(|d| d.trim_matches('"'))),
+        ["style", "on"] => c.style_set(true),
+        ["style", "off"] => c.style_set(false),
+        ["style", ..] => say("  usage : style (ce que Platine a appris) | style apprends [dossier des scripts .mix] | style on | style off"),
         ["transcris" | "transcrire" | "transcribe", w, rest @ ..] if rest.len() <= 1 => match (deck_of(w), rest.first().map_or(Some(4), |n| n.parse::<u32>().ok())) {
             (Some(d), Some(b)) => c.transcribe(d, b, shared),
             _ => say("  usage : transcris a [4] — batterie, basse, accords, mélodie et chant de la phrase en cours écrits en set .dj"),
@@ -8084,10 +8181,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 113] = [
+            const CMDS: [&str; 117] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai", "montee", "varie", "morph", "style",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),
@@ -8096,6 +8193,443 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
         }
     }
     false
+}
+
+/// Variations génératives d'un set (`varie c`) : toutes les `every` mesures, une nouvelle
+/// variation du code du fichier (jamais écrite dedans).
+pub struct Varie {
+    /// Le code du fichier, d'où part chaque variation.
+    pub base: String,
+    pub audace: f32,
+    pub every: u32,
+    /// Temps du maître où entre la prochaine variation.
+    next: f64,
+    n: u64,
+    /// La variation qui joue, et ce qu'elle a changé.
+    pub playing: String,
+    pub last: Vec<String>,
+}
+
+/// Morphing en cours (`morph c d 8`) : le set du deck glisse vers un autre, mesure par mesure.
+pub struct Morph {
+    pub deck: usize,
+    from: String,
+    to: String,
+    pub bars: u32,
+    /// Temps du maître de la première mesure, et la prochaine étape (1 … bars).
+    start: f64,
+    step: u32,
+    pub label: String,
+}
+
+/// Montée en cours (`montee`) : le deck de son code (éjecté après le drop) et sa tranche d'avant.
+pub struct Montee {
+    pub deck: usize,
+    pub drop: f64,
+    keep: (f32, u8),
+}
+
+/// Le style par défaut : rien d'appris tant qu'on n'a pas lancé `style apprends`.
+fn style_at_start() -> Option<crate::style::Profile> {
+    if cfg!(test) { None } else { crate::style::Profile::load(&crate::style::Profile::file()) }
+}
+
+impl Control {
+    // ─── Séquenceur : sur le set, ou sur une copie dans un autre deck ───────
+
+    /// La copie de travail du set du deck `deck` : faite au premier besoin à côté de l'original
+    /// (`… (copie).dj`) et chargée sur un deck libre, en face sur le crossfader (ou muette si
+    /// l'original n'est sur aucun côté) ; c'est elle que le séquenceur modifie ensuite.
+    pub fn fork_deck(&mut self, deck: usize) -> Result<usize, String> {
+        if let Some((k, p)) = &self.forks[deck]
+            && self.decks[*k].as_ref().is_some_and(|f| f.path == *p)
+        {
+            return Ok(*k);
+        }
+        let f = self.decks[deck].as_ref().ok_or("pas de set sur ce deck")?;
+        let src = std::fs::read_to_string(&f.path).map_err(|e| format!("{} : {e}", f.path.display()))?;
+        let dir = f.path.parent().map(Path::to_path_buf).unwrap_or_else(|| self.sets_dir());
+        let stem = f.path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_else(|| "set".into());
+        let k = (0..DECKS)
+            .find(|&k| k != deck && self.media[k].is_none() && self.decks[k].is_none() && self.input_deck != Some(k))
+            .ok_or("nouveau set : aucun deck libre (éjecte-en un, ou modifie le set qui joue)")?;
+        let file = (1..1000)
+            .map(|n| dir.join(if n == 1 { format!("{stem} (copie).dj") } else { format!("{stem} (copie {n}).dj") }))
+            .find(|p| !p.exists())
+            .ok_or("nouveau set : trop de copies")?;
+        std::fs::write(&file, &src).map_err(|e| format!("{} : {e}", file.display()))?;
+        let (assign, vol) = match self.strips[deck].assign {
+            SIDE_A => (SIDE_B, 1.0),
+            SIDE_B => (SIDE_A, 1.0),
+            _ => (THRU, 0.0),
+        };
+        let keep = (self.strips[k].vol, self.strips[k].assign);
+        self.set_assign(k, assign);
+        self.set_vol(k, vol);
+        if let Err(e) = self.load(k, &file) {
+            self.set_vol(k, keep.0);
+            self.set_assign(k, keep.1);
+            return Err(e);
+        }
+        let path = self.decks[k].as_ref().map(|f| f.path.clone()).unwrap_or(file.clone());
+        self.forks[deck] = Some((k, path));
+        let name = file.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let how = if vol > 0.0 { "de l'autre côté du crossfader : amène-le quand il est prêt".to_string() } else { "volume à 0 : monte son fader quand il est prêt".to_string() };
+        say(format!("  séquenceur : nouveau set « {name} » sur {} — {how}", deck_letter(k)));
+        Ok(k)
+    }
+
+    /// Le séquenceur pose une piste : sur le set du deck (`fork` faux) ou sur sa copie de travail.
+    pub fn steps_edit(&mut self, deck: usize, fork: bool, track: &str, steps: &[Option<String>]) -> Result<usize, String> {
+        let target = if fork { self.fork_deck(deck)? } else { deck };
+        self.write_steps(target, track, steps)?;
+        Ok(target)
+    }
+
+    // ─── Montée codée avant un drop ─────────────────────────────────────────
+
+    /// `montee [a] [4]` : une montée codée de `bars` mesures (caisse claire qui se resserre,
+    /// riser, un temps de silence) qui finit pile sur le prochain drop du morceau de `deck` (ou
+    /// de celui qui s'entend) ; sans drop repéré, elle part à la prochaine mesure. Le morceau
+    /// passe peu à peu au passe-haut et se tait le dernier temps ; au drop, tout revient.
+    pub fn montee(&mut self, deck: Option<usize>, bars: u32, shared: &Shared) -> bool {
+        let bars = bars.clamp(2, 16);
+        if !shared.running.load(Ordering::Relaxed) {
+            say("  montée : le maître ne tourne pas (play)");
+            return false;
+        }
+        if self.montee.is_some() {
+            say("  montée : il y en a déjà une en cours");
+            return false;
+        }
+        let now = shared.pos_now() * 4.0;
+        let under = deck.or_else(|| self.mix_target(shared).map(|(d, _)| d)).filter(|&d| self.media[d].as_ref().is_some_and(|m| !m.loading) && shared.deck(d).playing);
+        let mut drop = None;
+        let mut name = "maître".to_string();
+        if let Some(d) = under
+            && let Some(m) = self.media[d].as_ref()
+        {
+            name = m.name.clone();
+            let here = m.meta.beat_at(shared.deck(d).secs);
+            if let Some(s) = m.parts.as_ref() {
+                drop = s
+                    .sections
+                    .iter()
+                    .filter(|x| x.part == crate::structure::Part::Drop)
+                    .map(|x| ((now + x.bar as f64 * 4.0 - here) / 4.0).round() * 4.0)
+                    .find(|b| *b - now >= bars as f64 * 4.0 + 1.0);
+            }
+        }
+        let drop = match drop {
+            Some(b) => b,
+            None => {
+                if under.is_some() {
+                    say("  montée : pas de drop repéré plus loin dans le morceau — elle part à la prochaine mesure");
+                }
+                ((now + 1.0) / 4.0).ceil() * 4.0 + bars as f64 * 4.0
+            }
+        };
+        let start = drop - bars as f64 * 4.0;
+        let Some(c) = (0..DECKS).find(|&k| Some(k) != under && self.media[k].is_none() && self.decks[k].is_none() && self.input_deck != Some(k)) else {
+            say("  montée : il faut un deck libre pour son code (`eject c`)");
+            return false;
+        };
+        let bpm = shared.bpm() as f64;
+        let src = crate::montee::build_dj(bars, (start / 4.0).round() as i64, bpm, &name);
+        let dir = self.sets_dir();
+        let short: String = crate::remix::file_safe(&name).chars().take(30).collect::<String>().trim().to_string();
+        let file = dir.join(format!("montée — {short}.dj"));
+        if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&file, &src)) {
+            say(format!("  ✗ montée : {} : {e}", file.display()));
+            return false;
+        }
+        let keep = (self.strips[c].vol, self.strips[c].assign);
+        self.set_vol(c, 0.0);
+        self.set_assign(c, THRU);
+        if let Err(e) = self.load(c, &file) {
+            self.set_vol(c, keep.0);
+            self.set_assign(c, keep.1);
+            say(format!("  ✗ montée : {e}"));
+            return false;
+        }
+        // Le code s'entend de la première mesure de la montée jusqu'à la fin de celle du drop.
+        self.timed(start, Timed::Deck(c, DeckOp::Vol(0.8)));
+        self.timed(drop + 3.9, Timed::Deck(c, DeckOp::Vol(0.0)));
+        if let Some(d) = under {
+            let (f0, v0) = (self.strips[d].filter, self.strips[d].vol);
+            let n = bars * 4;
+            for k in 1..=n {
+                let x = f0 + (0.5f32.max(f0) - f0) * k as f32 / n as f32;
+                self.timed(start + k as f64 - 1.0, Timed::Deck(d, DeckOp::Filter(x)));
+            }
+            self.timed(drop - 1.0, Timed::Deck(d, DeckOp::Vol(0.0)));
+            self.timed(drop, Timed::Deck(d, DeckOp::Filter(f0)));
+            self.timed(drop, Timed::Deck(d, DeckOp::Vol(v0)));
+        }
+        self.montee = Some(Montee { deck: c, drop, keep });
+        let wait = (start - now) * 60.0 / bpm.max(1.0);
+        let on = under.map(|d| format!(" sur {}", deck_letter(d))).unwrap_or_default();
+        say(format!("  ▲ montée de {bars} mesures{on} : départ dans {}, drop dans {} (code sur {})", clock(wait), clock((drop - now) * 60.0 / bpm.max(1.0)), deck_letter(c)));
+        true
+    }
+
+    /// Annule la montée en cours (son code s'éjecte, le morceau revient tout de suite).
+    pub fn montee_stop(&mut self, shared: &Shared) {
+        let Some(m) = self.montee.take() else {
+            say("  montée : aucune en cours");
+            return;
+        };
+        let _ = shared;
+        self.montee_end(m);
+        say("  montée annulée (les gestes déjà programmés sur le morceau passent quand même : `filter`/`vol` pour reprendre la main)");
+    }
+
+    fn montee_end(&mut self, m: Montee) {
+        if self.decks[m.deck].is_some() {
+            self.eject(m.deck);
+        }
+        self.set_vol(m.deck, m.keep.0);
+        self.set_assign(m.deck, m.keep.1);
+    }
+
+    fn montee_tick(&mut self, shared: &Shared) {
+        let Some(m) = self.montee.as_ref() else { return };
+        // Le code a été remplacé ou éjecté entre-temps : la montée n'est plus à nous.
+        if self.decks[m.deck].is_none() {
+            self.montee = None;
+            return;
+        }
+        if shared.pos_now() * 4.0 >= m.drop + 3.95
+            && let Some(m) = self.montee.take()
+        {
+            self.montee_end(m);
+        }
+    }
+
+    // ─── Variations génératives ─────────────────────────────────────────────
+
+    /// `varie c [0.3] [toutes 8]` : toutes les `every` mesures, le set du deck joue une nouvelle
+    /// variation de son code (quelques coups ajoutés, enlevés, déplacés, une note qui bouge) ;
+    /// le fichier ne change pas.
+    pub fn varie(&mut self, d: usize, audace: f32, every: u32, shared: &Shared) {
+        let Some(f) = self.decks[d].as_ref() else {
+            say(format!("  varie : pas de set .dj sur {}", deck_letter(d)));
+            return;
+        };
+        let base = f.last_src.clone();
+        let mut probe = crate::varie::Rng::new(1);
+        if crate::varie::mutate(&base, 1.0, &mut probe, None).1.is_empty() {
+            say(format!("  varie : rien à faire varier sur {} (aucune piste à motif simple)", deck_letter(d)));
+            return;
+        }
+        if self.morph.as_ref().is_some_and(|m| m.deck == d) {
+            self.morph = None;
+            say("  morphing arrêté (les variations prennent la main)");
+        }
+        let now = shared.pos_now() * 4.0;
+        let (audace, every) = (audace.clamp(0.05, 1.0), every.clamp(1, 64));
+        self.varies[d] = Some(Varie { base: base.clone(), audace, every, next: ((now + 0.5) / 4.0).ceil() * 4.0, n: 0, playing: base, last: Vec::new() });
+        say(format!(
+            "  ✱ {} varie : audace {:.0} %, une variation toutes les {every} mesure{} — `varie {} off` pour revenir au code, `varie {} garde` pour l'écrire",
+            deck_letter(d),
+            audace * 100.0,
+            if every > 1 { "s" } else { "" },
+            deck_letter(d).to_ascii_lowercase(),
+            deck_letter(d).to_ascii_lowercase()
+        ));
+    }
+
+    /// `varie c off` : retour au code du fichier ; `garde` : la variation qui joue est écrite dedans.
+    pub fn varie_stop(&mut self, d: usize, keep: bool) {
+        let Some(v) = self.varies[d].take() else {
+            say(format!("  varie : {} ne varie pas", deck_letter(d)));
+            return;
+        };
+        if keep && v.playing != v.base {
+            match self.save_set_src(d, &v.playing) {
+                Ok(()) => say(format!("  ✱ {} : variation gardée (écrite dans le fichier)", deck_letter(d))),
+                Err(e) => say(format!("  ✗ {e}")),
+            }
+        } else {
+            let _ = self.apply_src(d, v.base, true);
+            say(format!("  ✱ {} : retour au code du fichier, à la prochaine mesure", deck_letter(d)));
+        }
+    }
+
+    fn varie_tick(&mut self, shared: &Shared) {
+        if !shared.running.load(Ordering::Relaxed) || self.varies.iter().all(Option::is_none) {
+            return;
+        }
+        let now = shared.pos_now() * 4.0;
+        let key = self.harmony_key(shared);
+        for d in 0..DECKS {
+            let Some(file) = self.decks[d].as_ref().map(|f| f.last_src.clone()) else {
+                self.varies[d] = None;
+                continue;
+            };
+            let Some(v) = self.varies[d].as_mut() else { continue };
+            // Le fichier a changé (éditeur, séquenceur) : on varie autour du nouveau code.
+            if v.base != file {
+                v.base = file;
+            }
+            if now < v.next - 0.5 {
+                continue;
+            }
+            v.n += 1;
+            v.next = if now > v.next { ((now + 0.5) / 4.0).ceil() * 4.0 } else { v.next } + v.every as f64 * 4.0;
+            let mut rng = crate::varie::Rng::new(0x5eed ^ v.n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (d as u64) << 56);
+            let (src, what) = crate::varie::mutate(&v.base, v.audace, &mut rng, key);
+            v.playing = src.clone();
+            v.last = what.clone();
+            let n = v.n;
+            if self.apply_src(d, src, true) {
+                say(format!("  ✱ {} variation {n} : {}", deck_letter(d), what.join(" · ")));
+            }
+        }
+    }
+
+    // ─── Morphing entre deux sets ───────────────────────────────────────────
+
+    /// `morph c d 8` (ou `morph c "autre.dj" 8`) : le set de C se transforme en `to` sur `bars`
+    /// mesures, un pas par mesure (motifs, réglages, tempo). Le fichier de C ne change pas.
+    pub fn morph_start(&mut self, d: usize, to: &str, bars: u32, shared: &Shared) {
+        let Some(f) = self.decks[d].as_ref() else {
+            say(format!("  morph : pas de set .dj sur {}", deck_letter(d)));
+            return;
+        };
+        let from = self.varies[d].as_ref().map_or_else(|| f.last_src.clone(), |v| v.playing.clone());
+        let (target, label) = match deck_of(to) {
+            Some(k) if k != d => match self.decks[k].as_ref() {
+                Some(g) => (g.last_src.clone(), format!("le set de {}", deck_letter(k))),
+                None => {
+                    say(format!("  morph : pas de set .dj sur {}", deck_letter(k)));
+                    return;
+                }
+            },
+            Some(_) => {
+                say("  morph : vers un autre deck, ou un fichier .dj");
+                return;
+            }
+            None => {
+                let p = PathBuf::from(to.trim_matches('"'));
+                let p = if p.is_absolute() || p.exists() { p } else { self.sets_dir().join(&p) };
+                let p = if p.extension().is_none() { p.with_extension("dj") } else { p };
+                match std::fs::read_to_string(&p) {
+                    Ok(s) => (s, format!("« {} »", p.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default())),
+                    Err(e) => {
+                        say(format!("  morph : {} : {e}", p.display()));
+                        return;
+                    }
+                }
+            }
+        };
+        let bank = f.bank.clone();
+        if let Err(e) = lang::parse(&target, bank) {
+            say(format!("  morph : le set d'arrivée ne se lit pas : {e}"));
+            return;
+        }
+        if self.varies[d].take().is_some() {
+            say(format!("  variations de {} arrêtées (le morphing prend la main)", deck_letter(d)));
+        }
+        let bars = bars.clamp(1, 64);
+        let now = shared.pos_now() * 4.0;
+        let start = ((now + 0.5) / 4.0).ceil() * 4.0;
+        say(format!("  ⇝ {} se transforme en {label} sur {bars} mesure{} — `morph off` pour revenir", deck_letter(d), if bars > 1 { "s" } else { "" }));
+        self.morph = Some(Morph { deck: d, from, to: target, bars, start, step: 1, label });
+    }
+
+    pub fn morph_stop(&mut self) {
+        let Some(m) = self.morph.take() else {
+            say("  morph : aucun en cours");
+            return;
+        };
+        let src = self.decks[m.deck].as_ref().map(|f| f.last_src.clone()).unwrap_or(m.from);
+        let _ = self.apply_src(m.deck, src, true);
+        say(format!("  ⇝ morphing arrêté : {} revient à son code, à la prochaine mesure", deck_letter(m.deck)));
+    }
+
+    fn morph_tick(&mut self, shared: &Shared) {
+        let Some(m) = self.morph.as_mut() else { return };
+        if self.decks[m.deck].is_none() {
+            self.morph = None;
+            return;
+        }
+        let now = shared.pos_now() * 4.0;
+        let at = m.start + (m.step as f64 - 1.0) * 4.0;
+        if !shared.running.load(Ordering::Relaxed) || now < at - 0.5 {
+            return;
+        }
+        let x = m.step as f32 / m.bars as f32;
+        let src = crate::varie::morph(&m.from, &m.to, x, 0x6d6f_7270 ^ m.start.to_bits());
+        let (d, step, bars, done) = (m.deck, m.step, m.bars, m.step >= m.bars);
+        let label = m.label.clone();
+        m.step += 1;
+        if done {
+            self.morph = None;
+        }
+        if self.apply_src(d, src, true) {
+            if done {
+                say(format!("  ⇝ {} joue {label} (morphing fini ; le fichier de {} n'a pas changé : `reload` pour y revenir)", deck_letter(d), deck_letter(d)));
+            } else if step % 2 == 0 || bars <= 4 {
+                say(format!("  ⇝ {} : {:.0} %", deck_letter(d), x * 100.0));
+            }
+        }
+    }
+
+    // ─── Le style du DJ ─────────────────────────────────────────────────────
+
+    /// `style apprends [dossier]` : relit les scripts de soirée (`.mix`) et apprend tes transitions.
+    pub fn style_learn(&mut self, dir: Option<&str>) {
+        let dir = dir.map(PathBuf::from).unwrap_or_else(rec_dir);
+        let files = crate::style::scripts_in(&dir);
+        if files.is_empty() {
+            say(format!("  style : aucun script de soirée (.mix) dans {} — `script on` pendant un mix pour en écrire", dir.display()));
+            return;
+        }
+        let texts: Vec<String> = files.iter().filter_map(|p| std::fs::read_to_string(p).ok()).collect();
+        let p = crate::style::Profile::learn(&texts);
+        if p.kinds.is_empty() {
+            say(format!("  style : {} script(s) lus, mais aucune transition retrouvée", texts.len()));
+            return;
+        }
+        if let Err(e) = p.save(&crate::style::Profile::file()) {
+            say(format!("  ! style : {e}"));
+        }
+        self.style = Some(p);
+        self.style_show();
+    }
+
+    pub fn style_show(&self) {
+        let Some(p) = self.style.as_ref() else {
+            say("  style : rien d'appris (`style apprends` relit tes scripts de soirée)");
+            return;
+        };
+        let total = p.total().max(1);
+        let list: Vec<String> = p.kinds.iter().map(|(k, n, b)| format!("{k} {} % ({} mes.)", n * 100 / total, b)).collect();
+        say(format!("  style ({} transitions, {} soirée(s), {}) : {}", p.total(), p.scripts, if p.on { "le pilote et AUTO s'en servent" } else { "coupé" }, list.join(" · ")));
+    }
+
+    pub fn style_set(&mut self, on: bool) {
+        let Some(p) = self.style.as_mut() else {
+            say("  style : rien d'appris (`style apprends`)");
+            return;
+        };
+        p.on = on;
+        if let Err(e) = p.save(&crate::style::Profile::file()) {
+            say(format!("  ! style : {e}"));
+        }
+        say(format!("  style {}", if on { "en marche : le pilote et AUTO choisissent comme toi" } else { "coupé" }));
+    }
+
+    /// Une transition comme tu les fais (si le style est appris et en marche) : genre, mesures, part (%).
+    fn style_pick(&self, shared: &Shared, from: usize, to: usize) -> Option<(&'static str, f32, u32)> {
+        let p = self.style.as_ref().filter(|p| p.on)?;
+        let stems = shared.deck(from).stems.is_some() && shared.deck(to).stems.is_some();
+        let (k, b, pct) = p.pick(self.style_n.get(), |k| !matches!(k, "pont" | "auto" | "drop") && (k != "stems" || stems))?;
+        let k = TRANSITIONS.iter().copied().find(|x| *x == k)?;
+        self.style_n.set(self.style_n.get() + 1);
+        Some((k, b, pct))
+    }
 }
 
 pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), String> {
@@ -9850,6 +10384,192 @@ mod tests {
         c.keys_off();
         assert!(c.keys.is_none());
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Séquenceur : sur le set qui joue, ou sur une copie chargée sur un deck libre (en face sur le
+    /// crossfader), réutilisée ensuite ; une nouvelle copie si la première a été éjectée.
+    #[test]
+    fn sequenceur_sur_le_set_ou_nouveau_set() {
+        let dir = std::env::temp_dir().join(format!("platine-fork-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let set = dir.join("monset.dj");
+        let v1 = "bpm 120\nkick \"bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~\"\n";
+        std::fs::write(&set, v1).unwrap();
+        let (tx, _rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        c.load(0, &set).unwrap();
+        c.set_assign(0, SIDE_A);
+        let mut steps: Vec<Option<String>> = (0..16).map(|i| (i % 4 == 0).then(|| "bd".to_string())).collect();
+        steps[2] = Some("bd".into());
+        let k = c.steps_edit(0, true, "kick", &steps).unwrap();
+        assert_eq!(k, 1, "la copie sur le premier deck libre");
+        assert_eq!(std::fs::read_to_string(&set).unwrap(), v1, "le set qui joue n'a pas changé");
+        let copy = dir.join("monset (copie).dj");
+        let cs = std::fs::read_to_string(&copy).unwrap();
+        assert!(cs.contains("bd ~ bd ~ bd"), "{cs}");
+        assert_eq!(c.decks[1].as_ref().unwrap().path, std::fs::canonicalize(&copy).unwrap());
+        assert_eq!((c.strips[1].assign, c.strips[1].vol), (SIDE_B, 1.0), "en face sur le crossfader");
+        // Deuxième coup : la même copie.
+        steps[6] = Some("bd".into());
+        assert_eq!(c.steps_edit(0, true, "kick", &steps).unwrap(), 1);
+        assert!(!dir.join("monset (copie 2).dj").exists());
+        let kick = |p: &Path| crate::steps::rows(&std::fs::read_to_string(p).unwrap()).into_iter().find(|r| r.name == "kick").and_then(|r| crate::steps::to_steps(&r.pattern));
+        assert_eq!(kick(&copy), Some(steps.clone()), "la copie a les deux coups");
+        // Sur le set : c'est l'original qui change.
+        assert_eq!(c.steps_edit(0, false, "kick", &steps).unwrap(), 0);
+        assert_ne!(std::fs::read_to_string(&set).unwrap(), v1);
+        // Copie éjectée : une nouvelle, numérotée.
+        c.eject(1);
+        assert_eq!(c.steps_edit(0, true, "kick", &steps).unwrap(), 1);
+        assert!(dir.join("monset (copie 2).dj").exists());
+        // Sans deck libre : refusé, rien n'est écrit.
+        for d in 2..DECKS {
+            let f = dir.join(format!("autre{d}.dj"));
+            std::fs::write(&f, v1).unwrap();
+            c.load(d, &f).unwrap();
+        }
+        c.eject(1);
+        c.load(1, &dir.join("autre2.dj")).unwrap_err();
+        let f1 = dir.join("autre1.dj");
+        std::fs::write(&f1, v1).unwrap();
+        c.load(1, &f1).unwrap();
+        assert!(c.steps_edit(0, true, "kick", &steps).unwrap_err().contains("aucun deck libre"));
+        assert!(!dir.join("monset (copie 3).dj").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Variations : en mémoire, juste avant la mesure, sans toucher au fichier ni à l'historique ;
+    /// retour au code, ou variation gardée. Morphing : un pas par mesure jusqu'au set d'arrivée.
+    #[test]
+    fn variations_et_morphing_en_direct() {
+        let dir = std::env::temp_dir().join(format!("platine-varie-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (a, b) = (dir.join("a.dj"), dir.join("b.dj"));
+        let va = "bpm 120\nkick \"bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~\"\nhats \"~ hh ~ hh ~ hh ~ hh ~ hh ~ hh ~ hh ~ hh\"\n";
+        std::fs::write(&a, va).unwrap();
+        std::fs::write(&b, "bpm 124\nkick \"bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~\"\npad saw \"c3 ~ ~ ~ ~ ~ ~ ~ eb3 ~ ~ ~ ~ ~ ~ ~\"\n").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        c.load(0, &a).unwrap();
+        c.load(1, &b).unwrap();
+        let sh = Shared::new();
+        sh.running.store(true, Ordering::SeqCst);
+        let loads = |rx: &Receiver<Cmd>| rx.try_iter().filter_map(|m| if let Cmd::Load { deck: 0, set } = m { Some(set) } else { None }).collect::<Vec<_>>();
+        let _ = loads(&rx);
+        sh.test_pos(2.1);
+        c.varie(0, 0.5, 4, &sh);
+        c.tick(&sh, 0.0);
+        assert!(loads(&rx).is_empty(), "rien avant la fin de la mesure");
+        sh.test_pos(2.9);
+        c.tick(&sh, 0.0);
+        assert_eq!(loads(&rx).len(), 1, "la variation part juste avant la mesure");
+        let v = c.varies[0].as_ref().unwrap();
+        assert_ne!(v.playing, va);
+        assert!(!v.last.is_empty());
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), va, "le fichier ne change pas");
+        assert_eq!(c.decks[0].as_ref().unwrap().history.len(), 1, "ni l'historique");
+        c.tick(&sh, 0.0);
+        assert!(loads(&rx).is_empty(), "une seule par période");
+        c.varie_stop(0, false);
+        assert_eq!(loads(&rx).len(), 1, "retour au code");
+        assert!(c.varies[0].is_none());
+        c.varie(0, 0.5, 4, &sh);
+        sh.test_pos(3.9);
+        c.tick(&sh, 0.0);
+        let kept = c.varies[0].as_ref().unwrap().playing.clone();
+        c.varie_stop(0, true);
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), kept, "variation gardée dans le fichier");
+        assert_eq!(c.decks[0].as_ref().unwrap().history.len(), 2);
+        std::fs::write(&a, va).unwrap();
+        c.reload(false);
+        let _ = loads(&rx);
+        // Morphing de A vers le set de B en 2 mesures.
+        sh.test_pos(5.2);
+        c.morph_start(0, "b", 2, &sh);
+        c.tick(&sh, 0.0);
+        assert!(loads(&rx).is_empty());
+        sh.test_pos(5.92);
+        c.tick(&sh, 0.0);
+        let half = loads(&rx);
+        assert_eq!(half.len(), 1, "premier pas");
+        sh.test_pos(6.92);
+        c.tick(&sh, 0.0);
+        let end = loads(&rx);
+        assert_eq!(end.len(), 1, "dernier pas");
+        assert!(c.morph.is_none(), "fini");
+        assert!(end[0].tracks.iter().any(|t| t.name == "pad"), "A joue le set de B");
+        assert!(!end[0].tracks.iter().any(|t| t.name == "hats"));
+        assert_eq!(std::fs::read_to_string(&a).unwrap(), va);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Montée : calée pour finir sur le prochain drop du morceau, code sur un deck libre muet
+    /// jusqu'au départ, passe-haut qui monte sur le morceau, silence du dernier temps, tout revient
+    /// au drop ; le deck du code s'éjecte à la fin de la mesure du drop.
+    #[test]
+    fn montee_jusqu_au_drop() {
+        use crate::structure::{Part, Section, Structure};
+        let dir = std::env::temp_dir().join(format!("platine-montee-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let mut c = Control::new(tx, false, Vec::new());
+        // Un set ailleurs (D) : les sets écrits vont dans son dossier, jamais chez l'utilisateur.
+        let other = dir.join("autre.dj");
+        std::fs::write(&other, "bpm 120\nkick \"bd*4\"\n").unwrap();
+        c.load(3, &other).unwrap();
+        let parts = Structure { bars: 32, sections: vec![Section { bar: 0, bars: 16, part: Part::Main }, Section { bar: 16, bars: 16, part: Part::Drop }] };
+        let meta = media::Meta { bpm: 120.0, ..Default::default() };
+        c.media[0] = Some(TrackDeck { path: dir.join("a.wav"), name: "a".into(), meta, secs: 64.0, loading: false, wave: None, parts: Some(Arc::new(parts)) });
+        let sh = Shared::new();
+        sh.running.store(true, Ordering::SeqCst);
+        sh.test_deck(0, 120.0, true, true);
+        sh.test_secs(0, 16.0);
+        sh.test_pos(10.0);
+        c.set_vol(0, 0.9);
+        let _ = rx.try_iter().count();
+        assert!(c.montee(Some(0), 4, &sh));
+        let m = c.montee.as_ref().unwrap();
+        assert_eq!((m.deck, m.drop), (1, 72.0), "le drop du morceau (mesure 16) tombe au temps 72 du maître");
+        let file = dir.join("montée — a.dj");
+        let src = std::fs::read_to_string(&file).unwrap();
+        assert!(c.decks[1].as_ref().is_some_and(|f| f.error.is_none()), "{src}");
+        assert_eq!(c.strips[1].assign, THRU);
+        let all: Vec<Cmd> = rx.try_iter().collect();
+        let at = |d: usize, f: &dyn Fn(&DeckOp) -> bool| all.iter().filter_map(|m| if let Cmd::At { beat, what: Timed::Deck(k, op) } = m { (*k == d && f(op)).then_some(*beat) } else { None }).collect::<Vec<_>>();
+        assert_eq!(at(1, &|o| matches!(o, DeckOp::Vol(v) if *v > 0.5)), [56.0], "le code s'entend à partir du départ");
+        let filt = at(0, &|o| matches!(o, DeckOp::Filter(x) if *x > 0.0));
+        assert_eq!((filt.first(), filt.len()), (Some(&56.0), 16), "le passe-haut monte sur les 16 temps");
+        assert_eq!(at(0, &|o| matches!(o, DeckOp::Vol(v) if *v == 0.0)), [71.0], "silence du dernier temps");
+        assert_eq!(at(0, &|o| matches!(o, DeckOp::Vol(v) if (*v - 0.9).abs() < 1e-6)), [72.0], "tout revient au drop");
+        assert!(!c.montee(Some(0), 4, &sh), "une seule à la fois");
+        sh.test_pos(18.0);
+        c.tick(&sh, 0.0);
+        assert!(c.montee.is_some());
+        sh.test_pos(18.995);
+        c.tick(&sh, 0.0);
+        assert!(c.montee.is_none() && c.decks[1].is_none(), "le code s'éjecte après le drop");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Le style choisit parmi tes transitions celles qui sont possibles (pas de stems sans stems).
+    #[test]
+    fn style_choisit_comme_toi() {
+        let mut c = test_control(&[]);
+        let sh = Shared::new();
+        assert!(c.style_pick(&sh, 0, 1).is_none(), "rien d'appris : rien d'imposé");
+        c.style = Some(crate::style::Profile { kinds: vec![("stems".into(), 9, 8.0), ("filtre".into(), 1, 4.0)], scripts: 1, on: true });
+        for _ in 0..5 {
+            assert_eq!(c.style_pick(&sh, 0, 1), Some(("filtre", 4.0, 100)), "sans stems, seulement le filtre");
+        }
+        sh.test_stems(0, [1.0; 4]);
+        sh.test_stems(1, [1.0; 4]);
+        let picks: Vec<&str> = (0..10).filter_map(|_| c.style_pick(&sh, 0, 1)).map(|p| p.0).collect();
+        assert_eq!(picks.iter().filter(|k| **k == "stems").count(), 9, "{picks:?}");
+        c.style.as_mut().unwrap().on = false;
+        assert!(c.style_pick(&sh, 0, 1).is_none());
     }
 
     /// Pont codé : de A (qui joue) vers B (en pause), écrit à côté du set chargé, joué sur le deck

@@ -83,6 +83,13 @@ Sur un deck synchronisé, c'est le tempo de la soirée qui change (un morceau jo
 
 Les decks d'un set `.dj` montrent ses versions, ses **scènes** (clic : la scène entre à la prochaine mesure ; « tout » rétablit les pistes du deck), ses pistes (clic : coupe / rétablit) et l'erreur s'il y en a une ; **✎ CODE** ouvre son code dans la fenêtre : coloré, vérifié pendant que tu tapes (la ligne fautive en rouge), enregistré avec Ctrl+S, et il entre à la prochaine mesure. **▦ PAS** ouvre le séquenceur : chaque piste au motif simple (`bd*4`, `~ cp ~ cp`, `c2 ~ eb2 ~`…) devient une grille de 16 pas à cliquer, avec le pas qui joue en surbrillance ; le motif est réécrit dans le fichier. Les motifs avancés (crochets, alternances, euclidiens) restent à modifier dans le code. Si le fichier change ailleurs (VS Code…), l'éditeur le reprend, ou te demande quelle version garder si tu l'avais modifié. Une entrée audio a son bouton FOLLOW.
 
+En haut du séquenceur, tu choisis où vont tes modifications :
+
+- **SUR LE SET** : le set qui joue change à la prochaine mesure (le public l'entend tout de suite).
+- **NOUVEAU SET** : au premier coup posé, Platine copie le set à côté de l'original (« monset (copie).dj ») et le charge sur un deck libre. Les coups suivants modifient cette copie, et le set qui joue ne bouge pas. Si l'original est d'un côté du crossfader, la copie va de l'autre côté : tu la prépares au casque, puis tu l'amènes au crossfader. Sinon, elle part avec son volume à 0 et tu montes son fader. Il faut un deck libre ; la copie suivante est numérotée (« copie 2 »).
+
+Le bouton **✱ VARIE** fait varier le set tout seul (voir [Variations génératives](#variations-génératives)), et **⌨ VIRTUEL** ouvre le [clavier virtuel](#clavier-virtuel).
+
 Le **deck actif** (cadre lumineux) reçoit le clavier : clique sur un deck, ou Alt+← / Alt+→. Espace : lecture / pause ; 1 … 8 (rangée du haut, aussi en AZERTY sans Maj) : hot cues ; ← / → : filtre master. Les raccourcis du mode terminal marchent aussi (Alt+P, Alt+C, Alt+S, Alt+L, Alt+R tenu pour un roll, Maj+F1…F8, Ctrl+F1…F8 pour les pads, F3, F6-F8, F9/F10, PgPréc/PgSuiv…). **F1** (ou le bouton ?) affiche la liste complète.
 
 **⚙ Réglages** : dossier de musique, **sorties audio** (salle et casque, changées en direct sans couper la musique, et retenues), casque (dosage, volume, split), gain et cues automatiques, quantize, automix, longueur des transitions MIX et des sauts, formes d'onde, apprentissage du contrôleur, moniteur MIDI, Ableton Link, page « en ce moment ».
@@ -647,6 +654,20 @@ Les morceaux pas encore analysés sont possibles en dernier recours (ils le sont
 
 En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les dernières décisions), `pilote style doux|equilibre|energique`, `pilote fx 0..3`, `pilote maintenant|prolonger|autre`.
 
+### Le pilote apprend ton style
+
+`style apprends` relit tes scripts de soirée (`.mix`, dans « Musique\Platine » ; un autre dossier : `style apprends D:\mix\soirées`). Pour chaque transition, Platine retrouve qui entrait, quand l'autre s'est arrêté et ce que tu as fait entre les deux : basses coupées, filtre, écho, boucle, roll, reverb, coupure nette… Il en tire ton profil, par exemple « basses 50 % (8 m) · filtre 28 % (4 m) · écho 14 % (1 m) », gardé pour les soirées suivantes.
+
+Ensuite, quand rien n'impose une transition précise (même tempo, tonalités qui vont ensemble, pas de structure particulière), le pilote et **AUTO** choisissent comme toi : chaque genre revient selon sa part dans tes soirées, sur ta longueur habituelle. Si les tempos sont trop loin ou si la structure demande autre chose, leur choix passe d'abord. La console dit quand c'est ton style qui a choisi (« ton style : filtre (28 % de tes transitions) »).
+
+| | |
+|---|---|
+| `style` | ce que Platine a appris |
+| `style on` · `style off` | s'en servir ou non (ligne **TON STYLE** de l'onglet PILOTE) |
+
+- Il faut des scripts : `script on` (ou `rec on`) pendant que tu mixes. Les répétitions au casque (`essai…`) ne comptent pas.
+- Platine reconnaît les gestes, pas l'intention : une transition faite à la main au crossfader, sans autre geste, compte comme un fondu (ou une coupure si elle dure moins de 2 mesures). Le pont codé et les transitions par stems ne sont choisis que s'ils sont possibles.
+
 ### Transitions en un geste
 
 Sous le crossfader, seize boutons enchaînent du morceau qui joue vers l'autre deck prêt, **sur la prochaine mesure** (aussi en console : `tr echo`, `tr filtre a b 8`, `tr` seul pour la liste) :
@@ -707,6 +728,40 @@ Si les tonalités ne vont pas ensemble, la dernière demi-mesure de A devient l'
 
 - C'est la transcription de [« Du morceau au code »](#remix--capturer-mashup-du-morceau-au-code) : une esquisse fidèle à la grosse caisse et à la basse, plus approximative sur le reste. Le pont reprend les 4 premières mesures de chaque morceau en boucle.
 - B doit être en pause sur son point de départ ; s'il joue déjà, utilise une transition normale.
+
+### Montée codée avant un drop
+
+**▲ MONTÉE** (ou `montee a 4`) écrit un set `.dj` de montée et le cale pour qu'il finisse pile sur le prochain drop du morceau qui s'entend (lu dans sa [structure](#structure-des-morceaux)).
+
+| Moment | Ce qu'on entend |
+|---|---|
+| la montée (2 à 8 mesures, le bouton « 4 m ») | une caisse claire qui se resserre (noires, croches, doubles croches) et un riser qui monte ; le morceau passe peu à peu au passe-haut |
+| le dernier temps | silence : la caisse claire s'arrête et le morceau se tait |
+| le drop | crash et 808 du code ; le morceau revient d'un coup, filtre et volume d'avant |
+
+Le code joue sur un deck libre, hors du crossfader, puis ce deck est libéré à la fin de la mesure du drop. Le fichier est écrit à côté de tes sets (« montée — *morceau*.dj »). Sans drop repéré (ou sans morceau), la montée part à la prochaine mesure et le « drop » est celui du code. `montee off` l'annule.
+
+- Le drop est celui que l'analyse a trouvé : sur un morceau sans vrai drop, la montée tombe au début du corps suivant. La montée doit tenir avant le drop : s'il reste moins de mesures que demandé, Platine prend le drop d'après.
+
+### Variations génératives
+
+`varie c` (ou **✱ VARIE** sur un deck `.dj`) fait varier le set tout seul. Toutes les 8 mesures, une nouvelle variation de son code entre : un charleston en plus, une caisse claire déplacée, un coup enlevé, un hat qui s'ouvre, une note qui monte d'un degré dans la gamme du morceau. Ce qui a changé s'écrit dans la console (« ✱ C variation 3 : hats : +1 hh (pas 8) · lead : e4 → f4 »).
+
+| | |
+|---|---|
+| `varie c 0.6 toutes 4` | audace (0.3 par défaut : 2 changements ; 1 : 4 changements) et période en mesures |
+| `varie c off` (ou clic sur ✱ VARIE) | retour au code du fichier, à la prochaine mesure |
+| `varie c garde` (ou clic droit) | la variation qui joue est écrite dans le fichier (elle entre dans l'historique) |
+
+Les variations partent toujours du code du fichier : elles ne dérivent pas d'une fois sur l'autre. Si tu modifies le fichier pendant ce temps, elles varient autour du nouveau code. Elles ne sont ni écrites ni gardées dans l'historique, mais le [script du mix](#le-mix-devient-du-code) les note, et le rendu les rejoue. Les coups de grosse caisse sur les temps ne bougent jamais : le groove reste posé.
+
+- Seules les pistes à motif simple varient (celles du séquenceur, ou `<[…] […]>` une mesure par élément) ; les motifs avancés restent tels quels.
+
+### Morphing entre deux sets
+
+`morph c d 8` transforme le set de C en celui de D, un pas par mesure, pendant 8 mesures. On peut aussi viser un fichier : `morph c "breakbeat.dj" 16`. Les pistes présentes des deux côtés changent coup par coup, et leurs réglages chiffrés (gain, filtre, réverb…) glissent ; le tempo aussi. Les pistes de C seul s'éclaircissent jusqu'à disparaître, celles de D seul arrivent coup par coup. À la fin, C joue exactement le code de D. Le fichier de C ne change pas : `reload` y revient, et `morph off` arrête en route.
+
+- Un motif avancé, un autre son ou un autre synthé ne peuvent pas glisser : ils changent à mi-chemin.
 
 ### File d'attente de la soirée
 
@@ -868,6 +923,22 @@ La tonalité vient de ce que tu donnes (`Am`, `F#m`, `Bb`, `8A`), sinon du morce
 
 - La tonalité est celle que l'analyse a trouvée : sur un morceau modal ou qui module, les accords « justes » peuvent sonner à côté. Donne-la alors toi-même (`clavier accords Dm`).
 - Les accords sont des triades de la gamme (majeur, mineur, diminué) : pas de septième ni d'accord emprunté.
+
+### Clavier virtuel
+
+Pas de clavier MIDI sous la main ? **⌨ VIRTUEL** sur un deck `.dj` ouvre un clavier de deux octaves. Il joue exactement comme un clavier branché : la piste armée (`lead` par défaut, armée à l'ouverture), le mode GAMME ou ACCORDS, l'enregistrement `clavier rec`.
+
+| | |
+|---|---|
+| souris | clic sur une touche : la note tient tant que le bouton est enfoncé ; glisse d'une touche à l'autre ; plus bas sur la touche = plus fort |
+| clavier de l'ordinateur | Q S D F G H J K L M : les blanches, de do à mi ; Z E T Y U O P : les noires |
+| W / X | une octave plus bas / plus haut |
+| C / V | vélocité moins / plus (aussi le curseur) |
+| **⌨ CLAVIER** | coupe ou rétablit le clavier de l'ordinateur |
+
+Les touches suivent leur place sur le clavier, pas leur lettre : en QWERTY, ce sont A S D F… et W E T Y…. Le clavier de l'ordinateur ne joue pas pendant que tu tapes dans un champ (ligne de commande, éditeur), et Alt+lettre garde ses raccourcis.
+
+- Un clavier d'ordinateur ne laisse pas toujours passer plus de 3 ou 4 touches enfoncées ensemble (selon le modèle).
 
 ### Avec Rekordbox, Traktor, Serato, Ableton… (Ableton Link)
 
@@ -1249,7 +1320,10 @@ src/
   edit.rs     edits DJ : sections, plan (long, court, ×2, coupé, mesures), recollage sur la grille avec fondu avant la coupe, FLAC avec sa grille
   clavier.rs  clavier MIDI : prises quantifiées, notes tenues et accords, motifs .dj ; harmonie (gamme, accords de la tonalité, pads d'accords)
   mixcode.rs  le mix devient du code : gestes ↔ texte, journal de la soirée (.mix), rendu hors-ligne dans le moteur
-  timeline.rs timeline du mix : le script .mix en courbes (volume, EQ, filtre, crossfader), édition ligne à ligne qui garde le reste du texte
+  timeline.rs timeline du mix : le script .mix en courbes (volume, EQ, filtre, crossfader), édition ligne à ligne qui garde le reste du texte, gestes datés
+  varie.rs    variations génératives d'un set (coups, notes dans la gamme) et morphing pas à pas entre deux sets
+  montee.rs   montée codée avant un drop (caisse claire, riser, silence), calée sur les mesures du maître
+  style.rs    le style du DJ : transitions retrouvées dans les scripts .mix, profil, tirage selon ses proportions
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split, répétition d'une transition), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
