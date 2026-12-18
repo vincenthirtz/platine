@@ -539,9 +539,12 @@ impl Control {
         let real = std::mem::replace(&mut self.tx, Tx::new(tx));
         let saved = (self.strips, self.xf, self.eq, self.filter, self.mfx, self.echo, self.echo_beats, self.mixing, self.mix_fx, self.jump_tempo, self.keylock, self.semis, self.bridge);
         let (planned, waiting) = (self.planned.clone(), self.after_stems.len());
+        // Un fondu d'instantané en cours est mis de côté : l'essai ne doit ni l'arrêter ni le voir.
+        let fade = self.snap_fade.take();
         HEARD.with(|h| *h.borrow_mut() = Some(Vec::new()));
         let r = f(self);
         let heard = HEARD.with(|h| h.borrow_mut().take()).unwrap_or_default();
+        self.snap_fade = fade;
         self.tx = real;
         (self.strips, self.xf, self.eq, self.filter, self.mfx, self.echo, self.echo_beats, self.mixing, self.mix_fx, self.jump_tempo, self.keylock, self.semis, self.bridge) = saved;
         self.planned = planned;
@@ -552,12 +555,23 @@ impl Control {
     /// Le script `.mix` d'une répétition : l'état d'ici (decks, console), puis la transition telle
     /// qu'elle partirait maintenant, jusqu'à deux mesures après sa fin. Rend le script et sa durée.
     pub fn rehearse_script(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, shared: &Shared) -> Option<(String, f64)> {
+        self.rehearse_script_from(kind, decks, bars, None, &|_| Vec::new(), shared)
+    }
+
+    /// Comme `rehearse_script`, pour une transition qui ne part pas d'ici : `jump` fait sauter le
+    /// tempo à celui du morceau qui entre ; `cues` reçoit l'avance (en temps du maître) entre
+    /// maintenant et le début de la transition, et rend les lignes qui placent les decks là où
+    /// ils seront à ce moment-là (elles passent après l'état d'ici, donc elles l'emportent).
+    pub(crate) fn rehearse_script_from(&mut self, kind: &str, decks: (Option<usize>, Option<usize>), bars: Option<f32>, jump: Option<f32>, cues: &dyn Fn(f64) -> Vec<String>, shared: &Shared) -> Option<(String, f64)> {
         if self.mixing.is_some() {
             say("  essai : une transition est déjà en cours — l'essai se fait avant");
             return None;
         }
-        let snap = self.script_snapshot(shared);
+        let mut snap = self.script_snapshot(shared);
         let ((ok, mixing), cmds, heard) = self.dry_run(|c| {
+            if jump.is_some() {
+                c.jump_tempo = jump;
+            }
             let ok = c.transition(kind, decks, bars, shared);
             (ok, c.mixing)
         });
@@ -569,6 +583,7 @@ impl Control {
         }
         let now = shared.pos_now() * 4.0;
         let end = mixing.map_or(now + 16.0, |m| m.3);
+        snap.extend(cues((mixing.map_or(now, |m| m.2) - now).max(0.0)));
         let secs = ((end + 8.0 - now) * 60.0 / f64::from(shared.bpm().max(20.0))).clamp(4.0, 120.0);
         let mut j = crate::mixcode::Journal::new(PathBuf::new());
         for l in snap {
@@ -594,6 +609,11 @@ impl Control {
             return;
         }
         let Some((src, secs)) = self.rehearse_script(kind, decks, bars, shared) else { return };
+        self.rehearse_play(src, secs);
+    }
+
+    /// Rend le script d'un essai hors-ligne et le joue dans le casque (sans casque : en WAV).
+    pub(crate) fn rehearse_play(&mut self, src: String, secs: f64) {
         let dir = media::data_dir().join("repetitions");
         let (mix, wav) = (dir.join("essai.mix"), dir.join("essai.wav"));
         if let Err(e) = std::fs::create_dir_all(&dir).and_then(|_| std::fs::write(&mix, &src)) {
@@ -637,6 +657,8 @@ impl Control {
     }
 
     pub fn mix_cancel(&mut self) {
+        // Tout oublier emporte aussi les pas d'un fondu d'instantané : il s'arrête où il en est.
+        self.snap_fade_end(false, true);
         let _ = self.tx.send(Cmd::AtClear);
         self.planned.clear();
         if let Some((d, filter, slot, (on, amt, beats))) = self.mix_fx.take() {

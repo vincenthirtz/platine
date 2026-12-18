@@ -8,6 +8,21 @@ use super::*;
 pub const SNAPS: usize = 8;
 /// Actions datées qu'un rappel en fondu peut poser (le moteur en garde 256 en tout).
 const MORPH_BUDGET: usize = 160;
+/// Groupe des actions datées d'un fondu d'instantané : `rappel stop` les annule seules, sans
+/// toucher aux autres (transition, stutter).
+pub(crate) const SNAP_GROUP: u8 = 1;
+
+/// Fondu d'instantané en cours (`rappel 2 8`) : d'où il part, où il va, et où il en est.
+pub struct SnapFade {
+    pub n: usize,
+    from: Snapshot,
+    to: Snapshot,
+    /// Temps du maître du début, et durée en temps.
+    start: f64,
+    beats: f64,
+    /// Avancement (0 … 1) au dernier passage de `tick`.
+    pub t: f64,
+}
 
 /// L'état de la console à un instant : tranches, crossfader, isolateur et filtre du master,
 /// échos et effets des decks, rack du master.
@@ -54,6 +69,51 @@ impl Snapshot {
             fx: std::array::from_fn(|d| ((deck(d)[7] as u8).min(2), deck(d)[8].clamp(1.0 / 32.0, 32.0), deck(d)[9].clamp(0.0, 1.0))),
             mfx: std::array::from_fn(|i| (m[i * 3] > 0.5, m[i * 3 + 1].clamp(0.0, 1.0), m[i * 3 + 2].clamp(1.0 / 16.0, 32.0))),
         })
+    }
+
+    /// La console à la fraction `t` (0 … 1) du fondu de `from` vers `to` : ce que le moteur joue
+    /// à cet instant (mêmes courbes que `morph_snapshot`). Sert à faire suivre les curseurs
+    /// affichés, et à s'arrêter en route.
+    fn between(from: &Snapshot, to: &Snapshot, t: f64) -> Snapshot {
+        if t <= 0.0 {
+            return from.clone();
+        }
+        if t >= 1.0 {
+            return to.clone();
+        }
+        let e = (0.5 - 0.5 * (std::f64::consts::PI * t).cos()) as f32;
+        let mix = |a: f32, b: f32| a + (b - a) * e;
+        // Ce qui bascule au début (côtés) est déjà à l'arrivée.
+        let mut s = to.clone();
+        for d in 0..DECKS {
+            let (a, b) = (from.strips[d], to.strips[d]);
+            s.strips[d].vol = mix(a.vol, b.vol);
+            s.strips[d].eq = std::array::from_fn(|k| mix(a.eq[k], b.eq[k]));
+            s.strips[d].filter = mix(a.filter, b.filter);
+            s.echo[d] = mix(from.echo[d], to.echo[d]);
+            let ((k0, b0, a0), (k1, b1, a1)) = (from.fx[d], to.fx[d]);
+            s.fx[d] = match (k0, k1) {
+                _ if from.fx[d] == to.fx[d] => to.fx[d],
+                (0, 0) => from.fx[d],
+                // L'effet descend, et ne sort qu'à la fin.
+                (_, 0) => (k0, b0, mix(a0, 0.0)),
+                _ => (k1, b1, mix(if k0 == k1 { a0 } else { 0.0 }, a1)),
+            };
+        }
+        // Le crossfader glisse en ligne droite dans le moteur.
+        s.xf = from.xf + (to.xf - from.xf) * t as f32;
+        s.eq = std::array::from_fn(|k| mix(from.eq[k], to.eq[k]));
+        s.filter = mix(from.filter, to.filter);
+        for i in 0..to.mfx.len() {
+            let ((on0, a0, b0), (on1, a1, b1)) = (from.mfx[i], to.mfx[i]);
+            s.mfx[i] = match (on0, on1) {
+                _ if from.mfx[i] == to.mfx[i] => to.mfx[i],
+                (false, false) => to.mfx[i],
+                (true, false) => (true, mix(a0, 0.0), b0),
+                (_, true) => (true, mix(if on0 { a0 } else { 0.0 }, a1), b1),
+            };
+        }
+        s
     }
 
     /// Ce qui change entre deux instantanés, en clair (pour l'annonce).
@@ -312,6 +372,10 @@ impl Control {
             say("  une transition est en cours : `mix stop` d'abord, ou attends sa fin");
             return false;
         }
+        // Un fondu déjà en route s'arrête où il en est : le nouveau rappel part de là.
+        if self.snap_fade.is_some() {
+            self.snap_fade_end(false, true);
+        }
         let from = self.snapshot();
         let what = from.diff(&to);
         if what.is_empty() {
@@ -326,60 +390,105 @@ impl Control {
         let bars = bars.clamp(0.25, 64.0);
         let start = (shared.pos_now().floor() + 1.0) * 4.0;
         self.morph_snapshot(&from, &to, start, bars as f64 * 4.0);
-        say(format!("  ▸ instantané {n} en {} à partir de la prochaine mesure : {}", bars_label(bars), what.join(" · ")));
+        self.snap_fade = Some(SnapFade { n, from, to, start, beats: bars as f64 * 4.0, t: 0.0 });
+        say(format!("  ▸ instantané {n} en {} à partir de la prochaine mesure : {} — `rappel stop` l'arrête où il en est, `rappel annule` revient au départ", bars_label(bars), what.join(" · ")));
+        true
+    }
+
+    /// Les curseurs affichés suivent le fondu en cours (le moteur, lui, joue ses actions datées).
+    pub(crate) fn snap_tick(&mut self, shared: &Shared) {
+        let Some(mut f) = self.snap_fade.take() else { return };
+        f.t = ((shared.pos_now() * 4.0 - f.start) / f.beats).clamp(0.0, 1.0);
+        let here = Snapshot::between(&f.from, &f.to, f.t);
+        self.apply_where(&f.from, &f.to, &here, false);
+        if f.t < 1.0 {
+            self.snap_fade = Some(f);
+        }
+    }
+
+    /// `rappel stop` : le fondu s'arrête où il en est, la console y reste. `rappel annule`
+    /// (`back`) : elle revient d'un coup où elle était avant le rappel. Seules les actions datées
+    /// du fondu sont oubliées : une transition ou un stutter en cours continuent.
+    pub fn snap_fade_end(&mut self, back: bool, quiet: bool) -> bool {
+        let Some(f) = self.snap_fade.take() else {
+            if !quiet {
+                say("  rappel : aucun fondu d'instantané en cours");
+            }
+            return false;
+        };
+        let _ = self.tx.send(Cmd::AtCancel(SNAP_GROUP));
+        let here = if back { f.from.clone() } else { Snapshot::between(&f.from, &f.to, f.t) };
+        // Renvoyé au moteur : il s'est arrêté entre deux pas, et son crossfader glissait encore.
+        self.apply_where(&f.from, &f.to, &here, true);
+        if !quiet {
+            if back {
+                say(format!("  ▸ rappel de l'instantané {} annulé : la console revient où elle était", f.n));
+            } else {
+                say(format!("  ▸ rappel de l'instantané {} arrêté à {:.0} % : la console reste où elle en est", f.n, f.t * 100.0));
+            }
+        }
         true
     }
 
     /// Pose tout l'instantané d'un coup.
     fn apply_snapshot(&mut self, to: &Snapshot) {
         let from = self.snapshot();
+        self.apply_where(&from, to, to, true);
+    }
+
+    /// Pose les réglages de `target` partout où `a` et `b` diffèrent : envoyés au moteur
+    /// (`send`), ou seulement affichés (le moteur les joue déjà par ses actions datées).
+    fn apply_where(&mut self, a: &Snapshot, b: &Snapshot, target: &Snapshot, send: bool) {
         let ne = |a: f32, b: f32| (a - b).abs() > 1e-4;
         for d in 0..DECKS {
-            let (a, b) = (from.strips[d], to.strips[d]);
-            if ne(a.vol, b.vol) {
-                self.set_vol(d, b.vol);
+            let (p, q, t) = (a.strips[d], b.strips[d], target.strips[d]);
+            if ne(p.vol, q.vol) {
+                if send { self.set_vol(d, t.vol) } else { self.strips[d].vol = t.vol }
             }
             for k in 0..3 {
-                if ne(a.eq[k], b.eq[k]) {
-                    self.set_deck_eq(d, k, b.eq[k]);
+                if ne(p.eq[k], q.eq[k]) {
+                    if send { self.set_deck_eq(d, k, t.eq[k]) } else { self.strips[d].eq[k] = t.eq[k] }
                 }
             }
-            if ne(a.filter, b.filter) {
-                self.set_deck_filter(d, b.filter);
+            if ne(p.filter, q.filter) {
+                if send { self.set_deck_filter(d, t.filter) } else { self.strips[d].filter = t.filter }
             }
-            if a.assign != b.assign {
-                self.set_assign(d, b.assign);
+            if p.assign != q.assign {
+                if send { self.set_assign(d, t.assign) } else { self.strips[d].assign = t.assign }
             }
-            if ne(from.echo[d], to.echo[d]) {
-                self.echo[d] = to.echo[d];
-                self.send_echo(d);
+            if ne(a.echo[d], b.echo[d]) {
+                self.echo[d] = target.echo[d];
+                if send {
+                    self.send_echo(d);
+                }
             }
-            if from.fx[d] != to.fx[d] {
-                let (kind, beats, amt) = to.fx[d];
-                self.set_fx(d, kind, Some(beats), Some(amt));
+            if a.fx[d] != b.fx[d] {
+                let (kind, beats, amt) = target.fx[d];
+                if send { self.set_fx(d, kind, Some(beats), Some(amt)) } else { self.fx[d] = target.fx[d] }
             }
         }
-        if ne(from.xf, to.xf) {
-            self.set_xf(to.xf, 0.0);
+        if ne(a.xf, b.xf) {
+            if send { self.set_xf(target.xf, 0.0) } else { self.xf = target.xf }
         }
         for k in 0..3 {
-            if ne(from.eq[k], to.eq[k]) {
-                self.set_eq(k, to.eq[k]);
+            if ne(a.eq[k], b.eq[k]) {
+                if send { self.set_eq(k, target.eq[k]) } else { self.eq[k] = target.eq[k] }
             }
         }
-        if ne(from.filter, to.filter) {
-            self.set_filter(to.filter);
+        if ne(a.filter, b.filter) {
+            if send { self.set_filter(target.filter) } else { self.filter = target.filter }
         }
-        for i in 0..to.mfx.len() {
-            if from.mfx[i] != to.mfx[i] {
-                let (on, amt, beats) = to.mfx[i];
-                self.set_mfx(i, Some(on), Some(amt), Some(beats), false);
+        for i in 0..target.mfx.len() {
+            if a.mfx[i] != b.mfx[i] {
+                let (on, amt, beats) = target.mfx[i];
+                if send { self.set_mfx(i, Some(on), Some(amt), Some(beats), false) } else { self.mfx[i] = target.mfx[i] }
             }
         }
     }
 
     /// Fondu vers l'instantané : chaque réglage qui change avance par petits pas datés dans le
-    /// moteur (calés sur le tempo) ; la console affichée prend tout de suite sa valeur d'arrivée.
+    /// moteur (calés sur le tempo, annulables seuls : groupe `SNAP_GROUP`). La console affichée
+    /// suit pas à pas (`snap_tick`).
     fn morph_snapshot(&mut self, from: &Snapshot, to: &Snapshot, start: f64, beats: f64) {
         let ne = |a: f32, b: f32| (a - b).abs() > 1e-4;
         // Les rampes : (de, à, ce qu'on envoie pour une valeur).
@@ -452,8 +561,11 @@ impl Control {
                 }
             }
         }
+        let timed = |beat: f64, what: Timed| {
+            let _ = self.tx.send(Cmd::AtGroup { beat, what, group: SNAP_GROUP });
+        };
         for t in at_start {
-            self.timed(start, t);
+            timed(start, t);
         }
         // Autant de pas que le moteur peut en garder : 4 par temps au mieux, 2 au moins par rampe.
         let steps = if ramps.is_empty() { 0 } else { (MORPH_BUDGET / ramps.len()).clamp(2, ((beats * 4.0) as usize).max(2)) };
@@ -463,20 +575,12 @@ impl Control {
                 // Courbe douce (sinus) : pas d'à-coup au départ ni à l'arrivée.
                 let e = (0.5 - 0.5 * (std::f64::consts::PI * t).cos()) as f32;
                 // Le dernier pas pose la valeur exacte de l'instantané.
-                self.timed(start + beats * t, send(if k == steps { *b } else { a + (b - a) * e }));
+                timed(start + beats * t, send(if k == steps { *b } else { a + (b - a) * e }));
             }
         }
         for t in at_end {
-            self.timed(end, t);
+            timed(end, t);
         }
-        // La console affichée : à l'arrivée.
-        self.strips = to.strips;
-        self.xf = to.xf;
-        self.eq = to.eq;
-        self.filter = to.filter;
-        self.echo = to.echo;
-        self.fx = to.fx;
-        self.mfx = to.mfx;
     }
 
     // ─── Macros ────────────────────────────────────────────────────────────

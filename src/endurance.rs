@@ -3,7 +3,7 @@
 //! Le moteur calcule tout le son d'une soirée (6 h par défaut), bloc par bloc, aussi vite que la
 //! machine le permet. Un scénario se répète toutes les 32 mesures, comme le ferait quelqu'un qui
 //! joue : un morceau entre sur l'autre deck, transition datée, l'ancien sort, le code du set est
-//! remplacé, écho, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
+//! remplacé, écho, reverse, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
 //!
 //! Ce qu'on vérifie, et qu'un test court ne peut pas voir :
 //! - le son reste sain (aucun échantillon infini ou « NaN », jamais au-delà du plein niveau) ;
@@ -255,7 +255,9 @@ pub fn simuler(plan: Plan, mut suivi: impl FnMut(&Tranche)) -> Bilan {
                 8 if k > 0 => cmds.push(Cmd::Eject(out)),
                 10 => cmds.push(Cmd::Load { deck: 2, set: set(sets[((k + 1) % 2) as usize]) }),
                 12 => cmds.push(deck(DeckOp::Echo { send: 0.4, fb: 0.5, beats: 0.75 })),
+                13 => cmds.push(deck(DeckOp::Reverse(true))),
                 14 => cmds.push(deck(DeckOp::Echo { send: 0.0, fb: 0.5, beats: 0.75 })),
+                15 => cmds.push(deck(DeckOp::Reverse(false))),
                 16 => cmds.push(deck(DeckOp::Roll(0.5))),
                 17 => cmds.push(deck(DeckOp::Roll(0.0))),
                 18 => cmds.push(deck(DeckOp::Repeat(1.0))),

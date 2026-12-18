@@ -724,6 +724,59 @@ fn repeter_la_transition() {
     assert!(c.mixing.is_some());
 }
 
+/// `pilote essai` : la transition prévue par le pilote, répétée depuis l'endroit où elle partira.
+#[test]
+fn pilote_essaie_sa_transition() {
+    let (tx, rx) = mpsc::channel();
+    let mut c = Control::new(tx.clone(), false, Vec::new());
+    let sh = Shared::new();
+    let track = |n: &str, bpm: f64| Some(TrackDeck { path: format!("{n}.mp3").into(), name: n.into(), meta: media::Meta { bpm, ..Default::default() }, secs: 400.0, loading: false, wave: None, parts: None });
+    c.media[0] = track("a", 124.0);
+    c.media[1] = track("b", 128.0);
+    sh.running.store(true, Ordering::SeqCst);
+    sh.test_playing(0, true);
+    sh.test_secs(0, 30.0);
+    sh.test_pos(2.9);
+    // Pas de pilote, puis un pilote qui n'a encore rien décidé : rien à essayer.
+    assert!(c.pilot_rehearse_script(&sh).is_none());
+    c.pilot = Some(Pilot::new(crate::pilot::Style::Equilibre, c.tx.clone()));
+    assert!(c.pilot_rehearse_script(&sh).is_none());
+    let plan = |kind: &'static str, tempo_jump: bool| crate::pilot::Transition { kind, bars: 4.0, out_bar: 64, in_bar: 8, semis: 0, tempo_jump, why: "essai".into() };
+    let next = |t| Some(NextUp { deck: 1, path: "b.mp3".into(), name: "b".into(), why: String::new(), request: None, plan: Some(t), start: Some(400.0) });
+    c.pilot.as_mut().unwrap().next = next(plan("filtre", false));
+    let _ = rx.try_iter().count();
+    let (strips, xf) = (c.strips, c.xf);
+    let (src, secs, what) = c.pilot_rehearse_script(&sh).expect("la transition prévue se répète");
+    assert_eq!(rx.try_iter().count(), 0, "rien n'est parti au moteur");
+    assert!(c.mixing.is_none() && c.strips == strips && c.xf == xf, "la console n'a pas bougé");
+    assert!(c.pilot.as_ref().unwrap().next.as_ref().is_some_and(|n| n.start == Some(400.0)), "le plan du pilote non plus");
+    assert!(what.contains("« a » → « b »") && what.contains("filtre sur 4 mesures") && what.contains("mesure 65") && what.contains("mesure 9"), "{what}");
+    // Le morceau qui sort est placé pour atteindre sa mesure 65 (temps 256) au départ de la
+    // transition (temps 16 du maître, dans 4,4 temps) ; celui qui entre attend sur sa mesure 9.
+    let cue = |l: &str| -> (f64, String) {
+        let line = src.lines().rev().find(|x| x.split_whitespace().skip(1).collect::<Vec<_>>().starts_with(&[l, "cue"])).unwrap_or_else(|| panic!("pas de cue {l} :\n{src}"));
+        let w: Vec<&str> = line.split_whitespace().collect();
+        (w[3].parse().unwrap(), w[4].to_string())
+    };
+    let (out_secs, out_play) = cue("a");
+    assert!((out_secs - (256.0 - 4.4) * 60.0 / 124.0).abs() < 0.01 && out_play == "play", "{out_secs} {out_play}");
+    let (in_secs, in_play) = cue("b");
+    assert!((in_secs - 32.0 * 60.0 / 128.0).abs() < 0.01 && in_play == "stop", "{in_secs} {in_play}");
+    assert!(src.contains("à 16 "), "la transition part à la prochaine mesure du maître : {src}");
+    assert!((secs - (40.0 - 11.6) * 0.5).abs() < 0.2, "{secs}");
+    assert!(crate::mixcode::parse(&src).is_ok(), "le script se relit");
+    // Avec un saut de tempo prévu : le tempo du morceau qui entre est dans le script.
+    c.pilot.as_mut().unwrap().next = next(plan("coupure", true));
+    let (src, _, _) = c.pilot_rehearse_script(&sh).unwrap();
+    assert!(src.lines().any(|l| l.contains("128") && (l.contains("tempo") || l.contains("rampe"))), "{src}");
+    assert!(c.mixing.is_none());
+    // Par la commande : sans rien de prévu, elle le dit et ne lance aucun rendu.
+    c.pilot.as_mut().unwrap().next = None;
+    let ctl = Mutex::new(c);
+    exec("pilote essai", &ctl, &tx, &sh);
+    assert!(!ctl.lock().unwrap().rehearse_busy.load(Ordering::SeqCst));
+}
+
 #[test]
 fn transitions_en_un_geste() {
     let (tx, rx) = mpsc::channel();
@@ -1138,6 +1191,68 @@ fn variations_et_morphing_en_direct() {
     assert!(end[0].tracks.iter().any(|t| t.name == "pad"), "A joue le set de B");
     assert!(!end[0].tracks.iter().any(|t| t.name == "hats"));
     assert_eq!(std::fs::read_to_string(&a).unwrap(), va);
+    // Pistes verrouillées : un nom inconnu est refusé, avec les pistes du deck.
+    c.reload(false);
+    let _ = loads(&rx);
+    assert!(!c.track_lock(0, &["kik"], true));
+    assert!(c.track_locks[0].is_empty());
+    assert!(c.track_lock(0, &["kick", "hats"], true));
+    assert!(c.track_lock(0, &["kick"], true), "deux fois : sans doublon");
+    assert_eq!(c.track_locks[0], ["kick", "hats"]);
+    // Tout ce qui varie est verrouillé : les variations ne partent pas.
+    c.varie(0, 0.5, 1, &sh);
+    assert!(c.varies[0].is_none());
+    // Les charlestons libérés : eux seuls varient, le kick reste celui du fichier.
+    assert!(c.track_lock(0, &["hats"], false));
+    assert!(!c.track_lock(0, &["hats"], false), "déjà libre");
+    c.varie(0, 1.0, 1, &sh);
+    for bar in 8..14 {
+        sh.test_pos(bar as f64 + 0.95);
+        c.tick(&sh, 0.0);
+        let v = c.varies[0].as_ref().unwrap();
+        assert!(v.playing.contains("kick \"bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~ bd ~ ~ ~\"\n"), "mesure {bar} : {}", v.playing);
+        assert_ne!(v.playing, va, "mesure {bar} : les charlestons varient");
+    }
+    // Verrouillés en route : plus rien à varier, le code du fichier revient.
+    assert!(c.track_lock(0, &["hats"], true));
+    let _ = loads(&rx);
+    sh.test_pos(14.95);
+    c.tick(&sh, 0.0);
+    assert_eq!(c.varies[0].as_ref().unwrap().playing, va);
+    assert_eq!(loads(&rx).len(), 1, "le code du fichier est renvoyé une fois");
+    sh.test_pos(15.95);
+    c.tick(&sh, 0.0);
+    assert!(loads(&rx).is_empty());
+    c.varie_stop(0, false);
+    let _ = loads(&rx);
+    // Morphing avec le kick et les charlestons verrouillés : ils restent ceux de A jusqu'au bout.
+    sh.test_pos(20.2);
+    c.morph_start(0, "b", 2, &sh);
+    sh.test_pos(20.92);
+    c.tick(&sh, 0.0);
+    sh.test_pos(21.92);
+    c.tick(&sh, 0.0);
+    let steps = loads(&rx);
+    assert_eq!(steps.len(), 2);
+    assert!(c.morph.is_none());
+    for s in &steps {
+        assert!(s.tracks.iter().any(|t| t.name == "hats"), "les charlestons verrouillés ne partent pas");
+    }
+    assert!(steps[1].tracks.iter().any(|t| t.name == "pad"), "le reste du set de B est arrivé");
+    assert!((steps[1].bpm - 124.0).abs() < 1e-3);
+    // Par les commandes, et le verrou tombe avec l'éjection.
+    let ctl = Mutex::new(c);
+    let tx = mpsc::channel().0;
+    exec("varie a libre", &ctl, &tx, &sh);
+    assert!(ctl.lock().unwrap().track_locks[0].is_empty());
+    exec("morph a verrou kick", &ctl, &tx, &sh);
+    exec("varie a verrou hats", &ctl, &tx, &sh);
+    exec("varie a libre kick", &ctl, &tx, &sh);
+    let mut c = ctl.into_inner().unwrap();
+    assert_eq!(c.track_locks[0], ["hats"]);
+    assert!(c.morph.is_none() && c.varies[0].is_none(), "« verrou » n'est pris ni pour un set d'arrivée ni pour un réglage");
+    c.eject(0);
+    assert!(c.track_locks[0].is_empty());
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -1925,6 +2040,22 @@ fn repeat_freeze_et_stutter() {
     assert!(exec_deck(&["freeze", "a"], &mut c, &sh));
     assert!(exec_deck(&["freeze", "a", "off"], &mut c, &sh));
     assert_eq!(deck_ops(&rx), [DeckOp::Freeze(true), DeckOp::Freeze(false)]);
+    // Reverse tenu : l'appui part si le morceau joue, le relâchement part toujours.
+    assert!(exec_deck(&["reverse", "a", "on"], &mut c, &sh));
+    assert!(exec_deck(&["censor", "a", "off"], &mut c, &sh));
+    assert_eq!(deck_ops(&rx), [DeckOp::Reverse(true), DeckOp::Reverse(false)]);
+    sh.test_playing(0, false);
+    assert!(exec_deck(&["reverse", "a", "on"], &mut c, &sh));
+    assert!(deck_ops(&rx).is_empty(), "à l'arrêt : rien à retourner");
+    c.reverse(0, Some(false), &sh);
+    assert_eq!(deck_ops(&rx), [DeckOp::Reverse(false)]);
+    sh.test_playing(0, true);
+    // Au contrôleur : le pad tenu retourne le morceau, le pad lâché le rend.
+    c.maps = lang::parse("map note 43 reverse a", Default::default()).unwrap().maps;
+    c.on_midi(&[0x90, 43, 100], &sh);
+    c.on_midi(&[0x80, 43, 0], &sh);
+    assert_eq!(deck_ops(&rx), [DeckOp::Reverse(true), DeckOp::Reverse(false)]);
+    c.maps.clear();
     // Stutter sur 8 temps : ½, ¼, ⅛, 1/16 toutes les 2 temps à partir du temps 12, rendu au temps 20.
     assert!(exec_deck(&["stutter", "a", "8"], &mut c, &sh));
     let v: Vec<(f64, Timed)> = rx.try_iter().filter_map(|x| if let Cmd::At { beat, what } = x { Some((beat, what)) } else { None }).collect();
@@ -1991,8 +2122,9 @@ fn instantanes_de_console() {
     // Rappel de l'instantané 2 en 4 mesures : tout est daté, de la mesure 4 (temps 12) au temps 28.
     exec("rappel 2 4", &ctl, &tx, &sh);
     let sent: Vec<Cmd> = rx.try_iter().collect();
-    let at: Vec<(f64, Timed)> = sent.iter().filter_map(|x| if let Cmd::At { beat, what } = x { Some((*beat, *what)) } else { None }).collect();
-    assert_eq!(at.len(), sent.len(), "rien d'immédiat");
+    let grouped = |v: &[Cmd]| -> Vec<(f64, Timed)> { v.iter().filter_map(|x| if let Cmd::AtGroup { beat, what, group: SNAP_GROUP } = x { Some((*beat, *what)) } else { None }).collect() };
+    let at = grouped(&sent);
+    assert_eq!(at.len(), sent.len(), "rien d'immédiat, et tout dans le groupe du fondu");
     assert!(at.len() <= 200, "{} actions : le moteur en garde 256", at.len());
     assert!(at.iter().all(|(b, _)| (12.0..=28.0).contains(b)));
     let vols: Vec<(f64, f32)> = at.iter().filter_map(|(b, w)| if let Timed::Deck(0, DeckOp::Vol(v)) = w { Some((*b, *v)) } else { None }).collect();
@@ -2003,16 +2135,93 @@ fn instantanes_de_console() {
     let rev: Vec<f32> = at.iter().filter_map(|(_, w)| if let Timed::Mfx { slot: 1, on: true, amt, .. } = w { Some(*amt) } else { None }).collect();
     assert!(rev[0] == 0.0 && (rev.last().unwrap() - 0.7).abs() < 1e-6);
     assert!(at.contains(&(28.0, Timed::Eq { band: 2, gain: 0.5 })) && at.contains(&(28.0, Timed::Filter(-0.3))));
-    // La console affichée est déjà à l'arrivée.
+    // La console affichée suit le fondu : au départ tant que la mesure n'est pas là…
     {
-        let c = ctl.lock().unwrap();
-        assert_eq!(Some(c.snapshot()), c.snaps[1]);
+        let mut c = ctl.lock().unwrap();
+        c.snap_tick(&sh);
+        assert_eq!(Some(c.snapshot()), c.snaps[0], "avant la mesure : rien n'a bougé");
+        assert_eq!(c.snap_fade.as_ref().map(|f| f.n), Some(2));
+        // … à mi-chemin au milieu (temps 20) : volume entre 1 et 0,4, crossfader au centre, reverb allumée à moitié…
+        sh.test_pos(5.0);
+        c.snap_tick(&sh);
+        assert!((c.strips[0].vol - 0.7).abs() < 1e-4 && (c.xf - 0.5).abs() < 1e-4, "vol {} xf {}", c.strips[0].vol, c.xf);
+        assert!(c.mfx[1].0 && (c.mfx[1].1 - 0.35).abs() < 1e-4, "{:?}", c.mfx[1]);
+        assert!((c.strips[1].filter - 0.3).abs() < 1e-4 && (c.filter + 0.15).abs() < 1e-4);
+        assert_eq!(c.strips[2], c.snaps[0].as_ref().unwrap().strips[2], "ce que le fondu ne pilote pas ne bouge pas");
+        // Un réglage que le fondu ne pilote pas reste à la main pendant qu'il tourne.
+        c.set_vol(2, 0.25);
+        c.snap_tick(&sh);
+        assert_eq!(c.strips[2].vol, 0.25);
+        c.set_vol(2, 1.0);
+    }
+    let _ = rx.try_iter().count();
+    // `rappel stop` : seules les actions du fondu sont oubliées ; la console reste où elle en est,
+    // et le moteur reçoit ces valeurs (son crossfader glissait encore).
+    exec("rappel stop", &ctl, &tx, &sh);
+    let sent: Vec<Cmd> = rx.try_iter().collect();
+    assert!(matches!(sent[0], Cmd::AtCancel(SNAP_GROUP)), "l'annulation du groupe part en premier");
+    assert!(!sent.iter().any(|x| matches!(x, Cmd::AtClear)), "les autres actions datées restent");
+    assert!(sent.iter().any(|x| matches!(x, Cmd::Xfade { to, bars } if (*to - 0.5).abs() < 1e-4 && *bars == 0.0)));
+    assert!(sent.iter().any(|x| matches!(x, Cmd::Deck { deck: 0, op: DeckOp::Vol(v) } if (*v - 0.7).abs() < 1e-4)));
+    assert!(sent.iter().any(|x| matches!(x, Cmd::MasterFx { slot: 1, on: true, amt, .. } if (*amt - 0.35).abs() < 1e-4)));
+    {
+        let mut c = ctl.lock().unwrap();
+        assert!(c.snap_fade.is_none());
+        sh.test_pos(6.0);
+        c.snap_tick(&sh);
+        assert!((c.strips[0].vol - 0.7).abs() < 1e-4, "arrêté : plus rien ne bouge");
+        assert!(!c.snap_fade_end(false, true), "rien à arrêter");
+    }
+    // Un nouveau rappel part de là où la console s'est arrêtée, et arrive pile sur l'instantané.
+    sh.test_pos(2.9);
+    exec("rappel 2 4", &ctl, &tx, &sh);
+    let at = grouped(&rx.try_iter().collect::<Vec<_>>());
+    let vols: Vec<f32> = at.iter().filter_map(|(_, w)| if let Timed::Deck(0, DeckOp::Vol(v)) = w { Some(*v) } else { None }).collect();
+    assert!((vols[0] - 0.7).abs() < 1e-4 && vols.last() == Some(&0.4), "{vols:?}");
+    {
+        let mut c = ctl.lock().unwrap();
+        sh.test_pos(7.0);
+        c.snap_tick(&sh);
+        assert_eq!(Some(c.snapshot()), c.snaps[1], "à la fin : l'instantané exact");
+        assert!(c.snap_fade.is_none());
     }
     // Retour en fondu : la reverb descend, puis se coupe à la fin.
+    sh.test_pos(2.9);
     exec("rappel 1 2", &ctl, &tx, &sh);
-    let at: Vec<(f64, Timed)> = rx.try_iter().filter_map(|x| if let Cmd::At { beat, what } = x { Some((beat, what)) } else { None }).collect();
+    let at = grouped(&rx.try_iter().collect::<Vec<_>>());
     assert!(at.iter().any(|(b, w)| *b == 20.0 && matches!(w, Timed::Mfx { slot: 1, on: false, .. })));
     assert!(at.iter().any(|(b, w)| *b == 20.0 && matches!(w, Timed::Deck(1, DeckOp::Fx { kind: 0, .. }))));
+    // En route, la reverb est encore allumée (elle ne sort qu'à la fin) ; `rappel annule` revient au départ.
+    {
+        let mut c = ctl.lock().unwrap();
+        sh.test_pos(4.0); // temps 16 : la moitié
+        c.snap_tick(&sh);
+        assert!(c.mfx[1].0 && (c.mfx[1].1 - 0.35).abs() < 1e-4, "{:?}", c.mfx[1]);
+        assert!(c.fx[1].0 == 1 && (c.fx[1].2 - 0.45).abs() < 1e-4, "{:?}", c.fx[1]);
+    }
+    let _ = rx.try_iter().count();
+    exec("rappel annule", &ctl, &tx, &sh);
+    let sent: Vec<Cmd> = rx.try_iter().collect();
+    assert!(matches!(sent[0], Cmd::AtCancel(SNAP_GROUP)));
+    assert!(sent.iter().any(|x| matches!(x, Cmd::Deck { deck: 0, op: DeckOp::Vol(v) } if *v == 0.4)));
+    assert!(sent.iter().any(|x| matches!(x, Cmd::MasterFx { slot: 1, on: true, amt, .. } if (*amt - 0.7).abs() < 1e-6)));
+    {
+        let c = ctl.lock().unwrap();
+        assert_eq!(Some(c.snapshot()), c.snaps[1], "revenue à la console d'avant le rappel");
+        assert!(c.snap_fade.is_none());
+    }
+    // `mix stop` oublie toutes les actions datées : le fondu s'arrête où il en est, sans rester affiché.
+    exec("rappel 1 2", &ctl, &tx, &sh);
+    {
+        let mut c = ctl.lock().unwrap();
+        sh.test_pos(6.0); // parti au temps 20 pour 8 temps : la moitié
+        c.snap_tick(&sh);
+        c.mix_cancel();
+        assert!(c.snap_fade.is_none());
+        assert!((c.strips[0].vol - 0.7).abs() < 1e-4, "{}", c.strips[0].vol);
+    }
+    exec("rappel 2", &ctl, &tx, &sh);
+    let _ = rx.try_iter().count();
     // Emplacement vide, effacement.
     assert!(!ctl.lock().unwrap().snap_recall(5, 0.0, &sh));
     exec("instant 2 off", &ctl, &tx, &sh);

@@ -105,6 +105,10 @@ pub struct Player {
     frz_g: [Grain; 2],
     frz_n: u32,
     frz_rng: u32,
+    /// Reverse tenu (censor) : la tête recule, la position fantôme avance ; `rev_own` si c'est
+    /// le reverse qui a posé la position fantôme (c'est alors lui qui y ramène).
+    rev: bool,
+    rev_own: bool,
 }
 
 impl Player {
@@ -152,6 +156,8 @@ impl Player {
             frz_g: [Grain::default(); 2],
             frz_n: 0,
             frz_rng: 0x9E37_79B9,
+            rev: false,
+            rev_own: false,
         }
     }
 
@@ -277,8 +283,11 @@ impl Player {
         if beats <= 0.0 {
             self.looping = None;
             self.rolling = false;
-            // Slip : on repart là où le morceau en serait sans la boucle.
-            if let Some(s) = self.shadow.take() {
+            // Slip : on repart là où le morceau en serait sans la boucle. Pendant un reverse tenu,
+            // la position fantôme est la sienne : c'est son relâchement qui y ramènera.
+            if !(self.rev && self.rev_own)
+                && let Some(s) = self.shadow.take()
+            {
                 self.jump_to(s);
             }
             return;
@@ -350,6 +359,43 @@ impl Player {
         self.frz
     }
 
+    /// Reverse instantané (censor) : tant qu'on tient, le morceau est lu à l'envers depuis
+    /// l'instant présent, au même tempo ; au relâchement, on retombe là où il en serait sans le
+    /// geste (comme un roll : toujours en slip). Pendant le reverse, lecture directe : pas de
+    /// keylock ni de transposition, la hauteur suit la vitesse.
+    pub fn reverse(&mut self, on: bool) {
+        if on == self.rev {
+            return;
+        }
+        if on {
+            if self.scratch.is_some() || self.brake_speed > 0.0 {
+                return;
+            }
+            if self.playing {
+                self.begin_xfade();
+            }
+            self.rev_own = self.shadow.is_none();
+            if self.rev_own {
+                self.shadow = Some(self.pos);
+            }
+            self.rev = true;
+        } else {
+            self.rev = false;
+            self.kl_live = false;
+            if std::mem::take(&mut self.rev_own)
+                && let Some(s) = self.shadow.take()
+            {
+                self.jump_to(s);
+            } else if self.playing {
+                self.begin_xfade();
+            }
+        }
+    }
+
+    pub fn reversed(&self) -> bool {
+        self.rev
+    }
+
     /// Un échantillon du nuage figé : deux grains de Hann à moitié superposés, chacun pris un peu
     /// avant ou après l'instant figé (au hasard), pour un son tenu sans bourdonnement.
     fn frozen_sample(&mut self, out_sr: f64) -> (f32, f32) {
@@ -385,7 +431,7 @@ impl Player {
     /// Mode slip : coupé pendant une boucle, la boucle continue mais n'y revient plus en sortant.
     pub fn set_slip(&mut self, on: bool) {
         self.slip = on;
-        if !on && !self.rolling {
+        if !on && !self.rolling && !self.rev {
             self.shadow = None;
         }
     }
@@ -550,7 +596,10 @@ impl Player {
             && self.brake_speed == 0.0
             && let Some(mb) = master_beat
         {
-            let err = wrap(mb + self.offset - self.beat());
+            // Pendant le reverse, c'est la position fantôme qu'on cale : elle seule avance.
+            let at = if self.rev { self.shadow.unwrap_or(self.pos) } else { self.pos };
+            let beat = (at / self.sr() - self.first_beat) * self.bpm / 60.0;
+            let err = wrap(mb + self.offset - beat);
             self.corr = (err * 0.6).clamp(-0.03, 0.03);
         } else {
             self.corr = 0.0;
@@ -574,7 +623,7 @@ impl Player {
         }
         let rate = self.step * tempo * (1.0 + self.corr + self.bend) * speed;
         // Pendant le freinage, pas de keylock : la hauteur descend avec la vitesse, comme un disque.
-        let (mut l, mut r) = if self.stretching() && !braking { self.stretch(out_sr) } else { self.src(self.pos) };
+        let (mut l, mut r) = if self.stretching() && !braking && !self.rev { self.stretch(out_sr) } else { self.src(self.pos) };
         if self.old_left > 0 {
             let a = self.old_left as f32 / XFADE as f32;
             let (ol, or) = self.src(self.old);
@@ -586,6 +635,21 @@ impl Player {
         if braking {
             // Frein ou spinback : la tête peut reculer (pas avant le début).
             self.pos = (self.pos + rate * self.env.min(1.0) as f64).max(0.0);
+        } else if self.rev {
+            // Reverse tenu : la tête recule (pas avant le début), le fantôme avance — et tourne
+            // dans la boucle s'il y en a une, pour qu'on y retombe au relâchement.
+            let adv = rate.max(0.0) * self.env.min(1.0) as f64;
+            self.pos = (self.pos - adv).max(0.0);
+            if let Some(s) = self.shadow.as_mut() {
+                *s += adv;
+                if self.rev_own
+                    && let Some((a, b)) = self.looping
+                    && *s >= b
+                    && b > a
+                {
+                    *s = a + (*s - b) % (b - a);
+                }
+            }
         } else if self.playing || self.env > 0.0 {
             self.pos += rate.max(0.0) * self.env.min(1.0) as f64;
             if let Some(s) = self.shadow.as_mut() {
@@ -594,6 +658,7 @@ impl Player {
         }
         if let Some((a, b)) = self.looping
             && self.pos >= b
+            && !self.rev
         {
             self.begin_xfade();
             self.pos = a + (self.pos - b);
@@ -990,6 +1055,85 @@ mod tests {
             p.render(120.0, None, sr);
         }
         assert!(!p.frozen() && p.frz_mix < 1e-3);
+    }
+
+    /// Une rampe : la valeur d'un échantillon dit où on est dans le fichier.
+    fn ramp(secs: f64, sr: f32) -> Arc<Audio> {
+        let n = (secs * sr as f64) as usize;
+        Arc::new(Audio { data: (0..n).flat_map(|i| [i as f32 / n as f32; 2]).collect(), sr })
+    }
+
+    #[test]
+    fn reverse_tenu_puis_retour_en_place() {
+        let _cpu = crate::heavy_test();
+        let sr = 48000.0;
+        let run = |p: &mut Player, secs: f64| -> Vec<f32> { (0..(secs * sr) as usize).map(|_| p.render(120.0, None, sr).0).collect() };
+        for keylock in [false, true] {
+            let mut p = Player::new(ramp(20.0, 48000.0), 120.0, 0.0, 8.0);
+            p.sync = false;
+            p.keylock = keylock;
+            p.play();
+            run(&mut p, 0.5);
+            let t0 = p.secs();
+            p.reverse(true);
+            assert!(p.reversed());
+            let out = run(&mut p, 1.0);
+            // La tête a reculé d'une seconde, et le son descend la rampe (passé le fondu d'entrée).
+            assert!((p.secs() - (t0 - 1.0)).abs() < 0.01, "keylock {keylock} : tête à {} au lieu de {}", p.secs(), t0 - 1.0);
+            assert!(out[4800..].windows(2).all(|w| w[1] < w[0]), "keylock {keylock} : le son doit reculer");
+            let jump = out.windows(2).map(|w| (w[1] - w[0]).abs()).fold(0.0f32, f32::max);
+            assert!(jump < 0.01, "keylock {keylock} : pas de claquement à l'entrée ({jump})");
+            // Relâché : on retombe là où le morceau en serait, et il avance de nouveau.
+            p.reverse(false);
+            assert!(!p.reversed());
+            assert!((p.secs() - (t0 + 1.0)).abs() < 0.01, "keylock {keylock} : retour à {} au lieu de {}", p.secs(), t0 + 1.0);
+            let out = run(&mut p, 0.5);
+            assert!(out[4800..].windows(2).filter(|w| w[1] > w[0]).count() > out.len() * 8 / 10 - 4800, "keylock {keylock} : le son repart en avant");
+            assert!((p.secs() - (t0 + 1.5)).abs() < 0.01, "{}", p.secs());
+        }
+        // Dans une boucle tenue sans slip : au relâchement, on retombe dans la boucle.
+        let mut p = Player::new(ramp(20.0, 48000.0), 120.0, 0.0, 2.0);
+        p.sync = false;
+        p.keylock = false;
+        p.play();
+        run(&mut p, 0.1);
+        p.set_loop(1.0); // 2 s à 2,5 s
+        p.reverse(true);
+        run(&mut p, 1.3);
+        assert!(p.secs() < 2.0, "la tête sort de la boucle par le bas : {}", p.secs());
+        p.reverse(false);
+        assert!((2.0..2.5).contains(&p.secs()), "retour dans la boucle : {}", p.secs());
+        run(&mut p, 1.0);
+        assert!((2.0..2.5).contains(&p.secs()) && p.looping.is_some(), "la boucle tient : {}", p.secs());
+        // La boucle quittée, ou le slip coupé, pendant le reverse : le relâchement ramène quand même en place.
+        let mut p = Player::new(ramp(20.0, 48000.0), 120.0, 0.0, 6.0);
+        p.sync = false;
+        p.keylock = false;
+        p.set_slip(true);
+        p.play();
+        run(&mut p, 0.1);
+        let t0 = p.secs();
+        p.reverse(true);
+        run(&mut p, 0.5);
+        p.set_loop(0.0);
+        p.set_slip(false);
+        assert!(p.reversed() && p.secs() < t0, "toujours à l'envers : {}", p.secs());
+        run(&mut p, 0.5);
+        p.reverse(false);
+        assert!((p.secs() - (t0 + 1.0)).abs() < 0.01, "retour en place : {} au lieu de {}", p.secs(), t0 + 1.0);
+        // Au début du morceau : la tête s'arrête à zéro, sans rien casser.
+        let mut p = Player::new(ramp(20.0, 48000.0), 120.0, 0.0, 0.2);
+        p.sync = false;
+        p.play();
+        run(&mut p, 0.1);
+        p.reverse(true);
+        let out = run(&mut p, 1.0);
+        assert!(p.secs() == 0.0 && out.iter().all(|v| v.is_finite()));
+        p.reverse(false);
+        assert!((p.secs() - 1.3).abs() < 0.01, "{}", p.secs());
+        // Deux appuis de suite, ou un relâchement sans appui : sans effet.
+        p.reverse(false);
+        assert!((p.secs() - 1.3).abs() < 0.01);
     }
 
     #[test]

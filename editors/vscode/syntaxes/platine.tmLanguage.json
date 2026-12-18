@@ -263,7 +263,7 @@
       ]
     },
     "map": {
-      "begin": "^(map)\\s+(cc|note|bend)\\s+([0-9]+\\s+)?(?:ch\\s+[0-9]+\\s+)?(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge|scene|cue|vol|pitch|jog|cuepoint|sync|keylock|hot|loop|jump|echo|echoout|brake|cuemix|cuevol|roll|repeat|freeze|slip|keysync|pad|sample|spinback|fx|fxamt|macro)\\b",
+      "begin": "^(map)\\s+(cc|note|bend)\\s+([0-9]+\\s+)?(?:ch\\s+[0-9]+\\s+)?(filter|fader|eq|bpm|xfade|mute|solo|kill|tap|back|play|nudge|scene|cue|vol|pitch|jog|cuepoint|sync|keylock|hot|loop|jump|echo|echoout|brake|cuemix|cuevol|roll|repeat|freeze|reverse|censor|slip|keysync|pad|sample|spinback|fx|fxamt|macro)\\b",
       "end": "$",
       "beginCaptures": {
         "1": {

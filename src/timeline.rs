@@ -215,7 +215,9 @@ impl Timeline {
             let w: Vec<&str> = body.split_whitespace().collect();
             if w.first() == Some(&"à") {
                 if let Some(beat) = w.get(1).and_then(|b| b.parse::<f64>().ok()) {
-                    out.push((self.secs_of(beat).max(*t), w[2..].join(" ")));
+                    // `… groupe 1` (action annulable seule) : le geste, sans son groupe.
+                    let end = if w.len() >= 5 && w[w.len() - 2] == "groupe" { w.len() - 2 } else { w.len() };
+                    out.push((self.secs_of(beat).max(*t), w[2..end].join(" ")));
                 }
             } else {
                 out.push((*t, body.clone()));

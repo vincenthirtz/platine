@@ -83,7 +83,7 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
 - **en haut** : l'[espace de travail](#espaces-de-travail), tempo maître et TAP, vumètre et limiteur du master, **charge audio** (CPU %, ⚠ en rouge si un incident vient d'arriver : clic pour le [diagnostic audio](#diagnostic-audio)), Link, puis BILAN, ⚙ RÉGLAGES, ? (raccourcis), SPOTIFY LIVE, [ÉCRAN](#écran-public), [PILOTE](#pilote-automatique--platine-mixe-seule), DEMANDES et ⏺ REC ;
 - **formes d'onde** des deux decks affichés : vue entière (clic pour se déplacer, sections intro/drop/break en couleur) et vue défilante avec la grille, les cues et les hot cues, en trois couches (basses en rouge, médiums en ambre, aigus en bleu). La molette règle sa largeur (2 à 64 temps, la même pour les deux decks : calés, leurs grilles coïncident). Glisse-la : en mode **VINYL** (par défaut) tu scratches, le son suit ta main ; mode coupé, à l'arrêt elle déplace la lecture au temps près et en lecture elle pousse ou retient le morceau (pitch bend) ;
 - **deux decks** (A ou C à gauche, B ou D à droite) : tempo et écart de pitch, tonalité Camelot (verte si elle se mixe avec ce qui joue, rouge sinon), temps restant, calage de phase sur le maître, disque qui tourne (en VINYL, attrape-le pour **scratcher** : le son suit ta main, et il repart quand tu le lâches ; VINYL coupé, il pousse, retient ou déplace), GRILLE (corriger le tempo et le premier temps), CUE, ▶, SYNC, KEYLOCK, KEY SYNC, SLIP, sauts, MIX (transition automatique), fader de pitch ±8 % ;
-- **8 pads** par deck, en plusieurs modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), REPEAT ([beat repeat, freeze et stutter](#beat-repeat-freeze-et-stutter)), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
+- **8 pads** par deck, en plusieurs modes : HOT CUE (clic : saute ou pose, clic droit : efface ; les cues automatiques sont en bleu-vert), LOOP (¼ à 32 temps, ½ et ×2), ROLL (tant que le pad est enfoncé), REPEAT ([beat repeat, freeze, reverse et stutter](#beat-repeat-freeze-et-stutter)), FX (gate, flanger, écho, écho out, brake, spinback, filtre, kill basses) ;
 - **table de mixage** : gain, EQ 3 bandes (clic sur le nom : kill), filtre, 🎧 pré-écoute, vumètre et fader de volume par deck, crossfader, [transitions en un geste](#transitions-en-un-geste) et filtre master. Double-clic sur un bouton rotatif : retour au neutre ;
 - **bibliothèque** (redimensionnable), en dix onglets :
   - MORCEAUX : recherche, tris (nom, tempo, tonalité, note, énergie, suggestions), Suggestions (★★★ : ce qui se mixe le mieux après le morceau en cours), notes et énergie de chaque morceau, tes listes à gauche. Glisse un morceau sur un deck ou sa forme d'onde, double-clique pour le charger sur un deck libre, clic droit pour choisir le deck, l'ajouter à une liste ou le noter. Le morceau sélectionné a sa barre de **préparation** : étoiles et énergie à cliquer, « + liste », « Retirer de la liste » ;
@@ -515,6 +515,7 @@ Le **deck actif** a sa lettre surlignée. `Alt+←` / `Alt+→` passe d'un deck 
 | `Alt+H` | pré-écoute au casque |
 | `Alt+E` / `Alt+O` / `Alt+B` | écho / echo out / frein (voir ci-dessous) |
 | `Alt+R` (maintenu) | **roll** : boucle de ¼ de temps tant que la touche est tenue, puis le morceau repart là où il en serait |
+| `Alt+V` (maintenu) | **reverse** : le morceau à l'envers tant que la touche est tenue, puis il repart là où il en serait |
 | `Alt+G` | mode **slip** |
 | `Alt+F` / `Alt+W` | effet rythmique (gate → flanger → rien) / spinback |
 | `Ctrl+F1` … `Ctrl+F8` | pads 1 à 8 |
@@ -684,15 +685,19 @@ Une capture de moins d'une mesure (`sample 6 1/2`) devient un coup unique. Les �
 
 ### Beat repeat, freeze et stutter
 
-Trois gestes de deck, sur le mode de pads **REPEAT**, en console ou au contrôleur. Ils sont toujours en slip : quand tu relâches, le morceau reprend là où il en serait.
+Quatre gestes de deck, sur le mode de pads **REPEAT**, en console ou au contrôleur. Ils sont toujours en slip : quand tu relâches, le morceau reprend là où il en serait.
 
 | | |
 |---|---|
 | `repeat D 1/2` / `repeat D off` | **beat repeat** : répète les derniers temps *déjà joués* (de 1/32 à 8 temps). Le roll, lui, part du temps en cours |
 | `freeze D` / `freeze D off` | **freeze** : le son se fige sur l'instant, tenu par un nuage de grains ; la lecture continue dessous |
+| `reverse D` / `reverse D off` | **reverse** (censor) : le morceau est lu à l'envers depuis l'instant présent, au même tempo, tant que tu tiens. Aussi `censor D`, et Alt+V maintenu |
 | `stutter D` / `stutter D 8` | **stutter** : rolls de plus en plus serrés (½, ¼, ⅛, 1/16 de temps) sur 4 (ou N) temps, à partir du prochain temps, puis retour en place |
 
-Pads REPEAT : cinq tailles de beat repeat et FREEZE se tiennent (enfoncés), STUTTER 4 et STUTTER 8 se déclenchent d'un clic. Au contrôleur : `map note 41 repeat a 1/2`, `map note 42 freeze a`.
+Pads REPEAT : cinq tailles de beat repeat, FREEZE et REVERSE se tiennent (enfoncés) ; STUTTER se déclenche d'un clic (4 temps) ou d'un clic droit (8 temps). Au contrôleur : `map note 41 repeat a 1/2`, `map note 42 freeze a`, `map note 43 reverse a`.
+
+- Pendant le reverse, le morceau est lu directement : ni keylock ni transposition, la hauteur suit la vitesse (comme pendant un frein). Si le tempo du deck est loin de celui du morceau, on l'entend le temps du geste.
+- Dans une boucle, le reverse en sort par le bas ; au relâchement, on retombe dans la boucle.
 
 ### Transitions automatiques
 
@@ -744,12 +749,17 @@ Trois styles : **doux** (fondus de 32 mesures, énergie stable), **équilibré**
 - **MAINTENANT** : enchaîner à la prochaine mesure ;
 - **+8 MESURES** : rester sur ce morceau ;
 - **AUTRE** : un autre suivant ;
+- **🎧 ESSAI** (`pilote essai`) : écouter d'avance, au casque, la transition qu'il a prévue ;
 - **ANNULER** : arrêter la transition ;
 - `pilote off` : reprendre les commandes.
 
 Les morceaux pas encore analysés sont possibles en dernier recours (ils le sont au chargement) ; une bibliothèque analysée et notée (énergie) donne de bien meilleurs choix.
 
-En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les dernières décisions), `pilote style doux|equilibre|energique`, `pilote fx 0..3`, `pilote maintenant|prolonger|autre`.
+En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les dernières décisions), `pilote style doux|equilibre|energique`, `pilote fx 0..3`, `pilote maintenant|prolonger|autre`, `pilote essai`.
+
+**Écouter sa transition avant qu'elle parte.** Dès que le pilote a décidé (« « Un » → « Deux » : filtre sur 8 mesures, mesure 65 »), `pilote essai` la rend et la joue dans le casque, comme [`essai`](#répéter-une-transition-au-casque) le fait pour les tiennes : le morceau qui sort est pris là où il sera quand elle partira (sa mesure de sortie), celui qui entre sur sa mesure d'entrée, avec le saut de tempo s'il y en a un. La salle n'entend rien, la console et le plan du pilote ne bougent pas. Si elle ne te plaît pas : AUTRE, +8 MESURES, ou une règle (`pilote interdit filtre`). `essai stop` arrête l'écoute.
+
+- L'essai part de la console telle qu'elle est maintenant : ce que tu changes d'ici la vraie transition (un filtre, un volume) ne s'y entend pas. Tant que le suivant n'est pas chargé et analysé, il n'y a rien à essayer : Platine le dit.
 
 **Ses règles.** Tu fixes ce qu'il ne doit jamais faire, et il s'y tient (elles restent quand tu coupes le pilote, et **d'une soirée à l'autre** : Platine les rappelle au lancement) :
 
@@ -863,16 +873,19 @@ Le code joue sur un deck libre, hors du crossfader, puis ce deck est libéré à
 | `varie c 0.6 toutes 4` | audace (0.3 par défaut : 2 changements ; 1 : 4 changements) et période en mesures |
 | `varie c off` (ou clic sur ✱ VARIE) | retour au code du fichier, à la prochaine mesure |
 | `varie c garde` (ou clic droit) | la variation qui joue est écrite dans le fichier (elle entre dans l'historique) |
+| `varie c verrou kick bass` / `varie c libre [kick]` | ces pistes ne bougent plus (ni par les variations, ni par le [morphing](#morphing-entre-deux-sets)) / les rend (sans nom : toutes). `varie c verrou` : la liste |
 
 Les variations partent toujours du code du fichier : elles ne dérivent pas d'une fois sur l'autre. Si tu modifies le fichier pendant ce temps, elles varient autour du nouveau code. Elles ne sont ni écrites ni gardées dans l'historique, mais le [script du mix](#le-mix-devient-du-code) les note, et le rendu les rejoue. Les coups de grosse caisse sur les temps ne bougent jamais : le groove reste posé.
 
 - Seules les pistes à motif simple varient (celles du séquenceur, ou `<[…] […]>` une mesure par élément) ; les motifs avancés restent tels quels.
+- **Pistes verrouillées.** Dans la fenêtre, un clic droit sur une piste du set la verrouille (🔒) ou la rend. Le verrou vaut pour les variations et pour le morphing, jusqu'à l'éjection du deck ; il n'est pas gardé pour la soirée suivante. Si tout ce qui peut varier est verrouillé, le code du fichier joue.
 
 ### Morphing entre deux sets
 
 `morph c d 8` transforme le set de C en celui de D, un pas par mesure, pendant 8 mesures. On peut aussi viser un fichier : `morph c "breakbeat.dj" 16`. Les pistes présentes des deux côtés changent coup par coup, et leurs réglages chiffrés (gain, filtre, réverb…) glissent ; le tempo aussi. Les pistes de C seul s'éclaircissent jusqu'à disparaître, celles de D seul arrivent coup par coup. À la fin, C joue exactement le code de D. Le fichier de C ne change pas : `reload` y revient, et `morph off` arrête en route.
 
 - Un motif avancé, un autre son ou un autre synthé ne peuvent pas glisser : ils changent à mi-chemin.
+- Une piste verrouillée (`varie c verrou kick`, ou `morph c verrou kick`) reste celle de C du début à la fin, arrivée comprise : « C joue le set de D, sauf kick ». Une piste verrouillée que C n'a pas n'entre pas. On peut verrouiller ou rendre une piste pendant le morphing : elle suit à la mesure suivante.
 
 ### File d'attente de la soirée
 
@@ -944,9 +957,15 @@ Un **instantané** garde toute la console : volumes, EQ, filtres et côtés des 
 | `instant 1` | garde la console telle qu'elle est dans l'emplacement 1 (de 1 à 8) |
 | `rappel 1` | y revient d'un coup |
 | `rappel 1 8` | y revient en 8 mesures, à partir de la prochaine mesure : les réglages glissent, un effet qui s'allume entre à zéro, un effet qui s'éteint sort à la fin |
+| `rappel stop` | un rappel en fondu s'arrête où il en est : la console y reste |
+| `rappel annule` | il s'arrête, et la console revient d'un coup où elle était avant le rappel |
 | `instant` / `instant 1 off` | ce qui est gardé (● : la console y est en ce moment) / libère l'emplacement |
 
-Dans la fenêtre, onglet EFFETS : huit boutons. Clic : rappelle ; Maj+clic : en 4 mesures ; clic droit (ou clic sur un bouton vide) : garde. Pendant un rappel en fondu, les curseurs affichés montrent déjà l'arrivée ; une transition en cours (`mix`) doit d'abord se finir.
+Dans la fenêtre, onglet EFFETS : huit boutons. Clic : rappelle ; Maj+clic : en 4 mesures ; clic droit (ou clic sur un bouton vide) : garde. Pendant un rappel en fondu, les curseurs, les potards et le crossfader affichés suivent le fondu pas à pas, et l'onglet montre où il en est (« ▸ 2 · 45 % ») avec **STOP** et **ANNULER**. Une transition en cours (`mix`) doit d'abord se finir.
+
+- Arrêter un rappel ne touche à rien d'autre : un stutter ou une transition programmés continuent. `mix stop`, lui, oublie tout ce qui est programmé : un rappel en fondu s'arrête alors où il en est.
+- Un nouveau `rappel` pendant un fondu part de là où la console en est.
+- Un réglage que le fondu pilote et que tu bouges à la main pendant ce temps est repris par le fondu au pas suivant : `rappel stop` d'abord. Les autres réglages restent à toi.
 
 Une **macro** pilote plusieurs réglages d'un seul geste. Chaque réglage a sa course : sa valeur quand la macro est à 0, et sa valeur quand elle est à 1.
 
@@ -999,7 +1018,7 @@ map note 12 ch 1 cuepoint a
 map note 0 ch 8 hot a 1         // hot cues 1 à 8 ; aussi : sync a, keylock a, keysync a, loop a 4, jump a -16
 map note 20 ch 1 loop a /2      // boucle ÷2 ; loop a x2 la double
 map note 21 ch 1 echo a         // écho ; aussi : echoout a, brake a
-map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : slip a, spinback a, repeat a 1/2, freeze a
+map note 22 ch 1 roll a 1/8     // roll tant que le pad est enfoncé ; aussi : slip a, spinback a, repeat a 1/2, freeze a, reverse a
 map note 23 ch 1 fx a gate      // effet rythmique (gate ou flanger ; le même bouton le coupe)
 map cc 34 ch 1 fxamt a          // dosage de l'effet
 map note 24 ch 10 pad 1         // pads 1 à 8 (la LED s'allume pendant le son)
@@ -1209,7 +1228,7 @@ L'onglet **TIMELINE** montre le script `.mix` en courbes : volume, graves, médi
 | double-clic sur une courbe | ajoute un geste à cet endroit |
 | ENREGISTRER · RENDU | écrit le script (un script encore en train de s'écrire est enregistré à part, en « (édité) ») · le rejoue en WAV 24 bits |
 
-Les points creux sont les gestes datés au temps du maître, posés par les transitions (`à 64 b vol 0.5`) : les déplacer change ce temps, qui reste calé sur la mesure du mix. Les lignes que tu ne touches pas restent telles quelles (commentaires, sources des sets).
+Les points creux sont les gestes datés au temps du maître, posés par les transitions (`à 64 b vol 0.5`) : les déplacer change ce temps, qui reste calé sur la mesure du mix. Les lignes que tu ne touches pas restent telles quelles (commentaires, sources des sets). Un rappel d'instantané en fondu écrit ses pas avec un groupe (`à 64 a vol 0.5 groupe 1`) : la ligne `à-annule 1`, écrite par `rappel stop`, oublie ceux qui restent, et le rendu s'arrête au même endroit que toi.
 
 - Les points des gestes datés au maître sont placés d'après le tempo et la position notés dans le script : une montée de tempo progressive (`rampe`) les décale un peu à l'affichage, pas au rendu.
 - Pas de courbe pour les effets, les stems ou les pads : leurs lignes restent dans le script et se corrigent dans un éditeur de texte.
@@ -1452,7 +1471,7 @@ Utile pour savoir quelle marge ta machine a avant une soirée : au-delà de 50 %
 
 ### Soirée simulée
 
-`platine endurance` calcule tout le son d'une soirée entière, sans carte son et aussi vite que la machine le permet (6 h de son en 20 minutes environ). Un scénario de 32 mesures se répète : un morceau entre sur l'autre deck avec sync et keylock, transition datée, l'ancien sort, le code du set est remplacé, écho, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
+`platine endurance` calcule tout le son d'une soirée entière, sans carte son et aussi vite que la machine le permet (6 h de son en 20 minutes environ). Un scénario de 32 mesures se répète : un morceau entre sur l'autre deck avec sync et keylock, transition datée, l'ancien sort, le code du set est remplacé, écho, reverse, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
 
 ```powershell
 platine endurance        # 6 h de son
@@ -1531,8 +1550,8 @@ src/
     audio.rs        sorties et entrée audio (cpal), gardien qui les rouvre (sortie, casque, entrée), enregistreur
     lancement.rs    démarrage, boucles de fond (LED, Link, session), console texte
     commandes.rs    toutes les commandes de la console, l'aide
-    console.rs      tranches de console, transport, boucles, roll, beat repeat, freeze, stutter
-    instantanes.rs  instantanés de console (rappel immédiat ou en fondu) et macros
+    console.rs      tranches de console, transport, boucles, roll, beat repeat, freeze, reverse, stutter
+    instantanes.rs  instantanés de console (rappel immédiat, ou en fondu suivi par les curseurs et annulable seul) et macros
     biblio.rs       tags, listes intelligentes, doublons, analyses douteuses
     transitions.rs  transitions, répétition au casque, automix
     pilote.rs       pilote automatique, règles, plan de soirée
@@ -1563,7 +1582,7 @@ src/
   pads.rs     pads : corne de brume et sirène fabriquées, sons affectés (pads.txt), boucles du sampler
   midi.rs     horloge MIDI entrante/sortante, entrées de contrôleur (midir)
   engine.rs   séquenceur précis à l'échantillon, 4 decks avec tranches de console, crossfader, scènes, casque (dosage, split, répétition d'une transition), écho par tranche, gate et flanger par tranche, pads, actions datées sur les temps (transitions), bus d'effets, rack d'effets du master (écho, reverb, phaser, flanger, filtre balayé), isolateur, limiteur, PLL
-  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, beat repeat, freeze (grains), scratch, Hermite
+  player.rs   lecture d'un morceau : synchro tempo + phase, départ quantifié, cues, boucles (÷2, ×2, déplacement), pitch, keylock et transposition (WSOLA), frein, spinback, slip, roll, beat repeat, freeze (grains), reverse tenu, scratch, Hermite
   media.rs    décodage des fichiers audio (symphonia), forme d'onde 3 bandes, sonie EBU R128, cache (grille, cues, tonalité, gain)
   analysis.rs détection du tempo et de la grille (flux d'énergie 3 bandes, autocorrélation, repliement)
   link.rs     protocole Ableton Link (découverte multicast, mesure du temps, session partagée)

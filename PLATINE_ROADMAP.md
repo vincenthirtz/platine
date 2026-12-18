@@ -1,6 +1,6 @@
 # Platine — feuille de route technique
 
-Dernière mise à jour : 2026-12-18 (version 0.28.0).
+Dernière mise à jour : 2026-12-18 (version 0.29.0).
 
 Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
 
@@ -18,9 +18,9 @@ Au moment de l'audit (0.24.0) :
 
 Aujourd'hui (après les trois incréments) :
 
-- **Taille** : 46 090 lignes de Rust en 62 fichiers, et 36 sets tout faits compilés dans le programme.
-- **Tests** : 281 (dont 55 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 15 pour le lecteur, 6 pour la bibliothèque, 6 pour la fenêtre).
-- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 270 lignes. `gui.rs` (7 320 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
+- **Taille** : 46 970 lignes de Rust en 62 fichiers, et 36 sets tout faits compilés dans le programme.
+- **Tests** : 284 (dont 56 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 6 pour la bibliothèque, 6 pour la fenêtre).
+- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 290 lignes. `gui.rs` (7 380 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
 
 ### 1.2 Fils d'exécution
 
@@ -96,7 +96,7 @@ Aujourd'hui (après les trois incréments) :
 | P1 | Aucune règle utilisateur : pas de transitions interdites ou imposées, pas de plage de tempo, pas de liste « à éviter » | **fait** en partie (§4) |
 | P2 | Le pilote touche la console sans demander (gain automatique, keylock, transposition, volume, crossfader) ; aucune notion de verrou | **fait** en partie (§4) |
 | P3 | Les décisions du pilote ne sont pas notées dans le script `.mix` (seulement dans son journal) | **fait** : lignes datées `// pilote : …`, ignorées par le rendu et la timeline (test `pilote_automatique`) |
-| P4 | Pas de simulation de la transition que le pilote a prévue (`essai` existe pour les transitions manuelles) | à faire, en réutilisant `rehearse` |
+| P4 | Pas de simulation de la transition que le pilote a prévue (`essai` existe pour les transitions manuelles) | **fait** : `pilote essai` rend la transition prévue et la joue au casque, le morceau qui sort pris à sa mesure de sortie, celui qui entre à sa mesure d'entrée (test `pilote_essaie_sa_transition`). Le script est vérifié ; l'écoute au casque elle-même n'a pas été essayée |
 | B1 | Recherche par parcours linéaire à chaque frappe (le terminal la refait à chaque image) | en partie : le texte cherché est préparé une fois par morceau et la fenêtre met le résultat en cache 2 s ; pas d'index inversé (inutile en dessous de quelques dizaines de milliers de morceaux) |
 | B2 | Ni doublons, ni morceaux mal analysés, ni étiquettes, ni listes dynamiques | **fait** (§4) |
 
@@ -114,30 +114,30 @@ Blocs de 512 images à 48 kHz (10,7 ms de son par bloc), version optimisée, sur
 
 | Scénario | Moyenne | 99 % | Pire | Charge |
 |---|---|---|---|---|
-| moteur au repos | 99 µs | 151 µs | 171 µs | 0,9 % |
-| set dense (8 pistes, sidechain, LFO) | 379 µs | 557 µs | 778 µs | 3,6 % |
-| 64 voix (supersaw, fm, longues queues) | 1 052 µs | 1 453 µs | 1 602 µs | 9,9 % |
-| 4 decks audio, sync + keylock | 555 µs | 940 µs | 1 048 µs | 5,2 % |
-| soirée chargée : 2 decks keylock + set dense + 5 effets master | 726 µs | 1 053 µs | 1 090 µs | 6,8 % |
+| moteur au repos | 96 µs | 123 µs | 184 µs | 0,9 % |
+| set dense (8 pistes, sidechain, LFO) | 388 µs | 749 µs | 884 µs | 3,6 % |
+| 64 voix (supersaw, fm, longues queues) | 1 039 µs | 1 446 µs | 2 513 µs | 9,7 % |
+| 4 decks audio, sync + keylock | 538 µs | 875 µs | 1 282 µs | 5,0 % |
+| soirée chargée : 2 decks keylock + set dense + 5 effets master | 712 µs | 1 100 µs | 1 180 µs | 6,7 % |
 
-Lecture : même le pire bloc mesuré (1,6 ms ici, jusqu'à 2,2 ms selon l'exécution) reste cinq fois sous la durée du bloc. D'une exécution à l'autre, les moyennes bougent d'environ 5 % : trois passes après les variations de piste (`every` multiples, `sometimes`, `ply`, `off`) donnent 379 à 387 µs pour le set dense et 711 à 739 µs pour la soirée chargée, contre 375 et 687 µs à la version 0.26.0. Les motifs de ces scénarios n'utilisent pas les nouvelles variations : l'écart, s'il y en a un, est dans le bruit de la mesure. Avant la correction des nombres dénormalisés, le moteur au repos coûtait 909 µs (8,5 %).
+Lecture : même le pire bloc mesuré (2,5 ms ici, 1,4 à 2,5 ms selon l'exécution) reste quatre fois sous la durée du bloc. Après le reverse tenu et les actions datées de groupe, trois passes donnent 366 à 388 µs pour le set dense, 538 à 542 µs pour les 4 decks et 701 à 717 µs pour la soirée chargée : inchangé. D'une exécution à l'autre, les moyennes bougent d'environ 5 % : trois passes après les variations de piste (`every` multiples, `sometimes`, `ply`, `off`) donnent 379 à 387 µs pour le set dense et 711 à 739 µs pour la soirée chargée, contre 375 et 687 µs à la version 0.26.0. Les motifs de ces scénarios n'utilisent pas les nouvelles variations : l'écart, s'il y en a un, est dans le bruit de la mesure. Avant la correction des nombres dénormalisés, le moteur au repos coûtait 909 µs (8,5 %).
 
 ### 2.7 Soirée simulée (`platine endurance`)
 
-Une soirée entière calculée sans carte son, version optimisée, sur la machine de développement. Scénario de 32 mesures répété 360 fois à 126 bpm : entrée d'un morceau (sync, keylock), transition datée, sortie de l'ancien, code du set remplacé (le deuxième code passe par `every 4 last`, `every 2+1`, `sometimes`, `ply`, `off` et `*1.5`), écho, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
+Une soirée entière calculée sans carte son, version optimisée, sur la machine de développement. Scénario de 32 mesures répété 360 fois à 126 bpm : entrée d'un morceau (sync, keylock), transition datée, sortie de l'ancien, code du set remplacé (le deuxième code passe par `every 4 last`, `every 2+1`, `sometimes`, `ply`, `off` et `*1.5`), écho, reverse tenu, roll, beat repeat, freeze, note au clavier, capture d'un pad, filtre, boucle.
 
 | Mesure | Résultat |
 |---|---|
-| Son calculé | 6 h 05 min 43 s, en 19 min 33 s (charge moyenne 5,3 % ; la machine compilait et testait en même temps) |
-| Échantillons infinis, NaN ou au-delà du plein niveau | 0 (crête 0,909 sur les 16 dernières tranches) |
-| Niveau efficace par tranche de 10 minutes | de 0,2685 à 0,2692 sur les 16 dernières tranches (0,2688 pour la dernière) ; les 20 premières n'ont pas été relevées cette fois, le verdict « niveau stable » porte sur toutes |
-| Mémoire vivante | 72,0 Mo à chaque tranche relevée ; verdict « mémoire stable » sur toutes |
+| Son calculé | 6 h 05 min 43 s, en 18 min 10 s (charge moyenne 4,9 %) |
+| Échantillons infinis, NaN ou au-delà du plein niveau | 0 (crête 0,909 au plus sur les 36 tranches) |
+| Niveau efficace par tranche de 10 minutes | de 0,2683 à 0,2694 sur les 36 tranches (0,2688 pour la dernière) |
+| Mémoire vivante | 72,0 Mo à chacune des 36 tranches |
 | Appels à l'allocateur sur le chemin audio | 0 pendant le calcul des blocs, 0 pendant la prise des commandes |
 | Dérive du tempo | 0,02 millionième : 2,5 dix-millièmes de mesure, soit 0,5 ms en 6 h |
-| Commandes, objets passés par la corbeille, captures | 12 961, 1 079, 360 ; aucune action datée, aucun coup, aucun objet perdu |
-| Pointe du moteur (pire bloc qui revient à chaque cycle) | 750 µs, soit 7 % d'un bloc, au pas 6 du scénario (1 157 µs à la version 0.26.0, avec l'ancien deuxième code) |
+| Commandes, objets passés par la corbeille, captures | 13 681 (le reverse tenu en ajoute deux par cycle), 1 079, 360 ; aucune action datée, aucun coup, aucun objet perdu |
+| Pointe du moteur (pire bloc qui revient à chaque cycle) | 700 µs, soit 7 % d'un bloc, au pas 5 du scénario (750 µs à la version 0.28.0, 1 157 µs à la 0.26.0) |
 
-Lecture de la pointe : au chronomètre, quelques blocs sur des centaines de milliers prennent 15 à 25 ms. Ils ne tombent jamais au même endroit d'une exécution à l'autre alors que le calcul est identique : c'est le système qui interrompt un fil ordinaire lancé à pleine vitesse (le vrai fil audio, lui, est prioritaire et ne calcule que 5 % du temps). La simulation les écarte en ne gardant, pour chaque pas du scénario, que le pire bloc qui revient à chaque cycle.
+Lecture de la pointe : au chronomètre, quelques blocs sur deux millions (51 cette fois, le pire à 8,9 ms ; 15 à 25 ms lors d'exécutions plus chargées) dépassent 2,5 ms. Ils ne tombent jamais au même endroit d'une exécution à l'autre alors que le calcul est identique : c'est le système qui interrompt un fil ordinaire lancé à pleine vitesse (le vrai fil audio, lui, est prioritaire et ne calcule que 5 % du temps). La simulation les écarte en ne gardant, pour chaque pas du scénario, que le pire bloc qui revient à chaque cycle.
 
 Ce que la simulation ne couvre pas : la carte son elle-même (retards de rappel, débranchement), l'interface, les stems, l'entrée audio, Link et l'horloge MIDI. Elle dit que le moteur tient la durée, pas que la machine la tient.
 
@@ -163,7 +163,7 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Horodatage cpal pour la latence réelle (A5)
 - [x] Canal de commandes sans allocation (A7)
 - [x] Test de longue durée : `platine endurance`, soirée miniature dans les tests, compteur d'allocations
-- [ ] Latence d'entrée mesurée (horodatage de capture)
+- [x] Latence d'entrée mesurée (horodatage de capture) — à vérifier sur une vraie carte son
 - [ ] Débranchement réel d'un périphérique, à essayer à la main (A8)
 
 ### Phase 3 — Expérience utilisateur
@@ -181,7 +181,7 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Variables de motif (`let groove = "…"`, puis `$groove`) et presets de paramètres (`preset dub = lpf 400 res 0.6`) (L1), coloration dans la fenêtre et dans VS Code, complétion de `$nom`
 - [x] 25 sets tout faits de plus (36 en tout), chacun vérifié par `check` (aucune remarque) et par un rendu de chaque scène ; le test `sets_d_exemple_sans_erreur_ni_remarque` vérifie aussi que chaque scène ne nomme que des pistes qui existent et que chaque piste sert. Aucun n'a été écouté
 - [x] Plusieurs `every` par piste, avec décalage (`every 4 last`, `every 8+6`) ; `sometimes`, `ply`, `off`, vitesses à virgule (L2, L3, L4). Vérifié par `check` et un rendu de 16 mesures d'un set d'essai ; pas écouté
-- [ ] Verrouiller des pistes pendant `varie` et `morph`
+- [x] Pistes verrouillées pendant `varie` et `morph` : `varie c verrou kick bass`, `varie c libre`, clic droit sur une piste dans la fenêtre. Une piste verrouillée reste celle du deck pendant tout le morphing, arrivée comprise
 - [ ] Différence visuelle entre le code qui joue et le code proposé (variations, morphing)
 - [ ] Aperçu des évènements à venir dans l'éditeur
 
@@ -190,8 +190,8 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Instantanés de console (`instant 1` / `rappel 1`, ou `rappel 1 8` en 8 mesures) : volumes, EQ, filtres, côtés, crossfader, échos, effets des decks et du master
 - [x] Macros de performance : une commande, un curseur ou un potard MIDI pilote jusqu'à 16 réglages
 - [x] Gestes de deck : beat repeat, freeze, stutter (console, pads REPEAT, MIDI)
-- [ ] Reverse instantané (censor)
-- [ ] Un fondu d'instantané suivi par les curseurs affichés (aujourd'hui ils sautent à l'arrivée) et annulable seul
+- [x] Reverse instantané (censor) : `reverse a`, Alt+V tenu, pad REVERSE, `map note N reverse a`. Tenu, le morceau est lu à l'envers ; relâché, il reprend là où il en serait. Vérifié par un rendu de script (la lecture recule une seconde, puis retombe à 7 s) ; pas écouté
+- [x] Fondu d'instantané suivi par les curseurs affichés, et annulable seul : `rappel stop` (il s'arrête où il en est), `rappel annule` (retour au départ). Le moteur a des actions datées « de groupe » qu'on oublie sans toucher aux autres
 - [ ] Profils de contrôleur exportables, banques et pages
 
 ### Phase 6 — DJing et automatisation
@@ -200,7 +200,7 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Simulation des prochains choix du pilote avec ses règles, sans rien charger (`pilote simule N`) (P4, en partie)
 - [x] Règles du pilote retenues d'une session à l'autre (`pilote-regles.txt`, relu au lancement), sauf les verrous de deck, qui ne valent que pour la soirée
 - [x] Décisions du pilote notées dans le script, à leur instant et avec leur raison (P3)
-- [ ] Simulation de la transition elle-même au casque (P4)
+- [x] Essai au casque de la transition prévue par le pilote : `pilote essai`, bouton 🎧 ESSAI de l'onglet PILOTE (P4)
 - [x] Bibliothèque : recherche à critères (`bpm:`, `ton:`, `energie:`, `etoiles:`, `dur:`, `#tag`, `est:`), tags, listes intelligentes, doublons, analyses douteuses, résumé `biblio` (B2)
 - [ ] Bibliothèque : tags lus dans les fichiers (ID3, Vorbis), correction d'analyse en un geste (×2, ÷2) depuis la liste, index inversé si la bibliothèque dépasse quelques dizaines de milliers de morceaux (B1)
 
@@ -212,4 +212,4 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 ## 4. Journal des incréments
 
-Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.28.0.
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.29.0.

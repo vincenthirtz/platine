@@ -247,6 +247,10 @@ struct Snap {
     mfx: [(bool, f32, f32); 5],
     /// Instantanés de console : 0 vide, 1 gardé, 2 la console y est en ce moment.
     snaps: [u8; crate::live::SNAPS],
+    /// Rappel en fondu en cours : l'instantané visé et l'avancement (0 … 1).
+    snap_fade: Option<(usize, f32)>,
+    /// Pistes verrouillées de chaque deck (ni variations ni morphing).
+    locks: [Vec<String>; DECKS],
     /// Macros : nom, position, ce qu'elle pilote.
     macros: Vec<(String, f32, String)>,
     /// Scène en cours (nom qualifié).
@@ -631,6 +635,9 @@ struct Gui {
     rolling: Option<usize>,
     /// Freeze tenu (deck), relâché quand le bouton l'est.
     freezing: Option<usize>,
+    /// Reverse tenu (deck), relâché quand le bouton l'est ; et Alt+V tenu.
+    reversing: Option<usize>,
+    rev_key: bool,
     /// Pad d'accord tenu (deck, pad) : relâché quand le bouton se lève.
     chording: Option<(usize, usize)>,
     /// Mode d'harmonie du clavier armé (None : pas armé).
@@ -772,6 +779,8 @@ impl Gui {
             overview: Default::default(),
             rolling: None,
             freezing: None,
+            reversing: None,
+            rev_key: false,
             chording: None,
             keys_harm: None,
             jog: [None; DECKS],
@@ -1063,6 +1072,8 @@ impl Gui {
                     Some(_) => 1,
                 })
             },
+            snap_fade: c.snap_fade.as_ref().map(|f| (f.n, f.t as f32)),
+            locks: c.track_locks.clone(),
             macros: if self.tab == Tab::Fx { c.macros.iter().map(|m| (m.name.clone(), m.value, m.text())).collect() } else { Vec::new() },
             scene: c.scene.clone(),
             queue: if self.tab == Tab::Queue {
@@ -1350,6 +1361,12 @@ impl eframe::App for Gui {
             self.freezing = None;
             acts.op(move |c, sh| c.freeze(d, Some(false), sh));
         }
+        if let Some(d) = self.reversing
+            && !ctx.input(|i| i.pointer.any_down())
+        {
+            self.reversing = None;
+            acts.op(move |c, sh| c.reverse(d, Some(false), sh));
+        }
         self.apply(acts, &ctx);
         ctx.request_repaint_after(Duration::from_millis(16));
     }
@@ -1362,7 +1379,7 @@ impl eframe::App for Gui {
 // ─── Clavier ────────────────────────────────────────────────────────────────
 
 /// Aide des raccourcis de la fenêtre (F1).
-const KEYS_HELP: [(&str, &str); 26] = [
+const KEYS_HELP: [(&str, &str); 27] = [
     ("Espace", "lecture / pause du deck actif"),
     ("1 … 8", "hot cues du deck actif (touches du haut du clavier, AZERTY ou QWERTY)"),
     ("Alt+← / Alt+→", "change de deck actif (cadre lumineux) ; un clic sur un deck aussi"),
@@ -1371,6 +1388,7 @@ const KEYS_HELP: [(&str, &str); 26] = [
     ("Alt+T", "KEY SYNC : s'accorde au morceau qui joue"),
     ("Alt+L · Alt+, · Alt+.", "boucle (taille réglée) · ÷2 · ×2"),
     ("Alt+R (tenu)", "roll, retour en place au lâcher"),
+    ("Alt+V (tenu)", "reverse (censor) : le morceau à l'envers, retour en place au lâcher"),
     ("Alt+↑ / Alt+↓", "saut en avant / en arrière (jumpsize)"),
     ("Alt+G", "SLIP"),
     ("Alt+E / Alt+O", "écho / echo out"),
@@ -1411,6 +1429,10 @@ impl Gui {
                 if key == Key::R && self.roll_key {
                     self.roll_key = false;
                     acts.op(move |c, sh| c.roll(d, 0.0, sh));
+                }
+                if key == Key::V && self.rev_key {
+                    self.rev_key = false;
+                    acts.op(move |c, sh| c.reverse(d, Some(false), sh));
                 }
                 continue;
             }
@@ -1473,6 +1495,10 @@ impl Gui {
                         Key::H => {
                             let letter = deck_letter(d).to_ascii_lowercase().to_string();
                             acts.op(move |c, _| c.cue(&letter));
+                        }
+                        Key::V if !self.rev_key => {
+                            self.rev_key = true;
+                            acts.op(move |c, sh| c.reverse(d, Some(true), sh));
                         }
                         Key::R if !self.roll_key => {
                             self.roll_key = true;
@@ -2551,7 +2577,7 @@ impl Gui {
                     Content::Track(t) => self.track_deck(ui, d, t, ds, s, acts),
                     Content::Set { name, versions, cursor, tracks, path, scenes, error } => {
                         let editing = self.editor.as_ref().is_some_and(|e| e.deck == d);
-                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d], s.varies[d], self.piano_open), s.keys.as_ref().filter(|k| k.0 == d).map(|k| (k.1.as_str(), k.2)), acts) {
+                        match set_deck(ui, d, (*versions, *cursor), tracks, (scenes, s.scene.as_deref()), error.as_deref(), (editing, self.steps_open[d], self.code_live[d], s.varies[d], self.piano_open), s.keys.as_ref().filter(|k| k.0 == d).map(|k| (k.1.as_str(), k.2)), &s.locks[d], acts) {
                             Some(SetOpen::Code) if editing => self.editor = None,
                             Some(SetOpen::Code) => self.open_editor(d, path, name),
                             Some(SetOpen::Steps) => self.steps_open[d] = !self.steps_open[d],
@@ -3720,7 +3746,7 @@ impl Gui {
                                 acts.op(move |c, sh| c.roll(d, b, sh));
                             }
                         }
-                        // Repeat : 5 tailles de beat repeat (tenues), le freeze (tenu), deux stutters.
+                        // Repeat : 5 tailles de beat repeat (tenues), le freeze et le reverse (tenus), le stutter.
                         PadMode::Repeat => match i {
                             0..=4 => {
                                 let b = [0.25f32, 0.5, 1.0, 2.0, 4.0][i];
@@ -3739,11 +3765,22 @@ impl Gui {
                                     acts.op(move |c, sh| c.freeze(d, Some(true), sh));
                                 }
                             }
+                            6 => {
+                                let on = ds.view.reversed;
+                                let r = pad_button(ui, pad, "◀◀ REVERSE", if on { RED } else { PAD_OFF }, on);
+                                if r.is_pointer_button_down_on() && self.reversing.is_none() {
+                                    self.reversing = Some(d);
+                                    acts.op(move |c, sh| c.reverse(d, Some(true), sh));
+                                }
+                                r.on_hover_text("Maintiens : le morceau est lu à l'envers ; lâche, il reprend là où il en serait (Alt+V tenu, `reverse a`)");
+                            }
                             _ => {
-                                let n = if i == 6 { 4.0 } else { 8.0 };
-                                if pad_button(ui, pad, &format!("STUTTER {n}"), ORANGE, false).clicked() {
+                                let r = pad_button(ui, pad, "STUTTER", ORANGE, false);
+                                if r.clicked() || r.secondary_clicked() {
+                                    let n = if r.clicked() { 4.0 } else { 8.0 };
                                     acts.op(move |c, sh| c.stutter(d, n, sh));
                                 }
+                                r.on_hover_text("Clic : stutter sur 4 temps · clic droit : sur 8 temps");
                             }
                         },
                         PadMode::Edit => match secs.get(i) {
@@ -4592,6 +4629,9 @@ impl Gui {
             }
             if ui.add(pill("AUTRE", false, GOLD)).on_hover_text("Choisir un autre morceau suivant").clicked() {
                 acts.cmd("pilote autre");
+            }
+            if ui.add(pill("🎧 ESSAI", false, VIOLET)).on_hover_text("Écouter d'avance, au casque, la transition qu'il a prévue (la salle n'entend rien) — `essai stop` l'arrête").clicked() {
+                acts.cmd("pilote essai");
             }
         });
         ui.add_space(4.0);
@@ -5809,6 +5849,16 @@ impl Gui {
                     acts.op(move |c, _| c.snap_save(n));
                 }
             }
+            // Rappel en fondu : où il en est, et de quoi l'arrêter seul (les curseurs le suivent).
+            if let Some((n, t)) = s.snap_fade {
+                ui.label(RichText::new(format!("▸ {n} · {:.0} %", t * 100.0)).small().strong().color(GOLD));
+                if ui.add(pill("STOP", false, RED)).on_hover_text("Le fondu s'arrête où il en est : la console y reste (`rappel stop`)").clicked() {
+                    acts.cmd("rappel stop");
+                }
+                if ui.add(pill("ANNULER", false, DIM)).on_hover_text("Retour d'un coup à la console d'avant le rappel (`rappel annule`)").clicked() {
+                    acts.cmd("rappel annule");
+                }
+            }
             ui.separator();
             ui.label(RichText::new("MACROS").small().strong().color(DIM));
             if s.macros.is_empty() {
@@ -6505,6 +6555,7 @@ fn set_deck(
     error: Option<&str>,
     (editing, stepping, live, varying, piano): (bool, bool, bool, bool, bool),
     keys: Option<(&str, Option<(u32, usize)>)>,
+    locks: &[String],
     acts: &mut Acts,
 ) -> Option<SetOpen> {
     let mut open = None;
@@ -6606,15 +6657,24 @@ fn set_deck(
     }
     ui.add_space(4.0);
     ui.label(
-        RichText::new("Pistes (clic : coupe / rétablit)")
+        RichText::new("Pistes (clic : coupe / rétablit · clic droit : verrouille contre les variations et le morphing)")
             .small()
             .color(DIM),
     );
     ui.horizontal_wrapped(|ui| {
+        let l = deck_letter(d).to_ascii_lowercase();
         for (name, muted) in tracks {
             let short = name.split_once('.').map_or(name.as_str(), |(_, n)| n);
-            if ui.add(pill(short, !*muted, DECK[d])).clicked() {
+            let locked = locks.iter().any(|k| k == short);
+            let label = if locked { format!("🔒 {short}") } else { short.to_string() };
+            let r = ui.add(pill(&label, !*muted, DECK[d]));
+            if r.clicked() {
                 acts.cmd(format!("{} {name}", if *muted { "unmute" } else { "mute" }));
+            } else if r.secondary_clicked() {
+                acts.cmd(format!("varie {l} {} {short}", if locked { "libre" } else { "verrou" }));
+            }
+            if locked {
+                r.on_hover_text("Verrouillée : ni les variations ni le morphing n'y touchent — clic droit pour la rendre");
             }
         }
     });

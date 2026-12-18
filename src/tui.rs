@@ -998,6 +998,9 @@ fn draw_tracks(f: &mut Frame, area: Rect, ui: &Ui, c: &Control, shared: &Shared)
                 if v.frozen {
                     spans.push(Span::styled("FREEZE ", Style::new().fg(Color::LightBlue).add_modifier(Modifier::BOLD)));
                 }
+                if v.reversed {
+                    spans.push(Span::styled("REVERSE ", Style::new().fg(Color::LightRed).add_modifier(Modifier::BOLD)));
+                }
                 if v.rolling {
                     spans.push(Span::styled("ROLL ", Style::new().fg(Color::LightMagenta).add_modifier(Modifier::BOLD)));
                 } else if v.slip {

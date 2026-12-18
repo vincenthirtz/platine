@@ -224,8 +224,9 @@ fn write_bars(bars: &[Vec<Option<String>>], seq: bool) -> String {
 }
 
 /// Une variation du set : `audace` (0 … 1) règle le nombre de changements (1 à 4). Les pistes
-/// touchées sont prises au hasard parmi celles qui ont un motif lisible. Rend le texte et ce qui a changé.
-pub fn mutate(src: &str, audace: f32, rng: &mut Rng, key: Option<Key>) -> (String, Vec<String>) {
+/// touchées sont prises au hasard parmi celles qui ont un motif lisible, jamais parmi les pistes
+/// verrouillées (`locked`). Rend le texte et ce qui a changé.
+pub fn mutate(src: &str, audace: f32, rng: &mut Rng, key: Option<Key>, locked: &[String]) -> (String, Vec<String>) {
     let n = 1 + (audace.clamp(0.0, 1.0) * 3.0).round() as usize;
     let mut out = src.to_string();
     let mut what = Vec::new();
@@ -234,7 +235,7 @@ pub fn mutate(src: &str, audace: f32, rng: &mut Rng, key: Option<Key>) -> (Strin
             break;
         }
         let rows = steps::rows(&out);
-        let ok: Vec<&steps::Row> = rows.iter().filter(|r| bars_of(&r.pattern).is_some()).collect();
+        let ok: Vec<&steps::Row> = rows.iter().filter(|r| !locked.contains(&r.name) && bars_of(&r.pattern).is_some()).collect();
         if ok.is_empty() {
             break;
         }
@@ -341,15 +342,52 @@ fn thin_pattern(name: &str, p: &str, keep: f32, seed: u64) -> Option<String> {
 /// sets se transforment pas à pas (et leurs réglages chiffrés glissent), celles de `a` seul
 /// s'éclaircissent jusqu'à disparaître, celles de `b` seul apparaissent coup par coup. Le tempo
 /// glisse ; un motif avancé, un son ou un synthé changent à mi-chemin.
-pub fn morph(a: &str, b: &str, x: f32, seed: u64) -> String {
+///
+/// Une piste verrouillée (`locked`) reste telle qu'elle est dans `a` du début à la fin, arrivée
+/// comprise ; si `a` ne l'a pas, elle n'entre pas.
+pub fn morph(a: &str, b: &str, x: f32, seed: u64, locked: &[String]) -> String {
     let x = x.clamp(0.0, 1.0);
     if x <= 0.0 {
         return a.to_string();
     }
-    if x >= 1.0 {
+    if x >= 1.0 && locked.is_empty() {
         return b.to_string();
     }
     let (ba, bb) = (blocks(a), blocks(b));
+    let is_locked = |name: &str| locked.iter().any(|l| l == name);
+    // Un bloc entier, sur sa propre ligne même s'il fermait son fichier sans retour à la ligne.
+    let push = |out: &mut String, text: &str| {
+        if !out.ends_with('\n') && !out.is_empty() {
+            out.push('\n');
+        }
+        out.push_str(text);
+        if !out.ends_with('\n') {
+            out.push('\n');
+        }
+    };
+    if x >= 1.0 {
+        // L'arrivée : le set de `b`, avec les pistes verrouillées de `a` à leur place.
+        let mut out = String::new();
+        for k in bb.iter() {
+            match k.track.as_deref().filter(|n| is_locked(n)) {
+                Some(name) => {
+                    if let Some(j) = ba.iter().position(|q| q.track.as_deref() == Some(name)) {
+                        push(&mut out, &ba[j].text);
+                    }
+                }
+                None => out.push_str(&k.text),
+            }
+        }
+        for k in ba.iter() {
+            if let Some(name) = k.track.as_deref()
+                && is_locked(name)
+                && !bb.iter().any(|q| q.track.as_deref() == Some(name))
+            {
+                push(&mut out, &k.text);
+            }
+        }
+        return out;
+    }
     let (main, other) = if x < 0.5 { (&ba, &bb) } else { (&bb, &ba) };
     let find = |v: &[Block], name: &str| v.iter().position(|k| k.track.as_deref() == Some(name));
     let bpm = |v: &[Block]| v.iter().find_map(|k| k.text.trim().strip_prefix("bpm ").and_then(|r| r.split_whitespace().next()?.parse::<f32>().ok()));
@@ -367,6 +405,12 @@ pub fn morph(a: &str, b: &str, x: f32, seed: u64) -> String {
             out.push_str(line);
             continue;
         };
+        if is_locked(name) {
+            if let Some(j) = find(&ba, name) {
+                push(&mut out, &ba[j].text);
+            }
+            continue;
+        }
         let rows = steps::rows(line);
         let Some(row) = rows.first() else {
             out.push_str(line);
@@ -406,6 +450,13 @@ pub fn morph(a: &str, b: &str, x: f32, seed: u64) -> String {
         if find(main, name).is_some() {
             continue;
         }
+        if is_locked(name) {
+            // Verrouillée et seulement dans `a` : elle reste entière ; seulement dans `b` : elle n'entre pas.
+            if x >= 0.5 {
+                push(&mut out, &k.text);
+            }
+            continue;
+        }
         let keep = if x < 0.5 { x } else { 1.0 - x };
         let Some(row) = steps::rows(&k.text).into_iter().next() else { continue };
         if let Some(p) = thin_pattern(name, &row.pattern, keep, seed) {
@@ -440,7 +491,7 @@ mod tests {
         let mut seen_change = 0;
         for seed in 0..40 {
             let mut rng = Rng::new(seed);
-            let (out, what) = mutate(SET, 0.6, &mut rng, key);
+            let (out, what) = mutate(SET, 0.6, &mut rng, key, &[]);
             assert!(crate::lang::parse(&out, Default::default()).is_ok(), "{out}");
             assert!(out.contains("fx \"bd(3,8)\""), "un motif avancé n'est pas touché");
             assert!(out.starts_with("bpm 124\n// mon set\n"));
@@ -460,22 +511,35 @@ mod tests {
         }
         assert!(seen_change >= 35, "presque toujours un changement : {seen_change}");
         // Rejouable : même graine, même variation.
-        assert_eq!(mutate(SET, 0.6, &mut Rng::new(7), key).0, mutate(SET, 0.6, &mut Rng::new(7), key).0);
+        assert_eq!(mutate(SET, 0.6, &mut Rng::new(7), key, &[]).0, mutate(SET, 0.6, &mut Rng::new(7), key, &[]).0);
+        // Pistes verrouillées : jamais touchées, les autres continuent de varier.
+        let locked = ["kick".to_string(), "bass".to_string()];
+        let mut touched = 0;
+        for seed in 0..40 {
+            let (out, what) = mutate(SET, 1.0, &mut Rng::new(seed), key, &locked);
+            assert!(out.contains("kick \"bd*4\" gain 0.9\n") && out.contains("bass saw \"<[c2 ~ c2 ~] [eb2 ~ ~ g2]>\" lpf 600\n"), "{out}");
+            assert!(what.iter().all(|w| !w.contains("kick") && !w.contains("bass")), "{what:?}");
+            touched += (out != SET) as usize;
+        }
+        assert!(touched >= 35, "les charlestons varient toujours : {touched}");
+        // Tout ce qui peut varier est verrouillé : rien ne change.
+        let all = ["kick".to_string(), "bass".to_string(), "hats".to_string()];
+        assert_eq!(mutate(SET, 1.0, &mut Rng::new(3), key, &all), (SET.to_string(), Vec::new()));
     }
 
     #[test]
     fn morphing_pas_a_pas() {
         let a = "bpm 120\nkick \"bd*4\" gain 1\nhats \"hh*8\" gain 0.4\n";
         let b = "bpm 130\nkick \"bd ~ ~ bd ~ ~ bd ~\" gain 0.6\nclap \"~ cp ~ cp\" gain 0.5\n";
-        assert_eq!(morph(a, b, 0.0, 1), a);
-        assert_eq!(morph(a, b, 1.0, 1), b);
-        let mid = morph(a, b, 0.5, 1);
+        assert_eq!(morph(a, b, 0.0, 1, &[]), a);
+        assert_eq!(morph(a, b, 1.0, 1, &[]), b);
+        let mid = morph(a, b, 0.5, 1, &[]);
         assert!(mid.starts_with("bpm 125\n"), "{mid}");
         assert!(crate::lang::parse(&mid, Default::default()).is_ok(), "{mid}");
         assert!(mid.contains("gain 0.8"), "gain du kick à mi-chemin : {mid}");
         // Un pas qui a basculé ne revient pas : le nombre de pas pris à B ne fait que monter.
         let from_b = |x: f32| {
-            let m = morph(a, b, x, 3);
+            let m = morph(a, b, x, 3, &[]);
             let r = steps::rows(&m);
             let k = steps::to_steps(&r.iter().find(|r| r.name == "kick").unwrap().pattern).unwrap();
             let kb = steps::to_steps("bd ~ ~ bd ~ ~ bd ~").unwrap();
@@ -486,7 +550,45 @@ mod tests {
         assert!(counts.windows(2).all(|w| w[0] <= w[1]), "{counts:?}");
         // Les charlestons (A seul) s'éclaircissent, le clap (B seul) arrive.
         let hits = |src: &str, name: &str| steps::rows(src).iter().find(|r| r.name == name).and_then(|r| steps::to_steps(&r.pattern)).map_or(0, |s| s.iter().flatten().count());
-        assert!(hits(&morph(a, b, 0.2, 5), "hats") >= hits(&morph(a, b, 0.8, 5), "hats"));
-        assert!(hits(&morph(a, b, 0.2, 5), "clap") <= hits(&morph(a, b, 0.8, 5), "clap"));
+        assert!(hits(&morph(a, b, 0.2, 5, &[]), "hats") >= hits(&morph(a, b, 0.8, 5, &[]), "hats"));
+        assert!(hits(&morph(a, b, 0.2, 5, &[]), "clap") <= hits(&morph(a, b, 0.8, 5, &[]), "clap"));
+    }
+
+    #[test]
+    fn morphing_avec_pistes_verrouillees() {
+        // Le dernier bloc de `a` n'a pas de retour à la ligne : il ne doit pas se coller au suivant.
+        let a = "bpm 120
+kick \"bd*4\" gain 1
+hats \"hh*8\" gain 0.4
+  hpf 7000";
+        let b = "bpm 130
+kick \"bd ~ ~ bd ~ ~ bd ~\" gain 0.6
+clap \"~ cp ~ cp\" gain 0.5
+bass saw \"c2*4\"
+";
+        let lock = |names: &[&str]| names.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Le kick (dans les deux) et les charlestons (dans A seul) verrouillés : intacts à chaque pas.
+        let l = lock(&["kick", "hats"]);
+        for x in [0.1, 0.3, 0.5, 0.7, 0.9, 1.0] {
+            let m = morph(a, b, x, 3, &l);
+            assert!(crate::lang::parse(&m, Default::default()).is_ok(), "x = {x} :\n{m}");
+            assert!(m.contains("kick \"bd*4\" gain 1\n"), "x = {x} : le kick ne bouge pas\n{m}");
+            assert!(m.contains("hats \"hh*8\" gain 0.4\n  hpf 7000\n"), "x = {x} : les charlestons restent entiers, avec leur suite\n{m}");
+            assert_eq!(m.matches("kick ").count(), 1, "x = {x} : une seule piste kick\n{m}");
+            assert_eq!(m.matches("hats ").count(), 1, "x = {x}\n{m}");
+        }
+        // À l'arrivée : le set de B, sauf les pistes verrouillées.
+        let end = morph(a, b, 1.0, 3, &l);
+        assert!(end.starts_with("bpm 130\n") && end.contains("clap \"~ cp ~ cp\" gain 0.5\n") && end.contains("bass saw \"c2*4\"\n"), "{end}");
+        assert!(!end.contains("gain 0.6"), "{end}");
+        // Une piste verrouillée que A n'a pas n'entre pas ; les autres arrivent comme d'habitude.
+        let l = lock(&["clap"]);
+        for x in [0.2, 0.6, 1.0] {
+            let m = morph(a, b, x, 3, &l);
+            assert!(!m.contains("clap"), "x = {x}\n{m}");
+        }
+        assert!(morph(a, b, 1.0, 3, &l).contains("bass saw") && !morph(a, b, 1.0, 3, &l).contains("hats"));
+        // Sans verrou, rien ne change par rapport à avant.
+        assert_eq!(morph(a, b, 1.0, 3, &[]), b);
     }
 }

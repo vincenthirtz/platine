@@ -378,7 +378,7 @@ impl Control {
         }
         let Some(&status) = msg.first() else { return };
         let ch = (status & 0x0F) + 1;
-        // Relâchement d'un bouton : roll, beat repeat et freeze s'en servent (on tient, puis on lâche).
+        // Relâchement d'un bouton : roll, beat repeat, freeze et reverse s'en servent (on tient, puis on lâche).
         if let [s, n, v] = *msg
             && (s & 0xF0 == 0x80 || (s & 0xF0 == 0x90 && v == 0))
         {
@@ -386,12 +386,13 @@ impl Control {
                 .maps
                 .iter()
                 .filter(|m| m.src == MidiSrc::Note(n) && m.ch.is_none_or(|c| c == ch))
-                .filter(|m| matches!(m.action, A::Roll(..) | A::Repeat(..) | A::Freeze(_)))
+                .filter(|m| matches!(m.action, A::Roll(..) | A::Repeat(..) | A::Freeze(_) | A::Reverse(_)))
                 .map(|m| m.action.clone())
                 .collect();
             for a in held {
                 match a {
                     A::Freeze(d) => self.freeze(d, Some(false), shared),
+                    A::Reverse(d) => self.reverse(d, Some(false), shared),
                     A::Roll(d, _) | A::Repeat(d, _) => self.roll(d, 0.0, shared),
                     _ => {}
                 }
@@ -483,6 +484,7 @@ impl Control {
                 A::Roll(d, b) => self.roll(d, b, shared),
                 A::Repeat(d, b) => self.repeat(d, b, shared),
                 A::Freeze(d) => self.freeze(d, Some(true), shared),
+                A::Reverse(d) => self.reverse(d, Some(true), shared),
                 A::Slip(d) => self.set_slip(d, None),
                 A::KeySync(d) => self.key_match(d, shared),
                 A::Pad(n) => self.pad(n as usize),
@@ -534,6 +536,7 @@ impl Control {
                 A::Echo(d) => self.echo[*d] > 0.0,
                 A::Roll(d, _) | A::Repeat(d, _) => shared.deck(*d).rolling,
                 A::Freeze(d) => shared.deck(*d).frozen,
+                A::Reverse(d) => shared.deck(*d).reversed,
                 A::Slip(d) => self.slip[*d],
                 A::KeySync(d) => self.semis[*d] != 0,
                 A::Fx(d, k) => self.fx[*d].0 == *k,

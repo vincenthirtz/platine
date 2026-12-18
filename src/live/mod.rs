@@ -568,7 +568,7 @@ fn wants_button(a: &lang::MapAction) -> bool {
     use lang::MapAction as A;
     matches!(
         a,
-        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Repeat(..) | A::Freeze(_) | A::Slip(_) | A::Pad(_) | A::Sample(..) | A::KeySync(_) | A::Spinback(_) | A::Fx(..)
+        A::Mute(_) | A::Solo(_) | A::Kill(_) | A::Tap | A::Back | A::Play | A::Nudge(_) | A::Scene(_) | A::Cue(_) | A::DeckPlay(_) | A::CuePoint(_) | A::Sync(_) | A::Keylock(_) | A::Hot(..) | A::Loop(..) | A::LoopScale(..) | A::Jump(..) | A::Echo(_) | A::EchoOut(_) | A::Brake(_) | A::Roll(..) | A::Repeat(..) | A::Freeze(_) | A::Reverse(_) | A::Slip(_) | A::Pad(_) | A::Sample(..) | A::KeySync(_) | A::Spinback(_) | A::Fx(..)
     )
 }
 
@@ -938,6 +938,8 @@ pub struct Control {
     pub fx: [(u8, f32, f32); DECKS],
     /// Instantanés de la console (`instant N`, `rappel N`) et macros.
     pub snaps: [Option<Snapshot>; SNAPS],
+    /// Fondu d'instantané en cours : les curseurs affichés le suivent, `rappel stop` l'arrête.
+    pub snap_fade: Option<SnapFade>,
     pub macros: Vec<Macro>,
     /// Transition en cours (de, vers, premier et dernier temps du maître).
     pub mixing: Option<(usize, usize, f64, f64)>,
@@ -948,6 +950,8 @@ pub struct Control {
     /// Variations génératives par deck, morphing et montée en cours.
     pub varies: [Option<Varie>; DECKS],
     pub morph: Option<Morph>,
+    /// Pistes verrouillées par deck : ni les variations ni le morphing n'y touchent.
+    pub track_locks: [Vec<String>; DECKS],
     pub montee: Option<Montee>,
     /// Ton style (appris sur tes scripts de soirée), et combien de transitions il a choisies.
     pub style: Option<crate::style::Profile>,
@@ -1099,6 +1103,7 @@ impl Control {
         Control {
             tx,
             snaps,
+            snap_fade: None,
             macros,
             decks: Default::default(),
             media: Default::default(),
@@ -1155,6 +1160,7 @@ impl Control {
             forks: Default::default(),
             varies: Default::default(),
             morph: None,
+            track_locks: Default::default(),
             montee: None,
             style: style_at_start(),
             style_n: Default::default(),
@@ -1408,6 +1414,7 @@ impl Control {
         self.varie_tick(shared);
         self.morph_tick(shared);
         self.montee_tick(shared);
+        self.snap_tick(shared);
         self.script_tick();
         const HEARD: f32 = 30.0;
         let mut logged = Vec::new();

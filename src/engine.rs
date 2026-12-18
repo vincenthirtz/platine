@@ -42,6 +42,11 @@ pub enum Cmd {
     At { beat: f64, what: Timed },
     /// Oublie les actions datées pas encore jouées.
     AtClear,
+    /// Action datée d'un groupe (1 … 255) : comme `At`, mais `AtCancel` peut oublier ce groupe
+    /// seul (un fondu d'instantané s'annule sans toucher à la transition en cours).
+    AtGroup { beat: f64, what: Timed, group: u8 },
+    /// Oublie les actions datées d'un groupe pas encore jouées.
+    AtCancel(u8),
     /// Change le tempo, instantanément (`bars` = 0) ou en rampe sur N mesures.
     Bpm { bpm: f32, bars: f32 },
     Mute { hash: u64, on: bool },
@@ -231,6 +236,8 @@ pub enum DeckOp {
     Repeat(f64),
     /// Freeze : le son figé sur l'instant, la lecture continue dessous.
     Freeze(bool),
+    /// Reverse tenu (censor) : lu à l'envers tant qu'on tient, puis retour là où le morceau en serait.
+    Reverse(bool),
     /// Effet rythmique de la tranche : 0 = aucun, 1 = gate, 2 = flanger ; période en temps, dosage.
     Fx { kind: u8, beats: f32, amt: f32 },
     /// Spinback sur N temps.
@@ -287,6 +294,8 @@ pub struct DeckView {
     pub rolling: bool,
     /// Freeze en cours (le son est figé, la lecture continue dessous).
     pub frozen: bool,
+    /// Reverse tenu en cours (le morceau est lu à l'envers).
+    pub reversed: bool,
     /// Décalage des temps du morceau sur ceux du maître, en temps (-0.5 … 0.5) ; NaN s'il ne joue pas.
     pub phase: f32,
     /// Stems prêts : niveau de la voix, de la batterie, de la basse et de la mélodie.
@@ -305,6 +314,7 @@ const F_SLIP: u32 = 256;
 const F_ROLL: u32 = 512;
 const F_STEMS: u32 = 1024;
 const F_FREEZE: u32 = 2048;
+const F_REVERSE: u32 = 4096;
 
 /// État lisible depuis les autres threads (interface, horloge MIDI, Link).
 pub struct Shared {
@@ -566,6 +576,7 @@ impl Shared {
             slip: f & F_SLIP != 0,
             rolling: f & F_ROLL != 0,
             frozen: f & F_FREEZE != 0,
+            reversed: f & F_REVERSE != 0,
             phase: f32::from_bits(self.deck_phase[d].load(SeqCst)),
             stems: (f & F_STEMS != 0).then(|| {
                 let g = self.deck_stems[d].load(SeqCst);
@@ -741,6 +752,8 @@ pub struct Engine {
     /// Capture en cours : (pad, mesure de départ, mesures, tampon).
     capture: Option<(usize, f64, f32, Vec<f32>)>,
     at: [Option<(f64, Timed)>; AT_MAX],
+    /// Groupe de chaque action datée (0 : aucun).
+    at_group: [u8; AT_MAX],
     at_n: usize,
     /// Plus proche échéance des actions datées (temps du maître) : la table n'est parcourue
     /// qu'à partir de là, pas à chaque échantillon.
@@ -891,6 +904,7 @@ impl Engine {
             pad_stop: [false; crate::pads::PADS],
             capture: None,
             at: [None; AT_MAX],
+            at_group: [0; AT_MAX],
             at_n: 0,
             at_next: f64::INFINITY,
             spill: Vec::with_capacity(SPILL),
@@ -1215,14 +1229,21 @@ impl Engine {
                     }
                 }
             }
-            Cmd::At { beat, what } => {
-                if let Some(slot) = self.at.iter_mut().find(|s| s.is_none()) {
-                    *slot = Some((beat, what));
-                    self.at_n += 1;
-                    self.at_next = self.at_next.min(beat);
-                } else {
-                    self.shared.diag_count(Diag::AtFull);
+            Cmd::At { beat, what } => self.at_add(beat, what, 0),
+            Cmd::AtGroup { beat, what, group } => self.at_add(beat, what, group),
+            Cmd::AtCancel(group) => {
+                let mut next = f64::INFINITY;
+                for i in 0..AT_MAX {
+                    match self.at[i] {
+                        Some(_) if self.at_group[i] == group && group != 0 => {
+                            self.at[i] = None;
+                            self.at_n -= 1;
+                        }
+                        Some((beat, _)) => next = next.min(beat),
+                        None => {}
+                    }
                 }
+                self.at_next = next;
             }
             Cmd::AtClear => {
                 self.at = [None; AT_MAX];
@@ -1413,6 +1434,18 @@ impl Engine {
         self.shared.playing.store(self.playing, SeqCst);
     }
 
+    /// Range une action datée dans une place libre (table pleine : comptée, pas jouée).
+    fn at_add(&mut self, beat: f64, what: Timed, group: u8) {
+        if let Some(i) = self.at.iter().position(Option::is_none) {
+            self.at[i] = Some((beat, what));
+            self.at_group[i] = group;
+            self.at_n += 1;
+            self.at_next = self.at_next.min(beat);
+        } else {
+            self.shared.diag_count(Diag::AtFull);
+        }
+    }
+
     /// Joue les actions datées arrivées à échéance.
     fn run_due(&mut self) {
         let now = self.pos * 4.0;
@@ -1535,6 +1568,7 @@ impl Engine {
                     DeckOp::Roll(b) => p.roll(b.clamp(0.0, 4.0)),
                     DeckOp::Repeat(b) => p.beat_repeat(b.clamp(0.0, 8.0)),
                     DeckOp::Freeze(on) => p.freeze(on),
+                    DeckOp::Reverse(on) => p.reverse(on),
                     DeckOp::Brake(beats) => p.brake(beats.clamp(0.25, 16.0) as f64 * 60.0 / self.bpm as f64 * self.sr as f64),
                     DeckOp::Stem(k, g) if k < 4 => p.stem_gain[k] = g.clamp(0.0, 1.0),
                     _ => {}
@@ -1668,6 +1702,7 @@ impl Engine {
                 self.shared.deck_stems[d].store(g[0] | g[1] << 8 | g[2] << 16 | g[3] << 24, SeqCst);
                 f |= if p.rolling() { F_ROLL } else { 0 };
                 f |= if p.frozen() { F_FREEZE } else { 0 };
+                f |= if p.reversed() { F_REVERSE } else { 0 };
                 let phase = if self.playing && p.playing { ((p.beat() - self.pos * 4.0 + 0.5).rem_euclid(1.0) - 0.5) as f32 } else { f32::NAN };
                 self.shared.deck_phase[d].store(phase.to_bits(), SeqCst);
                 self.shared.deck_secs[d].store(p.secs().to_bits(), SeqCst);
@@ -2717,6 +2752,26 @@ mod tests {
         e.handle(Cmd::AtClear);
         assert_eq!(e.at_n, 0);
         assert!(e.at.iter().all(Option::is_none));
+        // Un groupe s'annule seul : les autres actions datées restent, l'échéance est recalculée.
+        let now = e.pos * 4.0;
+        e.handle(Cmd::AtGroup { beat: now + 1.0, what: Timed::Deck(1, DeckOp::Vol(0.1)), group: 7 });
+        e.handle(Cmd::AtGroup { beat: now + 2.0, what: Timed::Deck(1, DeckOp::Vol(0.2)), group: 7 });
+        e.handle(Cmd::AtGroup { beat: now + 2.0, what: Timed::Deck(1, DeckOp::Vol(0.6)), group: 3 });
+        e.handle(Cmd::At { beat: now + 3.0, what: Timed::Deck(1, DeckOp::Vol(0.9)) });
+        assert_eq!((e.at_n, e.at_next), (4, now + 1.0));
+        e.handle(Cmd::AtCancel(0));
+        assert_eq!(e.at_n, 4, "le groupe 0 n'en est pas un : `AtClear` sert à tout oublier");
+        e.handle(Cmd::AtCancel(7));
+        assert_eq!((e.at_n, e.at_next), (2, now + 2.0));
+        run(&mut e, 1.1);
+        assert_eq!(e.vol[1], 0.6, "le groupe 3 a joué, pas le 7");
+        run(&mut e, 0.5);
+        assert_eq!((e.vol[1], e.at_n), (0.9, 0));
+        // Une place libérée par une action de groupe ne garde pas son groupe.
+        e.handle(Cmd::At { beat: e.pos * 4.0 + 100.0, what: Timed::Deck(1, DeckOp::Vol(0.3)) });
+        e.handle(Cmd::AtCancel(3));
+        e.handle(Cmd::AtCancel(7));
+        assert_eq!(e.at_n, 1);
     }
 
     #[test]

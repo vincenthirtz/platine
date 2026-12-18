@@ -225,8 +225,12 @@ impl Control {
         };
         let base = f.last_src.clone();
         let mut probe = crate::varie::Rng::new(1);
-        if crate::varie::mutate(&base, 1.0, &mut probe, None).1.is_empty() {
+        if crate::varie::mutate(&base, 1.0, &mut probe, None, &[]).1.is_empty() {
             say(format!("  varie : rien à faire varier sur {} (aucune piste à motif simple)", deck_letter(d)));
+            return;
+        }
+        if crate::varie::mutate(&base, 1.0, &mut probe, None, &self.track_locks[d]).1.is_empty() {
+            say(format!("  varie : toutes les pistes qui peuvent varier sur {} sont verrouillées (`varie {} libre`)", deck_letter(d), deck_letter(d).to_ascii_lowercase()));
             return;
         }
         if self.morph.as_ref().is_some_and(|m| m.deck == d) {
@@ -285,13 +289,84 @@ impl Control {
             v.n += 1;
             v.next = if now > v.next { ((now + 0.5) / 4.0).ceil() * 4.0 } else { v.next } + v.every as f64 * 4.0;
             let mut rng = crate::varie::Rng::new(0x5eed ^ v.n.wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ (d as u64) << 56);
-            let (src, what) = crate::varie::mutate(&v.base, v.audace, &mut rng, key);
+            let (src, what) = crate::varie::mutate(&v.base, v.audace, &mut rng, key, &self.track_locks[d]);
+            if what.is_empty() {
+                // Tout ce qui pouvait varier a été verrouillé en route : le code du fichier joue.
+                if v.playing == v.base {
+                    continue;
+                }
+                v.playing = src.clone();
+                v.last.clear();
+                if self.apply_src(d, src, true) {
+                    say(format!("  ✱ {} : plus rien à faire varier (pistes verrouillées), le code du fichier joue", deck_letter(d)));
+                }
+                continue;
+            }
             v.playing = src.clone();
             v.last = what.clone();
             let n = v.n;
             if self.apply_src(d, src, true) {
                 say(format!("  ✱ {} variation {n} : {}", deck_letter(d), what.join(" · ")));
             }
+        }
+    }
+
+    // ─── Pistes verrouillées ────────────────────────────────────────────────
+
+    /// `varie c verrou kick bass` : ces pistes ne bougent plus, ni par les variations ni par le
+    /// morphing (elles restent telles qu'elles sont dans le code du deck). `varie c libre [kick]`
+    /// les rend ; sans nom, toutes. Le verrou vaut pour la soirée, jusqu'à l'éjection du deck.
+    pub fn track_lock(&mut self, d: usize, names: &[&str], on: bool) -> bool {
+        let l = deck_letter(d);
+        if !on {
+            let before = self.track_locks[d].len();
+            if names.is_empty() {
+                self.track_locks[d].clear();
+            } else {
+                self.track_locks[d].retain(|n| !names.contains(&n.as_str()));
+            }
+            let freed = before - self.track_locks[d].len();
+            if freed == 0 {
+                say(format!("  {l} : aucune de ces pistes n'était verrouillée"));
+                return false;
+            }
+            let s = if freed > 1 { "s" } else { "" };
+            let rest = if self.track_locks[d].is_empty() { String::new() } else { format!(" — reste{}", self.track_locks_text(d)) };
+            say(format!("  🔓 {l} : {freed} piste{s} libérée{s}{rest}"));
+            return true;
+        }
+        let Some(f) = self.decks[d].as_ref() else {
+            say(format!("  verrou : pas de set .dj sur {l}"));
+            return false;
+        };
+        if names.is_empty() {
+            say(format!("  {l}{}", if self.track_locks[d].is_empty() { format!(" : aucune piste verrouillée — `varie {} verrou kick bass`", l.to_ascii_lowercase()) } else { self.track_locks_text(d) }));
+            return false;
+        }
+        let tracks: Vec<String> = match lang::parse(&f.last_src, f.bank.clone()) {
+            Ok(set) => set.tracks.iter().map(|t| t.name.clone()).collect(),
+            Err(_) => crate::steps::rows(&f.last_src).into_iter().map(|r| r.name).collect(),
+        };
+        for n in names {
+            if !tracks.iter().any(|t| t == n) {
+                let hint = lang::suggest(n, tracks.iter().map(String::as_str)).map(|s| format!(" — tu voulais « {s} » ?")).unwrap_or_default();
+                say(format!("  verrou : pas de piste « {n} » sur {l}{hint} (pistes : {})", tracks.join(", ")));
+                return false;
+            }
+        }
+        for n in names {
+            if !self.track_locks[d].iter().any(|t| t == n) {
+                self.track_locks[d].push(n.to_string());
+            }
+        }
+        say(format!("  🔒 {l}{} — les variations et le morphing n'y touchent plus (`varie {} libre` pour les rendre)", self.track_locks_text(d), l.to_ascii_lowercase()));
+        true
+    }
+
+    fn track_locks_text(&self, d: usize) -> String {
+        match self.track_locks[d].as_slice() {
+            [] => " : aucune piste verrouillée".to_string(),
+            v => format!(" : {} verrouillée{}", v.join(", "), if v.len() > 1 { "s" } else { "" }),
         }
     }
 
@@ -367,7 +442,7 @@ impl Control {
             return;
         }
         let x = m.step as f32 / m.bars as f32;
-        let src = crate::varie::morph(&m.from, &m.to, x, 0x6d6f_7270 ^ m.start.to_bits());
+        let src = crate::varie::morph(&m.from, &m.to, x, 0x6d6f_7270 ^ m.start.to_bits(), &self.track_locks[m.deck]);
         let (d, step, bars, done) = (m.deck, m.step, m.bars, m.step >= m.bars);
         let label = m.label.clone();
         m.step += 1;
@@ -376,7 +451,9 @@ impl Control {
         }
         if self.apply_src(d, src, true) {
             if done {
-                say(format!("  ⇝ {} joue {label} (morphing fini ; le fichier de {} n'a pas changé : `reload` pour y revenir)", deck_letter(d), deck_letter(d)));
+                let kept = &self.track_locks[d];
+                let kept = if kept.is_empty() { String::new() } else { format!(", sauf {} (verrouillée{})", kept.join(", "), if kept.len() > 1 { "s" } else { "" }) };
+                say(format!("  ⇝ {} joue {label}{kept} (morphing fini ; le fichier de {} n'a pas changé : `reload` pour y revenir)", deck_letter(d), deck_letter(d)));
             } else if step % 2 == 0 || bars <= 4 {
                 say(format!("  ⇝ {} : {:.0} %", deck_letter(d), x * 100.0));
             }

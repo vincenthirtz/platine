@@ -586,6 +586,58 @@ impl Control {
     }
 
     /// `pilote maintenant | prolonger | autre`.
+    /// Le script `.mix` de l'essai de la transition que le pilote a prévue : l'état d'ici, mais le
+    /// morceau qui sort placé là où il sera quand elle partira (sa mesure de sortie) et celui qui
+    /// entre sur sa mesure d'entrée ; puis la transition elle-même, avec son saut de tempo s'il y
+    /// en a un. Rend le script, sa durée et ce qui est essayé.
+    pub fn pilot_rehearse_script(&mut self, shared: &Shared) -> Option<(String, f64, String)> {
+        let Some(p) = self.pilot.as_ref() else {
+            say("  pilote coupé (`pilote on`)");
+            return None;
+        };
+        let Some((nd, t)) = p.next.as_ref().and_then(|n| Some((n.deck, n.plan.clone()?))) else {
+            say("  pilote : la prochaine transition n'est pas encore décidée (le suivant se charge, ou il n'y a rien à enchaîner) — `pilote ?` dit où il en est");
+            return None;
+        };
+        let Some((cd, _)) = self.mix_target(shared) else {
+            say("  pilote : rien ne joue, pas de transition à essayer");
+            return None;
+        };
+        let (Some(outm), Some(inm)) = (self.media[cd].as_ref(), self.media[nd].as_ref().filter(|m| !m.loading)) else {
+            say("  pilote : le suivant n'est pas encore prêt");
+            return None;
+        };
+        let (out_meta, in_meta) = (outm.meta.clone(), inm.meta.clone());
+        let what = format!("« {} » → « {} » : {} sur {} mesure{}, à la mesure {} du premier, mesure {} du second", outm.name, inm.name, t.kind, t.bars, if t.bars > 1.0 { "s" } else { "" }, t.out_bar + 1, t.in_bar + 1);
+        // Temps du morceau par temps du maître (1 quand il est synchronisé).
+        let v = shared.deck(cd);
+        let ratio = if v.bpm > 0.0 && shared.bpm() > 0.0 { f64::from(v.bpm) / f64::from(shared.bpm()) } else { 1.0 };
+        let (lo, li) = (deck_letter(cd).to_ascii_lowercase(), deck_letter(nd).to_ascii_lowercase());
+        let (out_bar, in_bar) = (f64::from(t.out_bar), f64::from(t.in_bar));
+        let jump = t.tempo_jump.then_some(in_meta.bpm as f32);
+        let cues = move |lead: f64| {
+            use crate::mixcode::op_text;
+            let out_secs = out_meta.secs_at(out_bar * 4.0 - lead * ratio).max(0.0);
+            let in_secs = in_meta.secs_at(in_bar * 4.0).max(0.0);
+            vec![format!("{lo} {}", op_text(&DeckOp::Cue { secs: out_secs, play: true })), format!("{li} {}", op_text(&DeckOp::Cue { secs: in_secs, play: false }))]
+        };
+        let (src, secs) = self.rehearse_script_from(t.kind, (Some(cd), Some(nd)), Some(t.bars), jump, &cues, shared)?;
+        Some((src, secs, what))
+    }
+
+    /// `pilote essai` : la transition que le pilote a prévue, rendue hors-ligne et jouée dans le
+    /// casque avant qu'elle parte (la salle n'entend rien, la console ne bouge pas). Si elle ne
+    /// plaît pas : `pilote autre`, `pilote prolonger`, ou une règle (`pilote interdit …`).
+    pub fn pilot_rehearse(&mut self, shared: &Shared) {
+        if self.rehearse_busy.load(Ordering::SeqCst) {
+            say("  essai : un rendu est déjà en cours");
+            return;
+        }
+        let Some((src, secs, what)) = self.pilot_rehearse_script(shared) else { return };
+        say(format!("  🎧 pilote, essai de {what}"));
+        self.rehearse_play(src, secs);
+    }
+
     pub fn pilot_cmd(&mut self, what: &str, shared: &Shared) {
         let Some(mut p) = self.pilot.take() else {
             say("  pilote coupé (`pilote on`)");

@@ -266,6 +266,8 @@ pub enum MapAction {
     Repeat(usize, f32),
     /// Freeze tant qu'on tient le bouton.
     Freeze(usize),
+    /// Reverse (censor) tant qu'on tient le bouton.
+    Reverse(usize),
     /// Mode slip : marche / arrêt.
     Slip(usize),
     /// Key sync : s'accorde au morceau qui joue (encore : tonalité d'origine).
@@ -348,6 +350,7 @@ pub fn map_line(m: &Mapping) -> String {
         MapAction::Roll(d, b) => format!("roll {} {}", l(*d), if *b < 1.0 { format!("1/{}", (1.0 / b).round()) } else { b.to_string() }),
         MapAction::Repeat(d, b) => format!("repeat {} {}", l(*d), if *b < 1.0 { format!("1/{}", (1.0 / b).round()) } else { b.to_string() }),
         MapAction::Freeze(d) => format!("freeze {}", l(*d)),
+        MapAction::Reverse(d) => format!("reverse {}", l(*d)),
         MapAction::Slip(d) => format!("slip {}", l(*d)),
         MapAction::Pad(n) => format!("pad {n}"),
         MapAction::Sample(n, b) => format!("sample {n} {b}"),
@@ -1023,6 +1026,7 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
         (MidiSrc::Cc(_), "fxamt") => MapAction::FxAmt(deck(&mut i)?),
         (MidiSrc::Cc(_), "macro") => MapAction::Macro(word_at(toks, &mut i, ln, "macro")?),
         (MidiSrc::Note(_), "freeze") => MapAction::Freeze(deck(&mut i)?),
+        (MidiSrc::Note(_), "reverse" | "censor") => MapAction::Reverse(deck(&mut i)?),
         (MidiSrc::Note(_), w @ ("roll" | "repeat")) => {
             let d = deck(&mut i)?;
             let b = match toks.get(i) {
@@ -1933,6 +1937,10 @@ mod tests {
         assert!(p("map cc 21 tap").is_err(), "tap est un bouton");
         assert!(p("map note 36 mute personne").is_err(), "piste inconnue");
         assert!(p("map cc 200 filter").is_err());
+        let r = p("map note 43 reverse b\nmap note 44 censor a").unwrap();
+        assert_eq!((r.maps[0].action.clone(), r.maps[1].action.clone()), (MapAction::Reverse(1), MapAction::Reverse(0)));
+        assert_eq!(map_line(&r.maps[0]), "map note 43 reverse b");
+        assert!(p("map cc 43 reverse b").is_err(), "reverse est un bouton");
     }
 
     #[test]

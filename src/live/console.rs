@@ -134,6 +134,7 @@ impl Control {
             self.input_deck = None;
         }
         let _ = self.tx.send(Cmd::Eject(deck));
+        self.track_locks[deck].clear();
         self.forget_deck(deck);
         self.rebuild();
         if self.last_deck == deck {
@@ -439,6 +440,21 @@ impl Control {
         }
         let on = on.unwrap_or(!shared.deck(d).frozen);
         self.deck_cmd(d, DeckOp::Freeze(on));
+    }
+
+    /// Reverse tenu (censor) : le morceau est lu à l'envers tant qu'on tient ; au relâchement,
+    /// il reprend là où il en serait sans le geste. `None` bascule.
+    pub fn reverse(&mut self, d: usize, on: Option<bool>, shared: &Shared) {
+        if self.track(d).is_none() {
+            say(format!("  {} : pas de morceau à retourner", deck_letter(d)));
+            return;
+        }
+        let v = shared.deck(d);
+        let on = on.unwrap_or(!v.reversed);
+        if on && !v.playing {
+            return;
+        }
+        self.deck_cmd(d, DeckOp::Reverse(on));
     }
 
     /// Stutter : des rolls de plus en plus courts (½, ¼, ⅛, 1/16 de temps), chacun sur un quart de

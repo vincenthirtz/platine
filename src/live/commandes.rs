@@ -93,6 +93,7 @@ Morceaux
   file auto on|off         le deck d'en face reçoit le suivant dès qu'il est libre | file del N | move N M | clear
   pilote [on|off|?]        PILOTE AUTOMATIQUE : Platine choisit, charge, cale et enchaîne seule (style doux|equilibre|energique, fx 0..3)
   pilote maintenant|prolonger|autre   enchaîner tout de suite | 8 mesures de plus | un autre morceau
+  pilote essai             la transition qu'il a prévue, jouée d'avance dans le casque (la salle n'entend rien) | essai stop
   pilote interdit|autorise echo frein…   transitions que le pilote ne fait jamais (remplacées par fondu, basses…) | pilote seulement fondu basses | seulement off
   pilote bpm 120 130 | off  tempo des morceaux qu'il choisit (double et moitié compris) · pilote evite MOTS | prefere MOTS (artiste, titre, dossier) | off
   pilote verrou a|b|c|d|tempo|ton | off   decks où il ne charge rien, pas de glissement de tempo, pas de transposition
@@ -103,8 +104,10 @@ Morceaux
   roll D 1/4 | roll D off  roll : boucle courte tenue, puis retour en place (Alt+R, ou un pad : map note N roll a 1/4)
   repeat D 1/2 | repeat D off   beat repeat : les derniers temps déjà joués, répétés ; au relâchement, retour en place
   freeze D [on|off]        fige le son (nuage de grains) ; la lecture continue dessous, on retombe là où en serait le morceau
+  reverse D [on|off]       reverse tenu (censor) : le morceau à l'envers, puis retour là où il en serait (Alt+V tenu, ou map note N reverse a)
   stutter D [4]            rolls de plus en plus serrés (½ → ¼ → ⅛ → 1/16) sur N temps, calés sur le prochain temps
   instant N | rappel N [M] instantané de la console (volumes, EQ, filtres, crossfader, effets) : `instant 1` garde, `rappel 1` y revient, `rappel 1 8` en 8 mesures
+  rappel stop | annule     un rappel en fondu s'arrête où il en est (les curseurs y restent) | revient d'un coup à la console d'avant
   find bpm:120-128 ton:8A+ energie:4+ #peak -#vocal   recherche à critères (aussi etoiles:3+ dur:5-8 est:doublon est:douteux est:nouveau, -mot exclut)
   tag N|D mot… | tags      tags d'un morceau (n° de `find` ou deck ; `-mot` retire) ; `tags` les compte
   list smart NOM recherche…   liste intelligente : une recherche gardée, recalculée à chaque fois (`@NOM`, `list NOM`)
@@ -145,6 +148,7 @@ Morceaux
   pontcode a b [16]        pont codé : un set .dj rejoue la batterie, la basse et les accords de A puis de B pendant que A part et que B entre (accord pivot si les tonalités se heurtent)
   montee [a] [4] | off       montée codée (caisse claire qui se resserre, riser, un temps de silence) qui finit pile sur le prochain drop de A
   varie c [0.3] [toutes 8]  le set de C varie tout seul autour de son code (coups ajoutés, enlevés, déplacés, notes qui bougent) | varie c off | varie c garde
+  varie c verrou kick bass  ces pistes ne bougent plus, ni par les variations ni par le morphing | varie c verrou (la liste) | varie c libre [kick]
   morph c d [8] | morph off  le set de C se transforme pas à pas en celui de D (ou en un fichier .dj) : motifs, réglages et tempo glissent
   diag                     diagnostic audio : sortie, fréquence, tampon, charge, limiteur, synchro, incidents (retards, surcharges, pertes) depuis le lancement
   style | style apprends [dossier] | on | off  Platine relit tes scripts de soirée (.mix) et apprend tes transitions : le pilote et AUTO choisissent comme toi
@@ -414,6 +418,9 @@ pub(crate) fn exec_deck(parts: &[&str], c: &mut Control, shared: &Shared) -> boo
         ["freeze" | "fige", _] => c.freeze(d, None, shared),
         ["freeze" | "fige", _, "on"] => c.freeze(d, Some(true), shared),
         ["freeze" | "fige", _, "off"] => c.freeze(d, Some(false), shared),
+        ["reverse" | "censor" | "envers", _] => c.reverse(d, None, shared),
+        ["reverse" | "censor" | "envers", _, "on"] => c.reverse(d, Some(true), shared),
+        ["reverse" | "censor" | "envers", _, "off"] => c.reverse(d, Some(false), shared),
         ["stutter", _] => c.stutter(d, 4.0, shared),
         ["stutter", _, n] => match beats_arg(n).filter(|b| (1.0..=32.0).contains(b)) {
             Some(b) => c.stutter(d, b as f64, shared),
@@ -725,6 +732,7 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             (Some(_), None) => say("  pilote coupé (`pilote on`)"),
             (None, _) => say("  usage : pilote fx 0..3"),
         },
+        ["pilote" | "pilot", "essai" | "essaie" | "repete" | "répète" | "rehearse"] => c.pilot_rehearse(shared),
         ["pilote" | "pilot", w @ ("maintenant" | "now" | "prolonger" | "plus" | "autre" | "skip")] => {
             let what = match *w {
                 "now" => "maintenant",
@@ -744,7 +752,7 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
         {
             c.pilot_rules_cmd(rest, shared)
         }
-        ["pilote" | "pilot", ..] => say("  usage : pilote [on|off|?] | pilote style doux|equilibre|energique | pilote fx 0..3 | pilote maintenant|prolonger|autre | pilote regles (interdit, seulement, bpm, evite, prefere, verrou, simule)"),
+        ["pilote" | "pilot", ..] => say("  usage : pilote [on|off|?] | pilote style doux|equilibre|energique | pilote fx 0..3 | pilote maintenant|prolonger|autre | pilote essai (sa prochaine transition, au casque) | pilote regles (interdit, seulement, bpm, evite, prefere, verrou, simule)"),
         ["plan"] => c.show_plan(shared),
         ["plan", "off" | "fin" | "stop"] => c.plan_off(),
         ["plan", n, rest @ ..] if n.parse::<f64>().is_ok() => {
@@ -848,11 +856,17 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             Ok(n) => c.snap_clear(n),
             Err(_) => say("  usage : instant N off"),
         },
+        ["rappel" | "rappelle", "stop" | "off" | "arrete" | "arrête"] => {
+            c.snap_fade_end(false, false);
+        }
+        ["rappel" | "rappelle", "annule" | "annuler" | "retour" | "undo"] => {
+            c.snap_fade_end(true, false);
+        }
         ["rappel" | "rappelle", n] => match n.parse::<usize>() {
             Ok(n) => {
                 c.snap_recall(n, 0.0, shared);
             }
-            Err(_) => say("  usage : rappel N [mesures]"),
+            Err(_) => say("  usage : rappel N [mesures] | rappel stop (le fondu s'arrête où il en est) | rappel annule (retour au départ)"),
         },
         ["rappel" | "rappelle", n, bars] => match (n.parse::<usize>(), bars.replace(',', ".").parse::<f32>()) {
             (Ok(n), Ok(b)) if b >= 0.0 => {
@@ -1067,6 +1081,12 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
                 c.montee(decks.first().copied(), nums.first().copied().unwrap_or(4), shared);
             }
         }
+        ["varie" | "variations" | "vary" | "morph" | "morphing", w, "verrou" | "verrouille" | "verrous" | "lock", names @ ..] if deck_of(w).is_some() => {
+            c.track_lock(deck_of(w).unwrap_or(0), names, true);
+        }
+        ["varie" | "variations" | "vary" | "morph" | "morphing", w, "libre" | "libere" | "libère" | "unlock", names @ ..] if deck_of(w).is_some() => {
+            c.track_lock(deck_of(w).unwrap_or(0), names, false);
+        }
         ["varie" | "variations" | "vary", w, "off" | "stop" | "origine" | "origin"] if deck_of(w).is_some() => c.varie_stop(deck_of(w).unwrap_or(0), false),
         ["varie" | "variations" | "vary", w, "garde" | "keep"] if deck_of(w).is_some() => c.varie_stop(deck_of(w).unwrap_or(0), true),
         ["varie" | "variations" | "vary", w, rest @ ..] if deck_of(w).is_some() && rest.len() <= 3 => {
@@ -1095,7 +1115,7 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
                 say("  usage : varie c [0.3] [toutes 8] | varie c off | varie c garde");
             }
         }
-        ["varie" | "variations" | "vary", ..] => say("  usage : varie c [0.3] [toutes 8] — le set varie tout seul autour de son code | varie c off (retour au code) | varie c garde (écrit la variation)"),
+        ["varie" | "variations" | "vary", ..] => say("  usage : varie c [0.3] [toutes 8] — le set varie tout seul autour de son code | varie c off (retour au code) | varie c garde (écrit la variation) | varie c verrou kick bass | varie c libre"),
         ["morph" | "morphing", "off" | "stop"] => c.morph_stop(),
         ["morph" | "morphing", w, to @ .., n] if deck_of(w).is_some() && !to.is_empty() && n.parse::<u32>().is_ok() => c.morph_start(deck_of(w).unwrap_or(0), &to.join(" "), n.parse().unwrap_or(8), shared),
         ["morph" | "morphing", w, to @ ..] if deck_of(w).is_some() && !to.is_empty() => c.morph_start(deck_of(w).unwrap_or(0), &to.join(" "), 8, shared),
@@ -1380,10 +1400,10 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
             say(format!("  pistes : {}   ((x) = mute, [x] = solo)", list.join(" ")));
         }
         [cmd, ..] => {
-            const CMDS: [&str; 129] = [
+            const CMDS: [&str; 130] = [
                 "quit", "help", "bpm", "filter", "back", "undo", "fwd", "redo", "history", "tap", "nudge", "eq", "kill", "mute", "unmute", "fader",
                 "midi", "solo", "unsolo", "stop", "play", "reload", "status", "xf", "load", "eject", "crossfader", "scene", "cue", "suivant", "precedent",
-                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "repeat", "freeze", "stutter", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai", "montee", "varie", "morph", "style", "diag", "instant", "rappel", "macro", "tag", "tags", "doublons", "douteux", "biblio",
+                "vol", "assign", "pause", "cp", "hot", "loop", "jump", "sync", "pitch", "seek", "grid", "master", "decks", "follow", "link", "learn", "skip", "cuepoint", "key", "keylock", "gain", "autogain", "music", "find", "load!", "loopsize", "jumpsize", "echo", "echoout", "brake", "cuemix", "cuevol", "tracklist", "restore", "suggest", "list", "slip", "roll", "repeat", "freeze", "reverse", "stutter", "quantize", "fx", "spinback", "pad", "pads", "padvol", "mix", "automix", "mixbars", "spotify", "struct", "sample", "rec", "now", "cues", "autocue", "bilan", "demandes", "effet", "sortie", "casque", "note", "energie", "transition", "tr", "file", "plan", "ecran", "pilote", "achats", "analyse", "coach", "publier", "stems", "stem", "capture", "mashup", "transcris", "edit", "clavier", "script", "accords", "pontcode", "essai", "montee", "varie", "morph", "style", "diag", "instant", "rappel", "macro", "tag", "tags", "doublons", "douteux", "biblio",
             ];
             match lang::suggest(cmd, CMDS) {
                 Some(c) => say(format!("  commande inconnue '{cmd}' — tu voulais dire « {c} » ? (ou mauvais arguments : 'help')")),

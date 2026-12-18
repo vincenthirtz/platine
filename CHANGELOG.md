@@ -2,6 +2,35 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.29.0 — 2026-12-18
+
+Quatre gestes pour la scène : le reverse tenu, des pistes à l'abri des variations, un rappel d'instantané qu'on voit avancer et qu'on arrête, et la transition du pilote écoutée d'avance.
+
+**Reverse (censor)**
+- `reverse a` (ou `censor a`) : tant que tu tiens, le morceau est lu à l'envers, au même tempo ; quand tu lâches, il reprend là où il en serait sans le geste. Dans la fenêtre : Alt+V maintenu, ou le pad **REVERSE** du mode REPEAT. Au contrôleur : `map note 43 reverse a`.
+- Pendant le reverse, ni keylock ni transposition : la hauteur suit la vitesse, comme pendant un frein.
+- Pour lui faire une place, les pads STUTTER 4 et STUTTER 8 n'en font plus qu'un : clic pour 4 temps, clic droit pour 8.
+
+**Pistes verrouillées**
+- `varie c verrou kick bass` : ces pistes ne bougent plus, ni par les variations (`varie`) ni par le morphing (`morph`). `varie c libre` les rend, `varie c verrou` les liste. Dans la fenêtre : clic droit sur une piste du set (🔒).
+- Pendant un morphing, une piste verrouillée reste celle du deck jusqu'au bout : « C joue le set de D, sauf kick ».
+- Un nom mal tapé propose le bon. Le verrou tient jusqu'à l'éjection du deck.
+
+**Instantanés**
+- Pendant un rappel en fondu (`rappel 2 8`), les curseurs, les potards et le crossfader affichés suivent le fondu au lieu de sauter à l'arrivée. L'onglet EFFETS montre où il en est.
+- `rappel stop` (bouton STOP) l'arrête où il en est ; `rappel annule` (ANNULER) revient à la console d'avant. Un stutter ou une transition programmés continuent : seul le fondu s'arrête.
+- Un nouveau rappel pendant un fondu part de là où la console en est.
+
+**Pilote**
+- `pilote essai` (bouton 🎧 ESSAI) : la transition qu'il a prévue, jouée d'avance dans le casque. Le morceau qui sort est pris à la mesure où elle partira, celui qui entre à sa mesure d'entrée. La salle n'entend rien, rien ne bouge sur la console.
+
+**Script du mix**
+- Les pas d'un rappel en fondu s'écrivent avec un groupe (`à 64 a vol 0.5 groupe 1`), et `rappel stop` écrit `à-annule 1` : le rendu du script s'arrête au même endroit que toi. Les anciens scripts se relisent sans changement.
+
+Tests : 284 (Rust) + extension VS Code. La soirée simulée passe maintenant par le reverse.
+
+Pas vérifié : personne n'a écouté le reverse ni l'essai du pilote au casque (le script de l'essai est vérifié, pas le son) ; le bouton 🎧 ESSAI n'a pas été vu à l'écran (il n'apparaît que pilote en marche, ce qui chargerait et jouerait des morceaux) ; Alt+V et le clic droit sur une piste n'ont pas été essayés à la main. Le pad REVERSE, le cadenas des pistes et l'avancement du fondu ont été vus sur une instance muette.
+
 ## 0.28.0 — 2026-12-18
 
 Le langage `.dj` gagne des variations de piste, le pilote explique ses choix dans le script du mix, et le diagnostic mesure l'entrée audio.

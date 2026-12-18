@@ -33,6 +33,8 @@ assert.ok(labels('map note 36 ').includes('scene'));
 assert.deepStrictEqual(labels('map note 36 mute '), ['kick', 'bass']);
 assert.ok(labels('map note 11 ').includes('ch') && labels('map note 11 ').includes('hot') && labels('map note 11 ').includes('keylock'));
 assert.ok(labels('map note 11 ch 1 ').includes('cuepoint') && !labels('map note 11 ch 1 ').includes('ch'), 'action après le canal');
+assert.ok(labels('map note 43 ').includes('reverse') && !labels('map cc 43 ').includes('reverse'), 'reverse est un bouton');
+assert.deepStrictEqual(labels('map note 43 reverse '), labels('map note 43 freeze '), 'reverse attend un deck, comme freeze');
 assert.deepStrictEqual(labels('map bend ch 1 '), ['pitch']);
 assert.deepStrictEqual(labels('map cc 19 ch 2 vol '), ['a', 'b', 'c', 'd']);
 assert.ok(labels('map cc 4 eq ').includes('b') && labels('map cc 4 eq ').includes('low'), 'eq : deck ou bande');
