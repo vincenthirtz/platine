@@ -2,6 +2,18 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.31.0 — 2026-12-18
+
+**Copier les erreurs**
+- Corrigé : rien de ce qu'on copiait dans la fenêtre n'arrivait dans le presse-papiers de Windows, et rien n'en venait. Platine était compilée sans lui. Ctrl+C, Ctrl+X et Ctrl+V passent maintenant par le presse-papiers de Windows, dans l'éditeur de code comme dans la ligne de commande.
+- Bandeau d'erreur : un bouton **copier** sur chaque bandeau.
+- Journal : la pastille **copier ✗ N**, à droite de la saisie, copie toutes les erreurs du journal avec la version de Platine ; clic droit sur une ligne pour copier cette ligne, les erreurs ou tout le journal.
+- L'erreur d'un deck `.dj` et celle de l'éditeur de code : clic droit › « Copier l'erreur ».
+
+Tests : 296 (Rust) + extension VS Code.
+
+Vérifié sur une instance isolée : les boutons à l'écran, et le texte arrivé dans le presse-papiers de Windows après une copie déclenchée par le programme. Pas vérifié : les clics eux-mêmes (boutons, menus du clic droit), ni un collage depuis un autre logiciel vers l'éditeur.
+
 ## 0.30.0 — 2026-12-18
 
 La fenêtre se plie à tes habitudes : touches à ta main, dispositions gardées, tags de tes fichiers. Le code qui joue se distingue de celui qui est écrit, et l'éditeur montre les mesures à venir.

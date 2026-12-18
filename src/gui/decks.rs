@@ -746,7 +746,13 @@ pub(super) fn set_deck(
         }
     });
     if let Some(e) = error {
-        ui.label(RichText::new(format!("✗ {e} — l'ancienne version joue toujours")).small().color(RED));
+        let r = ui.add(egui::Label::new(RichText::new(format!("✗ {e} — l'ancienne version joue toujours")).small().color(RED)).sense(Sense::click())).on_hover_text("Clic droit : copier l'erreur");
+        r.context_menu(|ui| {
+            if ui.button("Copier l'erreur").clicked() {
+                ui.ctx().copy_text(format!("[{}] {e}", deck_letter(d)));
+                ui.close();
+            }
+        });
     }
     if !scenes.is_empty() {
         ui.add_space(4.0);

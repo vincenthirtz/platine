@@ -48,6 +48,22 @@ pub fn error_text(line: &str) -> Option<String> {
     (!text.is_empty()).then(|| text.to_string())
 }
 
+/// Une ligne du journal qui dit une erreur, lignes de détail comprises ; pas ce que tu as tapé.
+pub fn is_error(line: &str) -> bool {
+    line.contains('✗') && !line.trim_start().starts_with('>')
+}
+
+/// Les erreurs d'un journal, prêtes à coller ailleurs : dans l'ordre, une par ligne, sans la marge
+/// du journal (les lignes de détail gardent leur retrait).
+pub fn report<'a>(lines: impl IntoIterator<Item = &'a str>) -> String {
+    let mut out = String::new();
+    for line in lines.into_iter().filter(|l| is_error(l)) {
+        out.push_str(line.strip_prefix("  ").unwrap_or(line).trim_end());
+        out.push('\n');
+    }
+    out
+}
+
 /// Le temps de lire : 5 s, plus 50 ms par caractère, 12 s au plus.
 fn life(text: &str) -> Duration {
     Duration::from_millis((5000 + 50 * text.chars().count() as u64).min(12_000))
@@ -119,6 +135,14 @@ mod tests {
         assert_eq!(error_text("> load b ✗"), None, "ce qu'on a tapé");
         assert_eq!(error_text("    ✗ pas trouvé : Artiste - Titre"), None, "ligne de détail");
         assert_eq!(error_text("  ✗ "), None);
+    }
+
+    #[test]
+    fn erreurs_a_copier() {
+        let log = ["> load b absent.dj", "  ✗ fichier introuvable : absent.dj", "  ✓ v3 : 9 piste(s)", "    ✗ pas trouvé : Artiste - Titre", "  [B] ✗ ligne 6 : son inconnu 'bdd'  ", "> echo ✗", "  [B] ⚠ une remarque"];
+        assert_eq!(log.iter().filter(|l| is_error(l)).count(), 3);
+        assert_eq!(report(log), "✗ fichier introuvable : absent.dj\n  ✗ pas trouvé : Artiste - Titre\n[B] ✗ ligne 6 : son inconnu 'bdd'\n");
+        assert_eq!(report(["  ✓ tout va bien"]), "");
     }
 
     #[test]

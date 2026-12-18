@@ -340,10 +340,17 @@ impl Gui {
                         }
                         Err((line, msg)) => {
                             let r = ui.add(egui::Label::new(RichText::new(format!("✗ ligne {line} : {msg}")).color(RED)).sense(egui::Sense::click()));
-                            if r.on_hover_text("Clic : aller à la ligne").clicked() {
+                            let r = r.on_hover_text("Clic : aller à la ligne · clic droit : copier l'erreur");
+                            if r.clicked() {
                                 let at = ed.text[..line_start(&ed.text, *line)].chars().count();
                                 ed.goto = Some((*line, Some((at, at)), true));
                             }
+                            r.context_menu(|ui| {
+                                if ui.button("Copier l'erreur").clicked() {
+                                    ui.ctx().copy_text(format!("{} — ligne {line} : {msg}", ed.name));
+                                    ui.close();
+                                }
+                            });
                         }
                     }
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

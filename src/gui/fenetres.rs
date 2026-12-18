@@ -4,13 +4,13 @@ use super::*;
 
 impl Gui {
     /// Bandeau d'erreurs : les lignes « ✗ » du journal, quelques secondes sous la barre du haut.
-    /// Un clic sur × le ferme ; la souris dessus le retient.
+    /// Un clic sur × le ferme ; la souris dessus le retient ; « copier » met son texte dans le presse-papiers.
     pub(super) fn alerts_banner(&mut self, ctx: &egui::Context) {
         if self.alerts.is_empty() {
             return;
         }
         let now = Instant::now();
-        let (mut close, mut hold) = (None, None);
+        let (mut close, mut hold, mut copy) = (None, None, None);
         egui::Area::new(egui::Id::unique("bandeau d'erreurs")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 76.0]).show(ctx, |ui| {
             ui.spacing_mut().item_spacing.y = 6.0;
             ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
@@ -31,6 +31,10 @@ impl Gui {
                                         if a.count > 1 {
                                             ui.label(RichText::new(format!("×{}", a.count)).small().color(ORANGE)).on_hover_text("La même erreur, revenue plusieurs fois");
                                         }
+                                        let done = self.just_copied(&a.text);
+                                        if ui.small_button(if done { "✓ copié" } else { "copier" }).on_hover_text("Copie le texte de l'erreur, pour le coller ailleurs").clicked() {
+                                            copy = Some(a.text.clone());
+                                        }
                                         if ui.small_button("×").on_hover_text("Fermer (l'erreur reste dans le journal)").clicked() {
                                             close = Some(i);
                                         }
@@ -49,6 +53,9 @@ impl Gui {
         });
         if let Some(i) = hold {
             self.alerts.hold(i, now);
+        }
+        if let Some(text) = copy {
+            self.copy(ctx, text.clone(), &text);
         }
         if let Some(i) = close {
             self.alerts.close(i);

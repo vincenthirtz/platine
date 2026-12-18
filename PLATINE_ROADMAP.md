@@ -1,6 +1,6 @@
 # Platine — feuille de route technique
 
-Dernière mise à jour : 2026-12-18 (version 0.30.0).
+Dernière mise à jour : 2026-12-18 (version 0.31.0).
 
 Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
 
@@ -16,10 +16,10 @@ Au moment de l'audit (0.24.0) :
 - **Tests** : 227. La couverture est très inégale : `live.rs` en a 43 et `engine.rs` 30, mais `gui.rs` (6 100 lignes) n'en a que 2.
 - **Concentration** : deux fichiers font 44 % du code. `live.rs` (11 300 lignes) contient le contrôleur, les commandes, les transitions, le pilote, les sorties audio et la session ; `gui.rs` (6 100 lignes) contient toute l'interface.
 
-Aujourd'hui (version 0.30.0) :
+Aujourd'hui (version 0.31.0) :
 
 - **Taille** : 49 230 lignes de Rust en 84 fichiers, et 36 sets tout faits compilés dans le programme.
-- **Tests** : 295 (dont 58 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 7 pour la bibliothèque, 7 pour la fenêtre, 5 pour les raccourcis).
+- **Tests** : 296 (dont 58 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 7 pour la bibliothèque, 7 pour la fenêtre, 5 pour les raccourcis).
 - **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 340 lignes. `gui.rs` est découpé à son tour en 21 fichiers sous `src/gui/`, un par panneau ; le plus gros (`mod.rs` : l'état, l'instantané, la boucle d'affichage) fait 1 390 lignes.
 
 ### 1.2 Fils d'exécution
@@ -76,7 +76,7 @@ Aujourd'hui (version 0.30.0) :
 | U1 | Aucune information de diagnostic audio dans la fenêtre (fréquence, bloc, latence, CPU, décrochages, périphériques) : le CPU n'apparaît que dans le terminal et la commande `status` | **fait** (§4) |
 | U2 | Éditeur de code : pas de numéros de ligne, pas de recherche, pas de saut à l'erreur ; les modifications non enregistrées sont perdues sans prévenir à la fermeture | numéros, saut à l'erreur, recherche et confirmation **faits** (§4) |
 | U3 | Raccourcis codés en dur, non personnalisables ; l'aide F1 en oublie certains | **fait** : une table (`raccourcis.rs`) lit le clavier et écrit l'aide ; `raccourcis.txt` change les touches, pose une commande sur une touche, se relit par F5. En passant : `Alt+1` … `Alt+5` ne marchaient pas depuis la 0.25.0. Vérifié par les tests de la table et l'aide vue à l'écran ; aucune touche pressée à la main |
-| U4 | Erreurs affichées seulement dans le journal (pas de bandeau ni de notification) | **fait** : bandeau temporaire (`alertes.rs`), erreurs regroupées et bornées ; vérifié à l'écran |
+| U4 | Erreurs affichées seulement dans le journal (pas de bandeau ni de notification) | **fait** : bandeau temporaire (`alertes.rs`), erreurs regroupées et bornées ; vérifié à l'écran. Les erreurs se copient (bandeau, journal, deck, éditeur) ; le presse-papiers du système, absent jusqu'à la 0.30.0, est branché |
 | U5 | `Gui` a environ 100 champs ; dix fonctions dépassent 130 lignes (`pads` 262, `snapshot` 251, `track_deck` 225…) ; tailles en dur (46, 104, 168, 220…) | en partie : `gui.rs` est découpé en un fichier par panneau (`src/gui/`), et la disposition de la fenêtre se règle et se garde. Restent le nombre de champs de `Gui` et les fonctions longues (`pads`, `snapshot`, `track_deck`), déplacées telles quelles |
 | U6 | Pas d'espaces de travail : une seule disposition fixe | **fait** (§4) : cinq espaces, éditeur ancrable |
 
@@ -171,7 +171,7 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Fenêtre **Diagnostic audio** et CPU dans la barre du haut (U1)
 - [x] Éditeur : numéros de ligne, saut à l'erreur, recherche, confirmation avant de perdre des modifications (U2)
 - [x] Raccourcis personnalisables (`raccourcis.txt`) et aide générée depuis la même table (U3) ; `platine raccourcis` les affiche. L'interface du terminal garde ses touches fixes
-- [x] Notifications d'erreur visibles : bandeau temporaire sous la barre du haut (U4). Dans la fenêtre seulement ; l'interface du terminal garde son journal
+- [x] Notifications d'erreur visibles : bandeau temporaire sous la barre du haut (U4). Dans la fenêtre seulement ; l'interface du terminal garde son journal. Erreurs copiables d'un clic, presse-papiers du système branché
 - [x] Espaces de travail : PERFORMANCE DJ · LIVE CODING · HYBRIDE · PRÉPARATION · ANALYSE (Alt+1 … 5). Mêmes `Control` et `Snap`, dispositions différentes ; l'éditeur de code peut être flottant, ancré à droite ou au centre (U6)
 - [x] Sets tout faits posés sur un deck en un geste : bouton SETS de chaque deck, onglet SETS (glisser, double-clic, clic droit), `load b jungle`. Le catalogue (36 sets, par famille) est dans `catalogue.rs` ; un set posé est écrit à côté de ceux de l'utilisateur, sans jamais rien écraser (test `set_tout_fait_sur_un_deck`). Vérifié à l'écran sur une instance muette ; le glisser-déposer lui-même n'a pas pu être simulé
 - [x] `gui.rs` découpé en un fichier par panneau (U5) : 21 fichiers sous `src/gui/`, même comportement, mêmes tests
@@ -216,4 +216,4 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 ## 4. Journal des incréments
 
-Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.30.0.
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.31.0.

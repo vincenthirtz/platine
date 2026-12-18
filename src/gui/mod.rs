@@ -622,6 +622,8 @@ struct Gui {
     sets_wanted: bool,
     /// Les erreurs du journal, montrées quelques secondes en haut de la fenêtre.
     alerts: crate::alertes::Alerts,
+    /// Ce qu'on vient de copier dans le presse-papiers, et quand : le bouton dit « ✓ copié » un instant.
+    copied: Option<(String, Instant)>,
     client_id: String,
     music_edit: String,
     /// Sampler qui enregistre : (pad 0 … 7, fin prévue).
@@ -766,6 +768,7 @@ impl Gui {
             my_sets: (PathBuf::new(), Vec::new(), None),
             sets_wanted: false,
             alerts: Default::default(),
+            copied: None,
             client_id: String::new(),
             music_edit: String::new(),
             sampling: None,
