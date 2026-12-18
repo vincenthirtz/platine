@@ -960,6 +960,8 @@ pub struct Control {
     pub pilot: Option<Pilot>,
     /// Règles du pilote (gardées quand il est coupé) : transitions, tempo, mots, verrous.
     pub pilot_rules: crate::pilot::Rules,
+    /// Où les règles sont gardées d'une soirée à l'autre (vide : nulle part, comme dans les tests).
+    pub pilot_rules_file: PathBuf,
     /// Dernier enregistrement fini (pour `publier`), et préparation automatique à l'arrêt.
     pub last_rec: Option<PathBuf>,
     /// Dernier script de mix écrit, et l'en-tête de celui en cours.
@@ -1156,7 +1158,8 @@ impl Control {
             mix_fx: None,
             jump_tempo: None,
             pilot: None,
-            pilot_rules: Default::default(),
+            pilot_rules: if cfg!(test) { Default::default() } else { Control::pilot_rules_read(&crate::pilot::rules_file()) },
+            pilot_rules_file: if cfg!(test) { PathBuf::new() } else { crate::pilot::rules_file() },
             planned: Vec::new(),
             analysing: Arc::new(AtomicBool::new(false)),
             coach: true,

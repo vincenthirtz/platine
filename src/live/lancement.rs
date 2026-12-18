@@ -259,6 +259,7 @@ pub fn run(path: &Path, path_b: Option<&Path>, opts: LiveOpts) -> Result<(), Str
             c.enable_link(&shared);
         }
         c.default_music(opts.music.as_deref());
+        c.pilot_rules_recall();
         c.achats = crate::achats::Achats::load(&crate::library::Crate::dir());
         c.import_auto();
     c.queue_load();

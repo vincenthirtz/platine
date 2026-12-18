@@ -1,6 +1,7 @@
 //! Platine — DJ live coding en Rust.
 
 mod achats;
+mod alertes;
 mod alloc;
 mod analysis;
 mod bench;

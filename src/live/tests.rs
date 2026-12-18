@@ -25,6 +25,38 @@ fn regles_du_pilote_en_commandes() {
     assert_eq!(c.pilot_rules.only, vec!["fondu", "basses"]);
     c.pilot_rules_cmd(&["règles", "off"], &sh);
     assert_eq!(c.pilot_rules, crate::pilot::Rules::default());
+    // Gardées pour la prochaine soirée : chaque changement réécrit le fichier, relu au lancement.
+    let dir = std::env::temp_dir().join(format!("platine-regles-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let file = dir.join("données").join("pilote-regles.txt");
+    c.pilot_rules_file = file.clone();
+    c.pilot_rules_cmd(&["regles"], &sh);
+    assert!(!file.exists(), "regarder les règles n'écrit rien");
+    c.pilot_rules_cmd(&["interdit", "echo"], &sh);
+    c.pilot_rules_cmd(&["bpm", "120", "130"], &sh);
+    c.pilot_rules_cmd(&["evite", "Daft", "Punk"], &sh);
+    c.pilot_rules_cmd(&["verrou", "tempo"], &sh);
+    c.pilot_rules_cmd(&["verrou", "c"], &sh);
+    assert_eq!(std::fs::read_to_string(&file).unwrap(), "interdit echo\nbpm 120 130\nevite daft punk\nverrou tempo\n");
+    c.pilot_rules_cmd(&["interdit", "ecoh"], &sh);
+    assert_eq!(std::fs::read_to_string(&file).unwrap().lines().count(), 4, "une commande refusée ne change rien");
+    let back = Control::pilot_rules_read(&file);
+    assert_eq!(back, c.pilot_rules.kept());
+    assert!(c.pilot_rules.decks[2] && !back.decks[2], "le verrou de deck ne vaut que pour la soirée");
+    // Une transition qui n'existe plus est oubliée à la lecture ; pas de fichier : pas de règle.
+    std::fs::write(&file, "interdit echo auto disparue\nseulement fondu\n").unwrap();
+    let old = Control::pilot_rules_read(&file);
+    assert_eq!((old.banned, old.only), (vec!["echo".to_string()], vec!["fondu".to_string()]));
+    assert_eq!(Control::pilot_rules_read(&dir.join("absent.txt")), crate::pilot::Rules::default());
+    // Tout effacé : le fichier disparaît. Un verrou de deck seul n'en recrée pas.
+    c.pilot_rules_cmd(&["regles", "off"], &sh);
+    assert!(!file.exists());
+    c.pilot_rules_cmd(&["verrou", "c"], &sh);
+    assert!(!file.exists() && c.pilot_rules.decks[2]);
+    c.pilot_rules_cmd(&["verrou", "off"], &sh);
+    c.pilot_rules_recall();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert_eq!(c.pilot_rules, crate::pilot::Rules::default());
     // Simulation sans bibliothèque : ne plante pas, ne charge rien.
     c.pilot_rules_cmd(&["simule", "3"], &sh);
     assert!(c.media.iter().all(Option::is_none));

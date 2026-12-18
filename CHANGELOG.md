@@ -2,6 +2,22 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.27.0 — 2026-12-18
+
+**Bandeau d'erreur**
+- Une erreur ne reste plus seulement dans le journal : elle s'affiche en rouge sous la barre du haut, le temps de la lire (5 à 12 secondes selon sa longueur). La souris dessus la retient, × la ferme.
+- La même erreur qui revient ne fait qu'un bandeau, avec son compte (×2). Trois bandeaux au plus ; au-delà, « + N autres erreurs dans le journal ».
+- Seules les erreurs (« ✗ ») y passent : les remarques (« ⚠ »), ce que tu tapes et les lignes de détail restent dans le journal. L'écran du public ne le montre pas.
+
+**Pilote**
+- Ses règles sont gardées d'une soirée à l'autre : transitions interdites ou seules permises, plage de tempo, mots à éviter ou à préférer, verrous de tempo et de ton. Au lancement, Platine rappelle celles qu'il a reprises. `pilote regles off` (ou EFFACER) les retire pour de bon.
+- Les verrous de deck (`pilote verrou b`) ne valent que pour la soirée : ils tiennent à ce qui est posé sur le deck ce soir-là.
+
+**Sets tout faits**
+- Un nom mal tapé propose le bon : `load b jungel` répond « tu voulais dire « jungle » ? ».
+
+Tests : 274 (Rust) + extension VS Code.
+
 ## 0.26.0 — 2026-12-18
 
 25 nouveaux sets tout faits, qu'on pose sur un deck en un geste, et les trois derniers chantiers « temps réel » de la feuille de route.

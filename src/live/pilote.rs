@@ -396,6 +396,39 @@ impl Control {
         say(s);
     }
 
+    /// Les règles gardées à la dernière soirée (aucune si le fichier manque).
+    pub fn pilot_rules_read(file: &Path) -> crate::pilot::Rules {
+        std::fs::read_to_string(file).map(|t| crate::pilot::Rules::parse(&t, |k| k != "auto" && TRANSITIONS.contains(&k))).unwrap_or_default()
+    }
+
+    /// Garde les règles pour la prochaine soirée ; le fichier disparaît quand il n'y a plus rien à garder.
+    fn pilot_rules_save(&self) {
+        let file = &self.pilot_rules_file;
+        if file.as_os_str().is_empty() {
+            return;
+        }
+        let text = self.pilot_rules.text();
+        let res = if text.is_empty() {
+            match std::fs::remove_file(file) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+                _ => Ok(()),
+            }
+        } else {
+            file.parent().map_or(Ok(()), std::fs::create_dir_all).and_then(|_| std::fs::write(file, text))
+        };
+        if let Err(e) = res {
+            say(format!("  ⚠ règles du pilote : pas gardées pour la prochaine fois ({e}), mais elles comptent ce soir"));
+        }
+    }
+
+    /// Au lancement : rappelle les règles reprises de la dernière soirée.
+    pub fn pilot_rules_recall(&self) {
+        let d = self.pilot_rules.describe();
+        if !d.is_empty() {
+            say(format!("  pilote : règles reprises de la dernière fois — {} (`pilote regles off` les efface)", d.join(" · ")));
+        }
+    }
+
     /// `pilote interdit|autorise|seulement|bpm|evite|prefere|verrou|regles|simule …` : les règles du pilote.
     pub fn pilot_rules_cmd(&mut self, args: &[&str], shared: &Shared) {
         let words = |v: &[&str]| v.iter().map(|w| crate::library::fold(w)).filter(|w| !w.is_empty()).collect::<Vec<String>>();
@@ -474,7 +507,7 @@ impl Control {
                     "a" | "b" | "c" | "d" => {
                         let d = (w.as_bytes()[0] - b'a') as usize;
                         r.decks[d] = !r.decks[d];
-                        Ok(format!("deck {} {}", deck_letter(d), if r.decks[d] { "verrouillé : le pilote n'y charge plus rien" } else { "déverrouillé" }))
+                        Ok(format!("deck {} {}", deck_letter(d), if r.decks[d] { "verrouillé pour cette soirée : le pilote n'y charge plus rien" } else { "déverrouillé" }))
                     }
                     "tempo" => {
                         r.tempo = !r.tempo;
@@ -489,7 +522,8 @@ impl Control {
             }
             ("regles", []) => {
                 let d = r.describe();
-                Ok(if d.is_empty() { "aucune règle — le pilote choisit librement".into() } else { d.join("\n  ") })
+                say(format!("  pilote : {}", if d.is_empty() { "aucune règle — le pilote choisit librement".into() } else { format!("{}\n  (gardées d'une soirée à l'autre, sauf les verrous de deck)", d.join("\n  ")) }));
+                return;
             }
             ("regles", ["off"]) => {
                 *r = Default::default();
@@ -505,6 +539,7 @@ impl Control {
         match msg {
             Ok(m) => {
                 say(format!("  pilote : {m}"));
+                self.pilot_rules_save();
                 // La prochaine transition est recalculée avec les nouvelles règles.
                 if let Some(p) = self.pilot.as_mut() {
                     p.next.iter_mut().filter(|n| n.start.is_none()).for_each(|n| n.plan = None);

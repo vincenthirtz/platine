@@ -97,6 +97,7 @@ Options de `live` : `--rec sortie.wav` (enregistre le set), `--device n`, `--mid
   - TIMELINE : la [timeline du mix](#timeline-du-mix), à relire et à retoucher ;
   - EFFETS : le rack du master (écho, reverb, phaser, flanger, filtre balayé) : bouton, dosage et durée en temps pour chacun, « Tout couper ». Ctrl+1 … 5 au clavier ; quand un effet tourne, une pastille « FX » le rappelle en haut ;
 - **journal et ligne de commande** en bas : toutes les commandes de Platine y marchent (`help`), ↑ / ↓ pour l'historique.
+- **bandeau d'erreur** : une erreur du journal (ligne « ✗ » : fichier introuvable, deck qui joue, code refusé…) s'affiche aussi en rouge sous la barre du haut, le temps de la lire (5 à 12 secondes selon sa longueur). La souris dessus le retient, × le ferme. La même erreur qui revient ne fait qu'un bandeau, compté (×2) ; il y en a trois au plus, le reste est annoncé (« + 2 autres erreurs dans le journal »). Les remarques (« ⚠ ») restent dans le journal, et l'écran du public ne montre jamais le bandeau.
 
 **Le tempo se règle sur le chiffre**, en haut (la soirée) comme sur chaque deck :
 - glisse-le vers le haut ou le bas : 0,05 bpm par pixel, Maj pour 0,01 ;
@@ -750,7 +751,7 @@ Les morceaux pas encore analysés sont possibles en dernier recours (ils le sont
 
 En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les dernières décisions), `pilote style doux|equilibre|energique`, `pilote fx 0..3`, `pilote maintenant|prolonger|autre`.
 
-**Ses règles.** Tu fixes ce qu'il ne doit jamais faire, et il s'y tient (elles restent quand tu coupes le pilote, jusqu'à la fermeture de Platine) :
+**Ses règles.** Tu fixes ce qu'il ne doit jamais faire, et il s'y tient (elles restent quand tu coupes le pilote, et **d'une soirée à l'autre** : Platine les rappelle au lancement) :
 
 | | |
 |---|---|
@@ -759,10 +760,10 @@ En console : `pilote`, `pilote ?` (le suivant prévu, la transition et les derni
 | `pilote bpm 120 130` / `bpm off` | tempo des morceaux qu'il choisit (le double et la moitié comptent : 64 bpm passe pour 128) ; les morceaux pas encore analysés attendent |
 | `pilote evite daft punk` / `prefere disco` / `off` | mots du nom ou du dossier à écarter, ou à faire passer devant |
 | `pilote verrou b` · `verrou tempo` · `verrou ton` / `verrou off` | il ne charge rien sur le deck B · ne fait pas glisser le tempo (ni pont de tempo) · ne transpose pas |
-| `pilote regles` / `regles off` | les voir / tout effacer |
+| `pilote regles` / `regles off` | les voir / tout effacer (elles ne reviendront pas au prochain lancement) |
 | `pilote simule 8` | ses 8 prochains choix avec ces règles, à partir du morceau en cours, **sans rien charger** |
 
-Ta file d'attente passe toujours avant les règles de choix (c'est toi qui l'as faite). L'onglet PILOTE affiche les règles, avec EFFACER et SIMULER.
+Ta file d'attente passe toujours avant les règles de choix (c'est toi qui l'as faite). L'onglet PILOTE affiche les règles, avec EFFACER et SIMULER. Seuls les verrous de deck ne sont pas gardés pour la soirée suivante : ils tiennent à ce qui est posé sur le deck ce soir-là.
 
 ### Le pilote apprend ton style
 
@@ -1511,6 +1512,7 @@ src/
   bench.rs    banc d'essai du moteur (`platine bench`) : cinq scénarios, temps par bloc
   endurance.rs  soirée simulée (`platine endurance`) : des heures de son calculées d'une traite, et ce qui ne doit pas bouger
   catalogue.rs  les sets tout faits, par famille : listés, copiés par `new`, posés sur un deck en direct
+  alertes.rs  bandeau d'erreur de la fenêtre : quelles lignes du journal, combien de temps
   alloc.rs    compteur d'allocations par fil : rend mesurable la règle « le fil audio n'alloue pas »
   live/       le contrôleur, un fichier par sujet :
     mod.rs          l'état (`Control`), chargement des decks, fichiers surveillés (notify), bibliothèque, session

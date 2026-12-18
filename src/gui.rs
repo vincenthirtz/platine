@@ -664,6 +664,8 @@ struct Gui {
     /// menu ou l'onglet SETS les montre.
     my_sets: (PathBuf, Vec<PathBuf>, Option<Instant>),
     sets_wanted: bool,
+    /// Les erreurs du journal, montrées quelques secondes en haut de la fenêtre.
+    alerts: crate::alertes::Alerts,
     client_id: String,
     music_edit: String,
     /// Sampler qui enregistre : (pad 0 … 7, fin prévue).
@@ -790,6 +792,7 @@ impl Gui {
             spot_ok: (false, Instant::now() - Duration::from_secs(10)),
             my_sets: (PathBuf::new(), Vec::new(), None),
             sets_wanted: false,
+            alerts: Default::default(),
             client_id: String::new(),
             music_edit: String::new(),
             sampling: None,
@@ -880,11 +883,14 @@ impl Gui {
 
     /// Journal et vumètres.
     fn pump(&mut self) {
+        let now = Instant::now();
         while let Ok(m) = self.log_rx.try_recv() {
             for l in m.lines() {
+                self.alerts.push_line(l, now);
                 self.log.push_back(l.to_string());
             }
         }
+        self.alerts.expire(now);
         while self.log.len() > 400 {
             self.log.pop_front();
         }
@@ -1319,6 +1325,7 @@ impl eframe::App for Gui {
         if snap.screen {
             self.screen_viewport(&ctx, &snap, &mut acts);
         }
+        self.alerts_banner(&ctx);
         // Sampler : fin de l'enregistrement prévue (ou le pad a reçu son son).
         if self.sampling.is_some_and(|(_, end)| Instant::now() > end) {
             self.sampling = None;
@@ -1547,6 +1554,58 @@ impl Gui {
 // ─── Diagnostic audio ───────────────────────────────────────────────────────
 
 impl Gui {
+    /// Bandeau d'erreurs : les lignes « ✗ » du journal, quelques secondes sous la barre du haut.
+    /// Un clic sur × le ferme ; la souris dessus le retient.
+    fn alerts_banner(&mut self, ctx: &egui::Context) {
+        if self.alerts.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let (mut close, mut hold) = (None, None);
+        egui::Area::new(egui::Id::unique("bandeau d'erreurs")).order(egui::Order::Foreground).anchor(egui::Align2::CENTER_TOP, [0.0, 76.0]).show(ctx, |ui| {
+            ui.spacing_mut().item_spacing.y = 6.0;
+            ui.with_layout(egui::Layout::top_down(egui::Align::Center), |ui| {
+                for (i, a) in self.alerts.iter().enumerate() {
+                    let r = ui
+                        .scope(|ui| {
+                            ui.set_opacity(a.opacity(now));
+                            egui::Frame::new()
+                                .fill(Color32::from_rgb(64, 20, 24))
+                                .stroke(Stroke::new(1.5, RED))
+                                .corner_radius(CornerRadius::same(8))
+                                .inner_margin(egui::Margin::symmetric(14, 8))
+                                .show(ui, |ui| {
+                                    ui.set_max_width(760.0);
+                                    ui.horizontal(|ui| {
+                                        ui.label(RichText::new("✗").size(16.0).strong().color(RED));
+                                        ui.add(egui::Label::new(RichText::new(&a.text).size(14.0).color(TEXT)).wrap());
+                                        if a.count > 1 {
+                                            ui.label(RichText::new(format!("×{}", a.count)).small().color(ORANGE)).on_hover_text("La même erreur, revenue plusieurs fois");
+                                        }
+                                        if ui.small_button("×").on_hover_text("Fermer (l'erreur reste dans le journal)").clicked() {
+                                            close = Some(i);
+                                        }
+                                    });
+                                });
+                        })
+                        .response;
+                    if r.contains_pointer() {
+                        hold = Some(i);
+                    }
+                }
+                if self.alerts.more() > 0 {
+                    ui.label(RichText::new(format!("+ {} autre(s) erreur(s) dans le journal", self.alerts.more())).small().color(RED));
+                }
+            });
+        });
+        if let Some(i) = hold {
+            self.alerts.hold(i, now);
+        }
+        if let Some(i) = close {
+            self.alerts.close(i);
+        }
+    }
+
     fn diag_window(&mut self, ctx: &egui::Context, s: &Snap) {
         let v = &s.diag;
         let mut open = self.diag_open;
@@ -4558,13 +4617,14 @@ impl Gui {
                  pilote bpm 120 130 — tempo des morceaux choisis\n\
                  pilote evite MOTS / prefere MOTS — artiste, titre, dossier\n\
                  pilote verrou a|b|c|d|tempo|ton — ce qu'il ne touche pas\n\
-                 pilote regles off — tout effacer",
+                 pilote regles off — tout effacer\n\n\
+                 Elles sont gardées d'une soirée à l'autre, sauf les verrous de deck.",
             );
             if s.pilot_rules.is_empty() {
                 ui.label(RichText::new("aucune — le pilote choisit librement (survole RÈGLES pour les commandes)").small().color(DIM));
             } else {
                 ui.label(RichText::new(s.pilot_rules.join(" · ")).small().color(TEXT));
-                if ui.add(pill("EFFACER", false, DIM)).on_hover_text("Retirer toutes les règles").clicked() {
+                if ui.add(pill("EFFACER", false, DIM)).on_hover_text("Retirer toutes les règles (elles ne reviendront pas au prochain lancement)").clicked() {
                     acts.cmd("pilote regles off");
                 }
             }

@@ -1,6 +1,6 @@
 # Platine — feuille de route technique
 
-Dernière mise à jour : 2026-12-18 (version 0.26.0).
+Dernière mise à jour : 2026-12-18 (version 0.27.0).
 
 Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
 
@@ -18,9 +18,9 @@ Au moment de l'audit (0.24.0) :
 
 Aujourd'hui (après les trois incréments) :
 
-- **Taille** : 45 170 lignes de Rust en 61 fichiers, et 36 sets tout faits compilés dans le programme.
-- **Tests** : 272 (dont 55 pour le contrôleur, 40 pour le moteur, 15 pour le lecteur, 6 pour la bibliothèque, 6 pour la fenêtre).
-- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 270 lignes. `gui.rs` (7 260 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
+- **Taille** : 45 570 lignes de Rust en 62 fichiers, et 36 sets tout faits compilés dans le programme.
+- **Tests** : 274 (dont 55 pour le contrôleur, 40 pour le moteur, 15 pour le lecteur, 6 pour la bibliothèque, 6 pour la fenêtre).
+- **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 270 lignes. `gui.rs` (7 320 lignes) reste d'un seul tenant : c'est la prochaine dette à traiter.
 
 ### 1.2 Fils d'exécution
 
@@ -76,7 +76,7 @@ Aujourd'hui (après les trois incréments) :
 | U1 | Aucune information de diagnostic audio dans la fenêtre (fréquence, bloc, latence, CPU, décrochages, périphériques) : le CPU n'apparaît que dans le terminal et la commande `status` | **fait** (§4) |
 | U2 | Éditeur de code : pas de numéros de ligne, pas de recherche, pas de saut à l'erreur ; les modifications non enregistrées sont perdues sans prévenir à la fermeture | numéros, saut à l'erreur, recherche et confirmation **faits** (§4) |
 | U3 | Raccourcis codés en dur, non personnalisables ; l'aide F1 en oublie certains | à faire |
-| U4 | Erreurs affichées seulement dans le journal (pas de bandeau ni de notification) | à faire |
+| U4 | Erreurs affichées seulement dans le journal (pas de bandeau ni de notification) | **fait** : bandeau temporaire (`alertes.rs`), erreurs regroupées et bornées ; vérifié à l'écran |
 | U5 | `Gui` a environ 100 champs ; dix fonctions dépassent 130 lignes (`pads` 262, `snapshot` 251, `track_deck` 225…) ; tailles en dur (46, 104, 168, 220…) | dette, à traiter par espace de travail |
 | U6 | Pas d'espaces de travail : une seule disposition fixe | **fait** (§4) : cinq espaces, éditeur ancrable |
 
@@ -171,7 +171,7 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 - [x] Fenêtre **Diagnostic audio** et CPU dans la barre du haut (U1)
 - [x] Éditeur : numéros de ligne, saut à l'erreur, recherche, confirmation avant de perdre des modifications (U2)
 - [ ] Raccourcis personnalisables (`raccourcis.txt`) et aide générée depuis la même table (U3)
-- [ ] Notifications d'erreur visibles (bandeau temporaire) (U4)
+- [x] Notifications d'erreur visibles : bandeau temporaire sous la barre du haut (U4). Dans la fenêtre seulement ; l'interface du terminal garde son journal
 - [x] Espaces de travail : PERFORMANCE DJ · LIVE CODING · HYBRIDE · PRÉPARATION · ANALYSE (Alt+1 … 5). Mêmes `Control` et `Snap`, dispositions différentes ; l'éditeur de code peut être flottant, ancré à droite ou au centre (U6)
 - [x] Sets tout faits posés sur un deck en un geste : bouton SETS de chaque deck, onglet SETS (glisser, double-clic, clic droit), `load b jungle`. Le catalogue (36 sets, par famille) est dans `catalogue.rs` ; un set posé est écrit à côté de ceux de l'utilisateur, sans jamais rien écraser (test `set_tout_fait_sur_un_deck`). Vérifié à l'écran sur une instance muette ; le glisser-déposer lui-même n'a pas pu être simulé
 - [ ] Découper `gui.rs` en un fichier par panneau (U5) ; dispositions enregistrables par l'utilisateur
@@ -198,7 +198,7 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 - [x] Règles du pilote : transitions interdites ou seules permises, plage de tempo, mots à éviter ou à préférer, verrous de deck, de tempo et de ton (P1, P2)
 - [x] Simulation des prochains choix du pilote avec ses règles, sans rien charger (`pilote simule N`) (P4, en partie)
-- [ ] Règles du pilote retenues d'une session à l'autre (aujourd'hui : jusqu'à la fermeture)
+- [x] Règles du pilote retenues d'une session à l'autre (`pilote-regles.txt`, relu au lancement), sauf les verrous de deck, qui ne valent que pour la soirée
 - [ ] Simulation de la transition elle-même au casque (P4) ; décisions du pilote notées dans le script (P3)
 - [x] Bibliothèque : recherche à critères (`bpm:`, `ton:`, `energie:`, `etoiles:`, `dur:`, `#tag`, `est:`), tags, listes intelligentes, doublons, analyses douteuses, résumé `biblio` (B2)
 - [ ] Bibliothèque : tags lus dans les fichiers (ID3, Vorbis), correction d'analyse en un geste (×2, ÷2) depuis la liste, index inversé si la bibliothèque dépasse quelques dizaines de milliers de morceaux (B1)
@@ -211,4 +211,4 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 ## 4. Journal des incréments
 
-Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 et 0.26.0.
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.27.0.

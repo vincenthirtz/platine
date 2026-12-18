@@ -101,7 +101,91 @@ pub struct Rules {
 /// Transitions de repli, dans l'ordre, quand celle prévue est interdite.
 const FALLBACK: [&str; 14] = ["fondu", "basses", "filtre", "boucle", "echo", "reverb", "coupure", "drop", "roll", "hachage", "jet", "frein", "spinback", "pont"];
 
+/// Fichier des règles du pilote, relues au lancement suivant.
+pub fn rules_file() -> std::path::PathBuf {
+    crate::media::data_dir().join("pilote-regles.txt")
+}
+
 impl Rules {
+    /// Ce qu'on garde d'une soirée à l'autre : tout, sauf les verrous de deck, qui tiennent à ce
+    /// qui est posé sur le deck ce soir-là.
+    pub fn kept(&self) -> Rules {
+        Rules { decks: [false; 4], ..self.clone() }
+    }
+
+    /// Le fichier des règles : une ligne par règle, écrite comme la commande (`interdit echo frein`,
+    /// `bpm 120 130`, `evite daft punk`, `verrou tempo`). Vide quand il n'y a rien à garder.
+    pub fn text(&self) -> String {
+        let r = self.kept();
+        let mut out = String::new();
+        let mut line = |l: String| {
+            out.push_str(&l);
+            out.push('\n');
+        };
+        if !r.banned.is_empty() {
+            line(format!("interdit {}", r.banned.join(" ")));
+        }
+        if !r.only.is_empty() {
+            line(format!("seulement {}", r.only.join(" ")));
+        }
+        if let Some((lo, hi)) = r.bpm {
+            line(format!("bpm {lo} {hi}"));
+        }
+        for w in &r.avoid {
+            line(format!("evite {w}"));
+        }
+        for w in &r.prefer {
+            line(format!("prefere {w}"));
+        }
+        if r.tempo {
+            line("verrou tempo".into());
+        }
+        if r.key {
+            line("verrou ton".into());
+        }
+        out
+    }
+
+    /// Relit le fichier des règles. Une ligne abîmée ou inconnue est ignorée, les autres comptent ;
+    /// `known` dit si un nom de transition existe encore.
+    pub fn parse(text: &str, known: impl Fn(&str) -> bool) -> Rules {
+        let mut r = Rules::default();
+        for l in text.lines() {
+            let mut w = l.split_whitespace();
+            let Some(head) = w.next() else { continue };
+            let rest: Vec<String> = w.map(crate::library::fold).filter(|x| !x.is_empty()).collect();
+            let kinds = |dst: &mut Vec<String>| {
+                for k in rest.iter().filter(|k| known(k)) {
+                    if !dst.contains(k) {
+                        dst.push(k.clone());
+                    }
+                }
+            };
+            match head {
+                "interdit" => kinds(&mut r.banned),
+                "seulement" => kinds(&mut r.only),
+                "bpm" => {
+                    if let [lo, hi] = &rest[..]
+                        && let (Ok(a), Ok(b)) = (lo.parse::<f64>(), hi.parse::<f64>())
+                        && (20.0..=400.0).contains(&a.min(b))
+                        && a.max(b) <= 400.0
+                    {
+                        r.bpm = Some((a.min(b), a.max(b)));
+                    }
+                }
+                "evite" if !rest.is_empty() => r.avoid.push(rest.join(" ")),
+                "prefere" if !rest.is_empty() => r.prefer.push(rest.join(" ")),
+                "verrou" => match rest.first().map(String::as_str) {
+                    Some("tempo") => r.tempo = true,
+                    Some("ton") => r.key = true,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        r
+    }
+
     /// Le morceau respecte-t-il les règles (tempo, mots évités) ?
     pub fn allows(&self, e: &Entry) -> Result<(), String> {
         let hay = crate::library::fold(&format!("{} {}", e.folder, e.name));
@@ -528,6 +612,21 @@ mod tests {
         r.tempo = true;
         assert!(!r.transition_ok("pont"));
         assert!(r.describe().iter().any(|l| l.contains("tempo")));
+        // Gardées d'une soirée à l'autre : tout revient, sauf les verrous de deck.
+        r.only = vec!["jet".into(), "basses".into()];
+        r.key = true;
+        r.decks[1] = true;
+        let text = r.text();
+        assert_eq!(text, "interdit echo fondu\nseulement jet basses\nbpm 120 130\nevite daft punk\nprefere disco\nverrou tempo\nverrou ton\n");
+        let back = Rules::parse(&text, |_| true);
+        assert_eq!(back, r.kept());
+        assert!(!back.decks[1] && r.decks[1]);
+        assert_eq!(Rules::default().text(), "", "rien à garder : fichier vide");
+        assert_eq!(Rules { decks: [true; 4], ..Default::default() }.text(), "");
+        // Fichier abîmé ou d'une autre version : ce qui se lit compte, le reste est ignoré.
+        let odd = Rules::parse("interdit echo vieuxnom echo\nbpm x 130\nbpm 500 600\nevite\nverrou b\nn'importe quoi\n\nbpm 128,5 122\nEvite Daft\n", |k| k != "vieuxnom");
+        assert_eq!(odd, Rules { banned: vec!["echo".into()], ..Default::default() });
+        assert_eq!(Rules::parse("bpm 128.5 122\nevite  Daft   PUNK\n", |_| true), Rules { bpm: Some((122.0, 128.5)), avoid: vec!["daft punk".into()], ..Default::default() });
     }
 
     #[test]

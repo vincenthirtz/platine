@@ -1256,14 +1256,13 @@ pub fn exec(line: &str, ctl: &Mutex<Control>, _tx: &Sender<Cmd>, shared: &Shared
                 {
                     p = dir.join(&p);
                 }
-                // Ni fichier ni numéro : le nom d'un set tout fait (`load b jungle`).
-                let res = if !p.exists() && crate::catalogue::find(&file).is_some() {
-                    c.load_style(d, &file, shared, *verb == "load!").map(|_| ())
-                } else {
-                    c.load_checked(d, &p, shared, *verb == "load!")
-                };
+                // Ni fichier ni numéro : le nom d'un set tout fait (`load b jungle`), même mal tapé
+                // (`jungel` : l'erreur propose alors le bon nom).
+                let bare = !p.exists() && p.extension().is_none();
+                let style = bare && (crate::catalogue::find(&file).is_some() || !crate::lang::did_you_mean(&file, crate::catalogue::names()).is_empty());
+                let res = if style { c.load_style(d, &file, shared, *verb == "load!").map(|_| ()) } else { c.load_checked(d, &p, shared, *verb == "load!") };
                 if let Err(e) = res {
-                    let hint = if !p.exists() && p.extension().is_none() { " — `sets` liste les sets tout faits" } else { "" };
+                    let hint = if bare && !style { " — `sets` liste les sets tout faits" } else { "" };
                     say(format!("  ✗ {e}{hint}"));
                 }
             }
