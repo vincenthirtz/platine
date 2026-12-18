@@ -163,7 +163,8 @@ impl Control {
         format!(
             "// Mix Platine du {d:02}/{mo:02}/{y:04} à {h:02}h{mi:02} : un geste par ligne, à la milliseconde.\n\
              // Corrige, supprime ou ajoute des lignes, puis `script rendu` (ou `platine script <fichier>`)\n\
-             // refait le mix en WAV 24 bits. Les lignes `|` sont la source d'un set .dj à cet instant.\n\n"
+             // refait le mix en WAV 24 bits. Les lignes `|` sont la source d'un set .dj à cet instant.\n\
+             // Les lignes `// pilote : …` sont les décisions du pilote automatique et leur raison : le rendu les ignore.\n\n"
         )
     }
 

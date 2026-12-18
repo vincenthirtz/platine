@@ -129,6 +129,14 @@ fn latence_lissee() {
     assert!(v.latency_text().contains("estimée") && v.latency_text().contains("10.0 ms"), "{}", v.latency_text());
     v.latency_ms = Some(23.4);
     assert!(v.latency_text().contains("23.4 ms (mesurée"), "{}", v.latency_text());
+    // L'entrée audio : rien sans entrée ; sinon capture + file + sortie.
+    assert_eq!(v.input_text(), None);
+    v.input_ms = Some((Some(11.0), 5.3));
+    let t = v.input_text().unwrap();
+    assert!(t.contains("≈ 39.7 ms") && t.contains("capture 11.0 + file 5.3 + sortie 23.4"), "{t}");
+    v.input_ms = Some((None, 5.3));
+    let t = v.input_text().unwrap();
+    assert!(t.contains("≈ 28.7 ms") && t.contains("ne date pas"), "{t}");
 }
 
 #[test]
@@ -1592,6 +1600,8 @@ fn pilote_automatique() {
     c.media[1] = track("B", 126.0);
     sh.running.store(true, Ordering::SeqCst);
     sh.test_playing(0, true);
+    // Le mix s'écrit en script (en mémoire : rien sur le disque) : les décisions du pilote y sont notées.
+    *c.tx.journal.lock().unwrap() = Some(crate::mixcode::Journal::new("pilote.mix".into()));
     c.pilot_set(true, &sh);
     let at = |rx: &mpsc::Receiver<Cmd>| -> Vec<(f64, Timed)> { rx.try_iter().filter_map(|m| if let Cmd::At { beat, what } = m { Some((beat, what)) } else { None }).collect() };
     // Il garde le morceau posé sur B et décide : fondu de 16 mesures au début de l'outro (mesure 81, temps 320).
@@ -1647,6 +1657,18 @@ fn pilote_automatique() {
     c.pilot_show(&sh);
     c.pilot_set(false, &sh);
     assert!(c.pilot.is_none());
+    // Le script : chaque décision à son instant, avec sa raison, et il se relit sans elles.
+    let script = c.tx.journal.lock().unwrap().take().unwrap().text("", true);
+    let notes: Vec<&str> = script.lines().filter(|l| l.contains("// pilote : ")).collect();
+    assert!(notes[0].contains("aux commandes"), "{script}");
+    assert!(notes.iter().any(|l| l.contains("« A » → « B » : fondu sur 16 mesures")), "la transition et sa raison : {script}");
+    assert!(notes.iter().any(|l| l.contains("le tempo glisse")), "{script}");
+    assert!(notes.last().unwrap().contains("coupé"), "{script}");
+    let fondu = script.lines().position(|l| l.contains("fondu sur 16 mesures")).unwrap();
+    assert!(script.lines().skip(fondu).any(|l| l.contains("à 320 xf 1 16")), "la décision est notée avant les gestes qu'elle annonce : {script}");
+    let steps = crate::mixcode::parse(&script).expect("le script se relit");
+    assert_eq!(steps.len(), script.lines().count() - notes.len(), "les notes ne sont pas rejouées");
+    assert!(crate::timeline::Timeline::parse(&script).events().iter().all(|(_, e)| !e.starts_with("//")), "la timeline ne les prend pas pour des gestes");
 }
 
 #[test]

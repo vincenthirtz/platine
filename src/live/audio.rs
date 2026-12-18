@@ -56,11 +56,17 @@ where
 {
     let ch = config.channels as usize;
     let h2 = h.clone();
+    let mut age = LatencyMeter::new();
     device
         .build_input_stream(
             config,
-            move |data: &[T], _: &cpal::InputCallbackInfo| {
+            move |data: &[T], info: &cpal::InputCallbackInfo| {
                 h.calls.fetch_add(1, Ordering::Relaxed);
+                // L'âge du son à son arrivée : la carte date la capture du premier échantillon du paquet.
+                let ts = info.timestamp();
+                if let Some(l) = age.tick(ts.callback.checked_duration_since(ts.capture).map(|d| d.as_secs_f64())) {
+                    crate::engine::INPUT_LAT_NS.store((l * 1e9) as u64, Ordering::Relaxed);
+                }
                 for fr in data.chunks(ch) {
                     let l = <f32 as FromSample<T>>::from_sample_(fr[0]);
                     let r = if ch > 1 { <f32 as FromSample<T>>::from_sample_(fr[1]) } else { l };

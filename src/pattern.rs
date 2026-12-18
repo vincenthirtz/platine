@@ -11,6 +11,7 @@
 //! | `<a b c>`    | alterne : un élément différent à chaque cycle   |
 //! | `a*3`        | répète 3 fois dans le pas                       |
 //! | `a/2`        | ralentit : s'étale sur 2 cycles                 |
+//! | `a*1.5`      | vitesse fractionnaire : 3 passages en 2 cycles  |
 //! | `a?` `a?0.3` | joue aléatoirement (50 % ou 30 % d'absence)     |
 //! | `a(3,8,2)`   | rythme euclidien : 3 coups sur 8, décalé de 2   |
 //! | `a!3` `a !`  | duplique le pas                                 |
@@ -40,6 +41,24 @@ pub enum Node<T> {
     Poly(Vec<Node<T>>, u32),
     /// Un élément tiré au hasard à chaque cycle.
     Choose(Vec<Node<T>>, u64),
+    /// Vitesse fractionnaire (`a*1.5`, `a/1.5`) : le motif passe `f` fois par cycle.
+    FastF(Box<Node<T>>, f64),
+    /// Chaque coup est rejoué N fois dans sa propre durée (`ply 2`).
+    Ply(Box<Node<T>>, u32),
+    /// Le motif décalé d'une fraction de cycle, entre -1 et 1 (ce qui dépasse revient de la mesure voisine).
+    Shift(Box<Node<T>>, f64),
+}
+
+/// Accélère (`f` > 1) ou ralentit un motif : un facteur entier garde les nœuds exacts.
+pub fn speed<T>(n: Node<T>, f: f64) -> Node<T> {
+    let whole = |x: f64| (x - x.round()).abs() < 1e-9 && x.round() >= 1.0;
+    if whole(f) {
+        if f.round() == 1.0 { n } else { Node::Fast(Box::new(n), f.round() as u32) }
+    } else if whole(1.0 / f) {
+        Node::Slow(Box::new(n), (1.0 / f).round() as u32)
+    } else {
+        Node::FastF(Box::new(n), f)
+    }
 }
 
 impl<U> Node<Node<U>> {
@@ -59,6 +78,9 @@ impl<U> Node<Node<U>> {
             Node::Degrade(n, p, s) => Node::Degrade(Box::new(n.flatten_leaves()), p, s),
             Node::Euclid(n, h) => Node::Euclid(Box::new(n.flatten_leaves()), h),
             Node::Rev(n) => Node::Rev(Box::new(n.flatten_leaves())),
+            Node::FastF(n, f) => Node::FastF(Box::new(n.flatten_leaves()), f),
+            Node::Ply(n, k) => Node::Ply(Box::new(n.flatten_leaves()), k),
+            Node::Shift(n, d) => Node::Shift(Box::new(n.flatten_leaves()), d),
         }
     }
 }
@@ -142,6 +164,48 @@ impl<T: Copy> Node<T> {
                     e.t = 2.0 * t0 + span - e.t - e.dur;
                 }
             }
+            Node::FastF(ch, f) => {
+                // Le cycle `cyc` couvre les cycles a … a + f du motif : on les pose tous, on garde ce qui tombe dedans.
+                let start = out.len();
+                let a = cyc as f64 * f;
+                let sub = span / f;
+                let (j0, j1) = ((a + 1e-9).floor() as i64, (a + f - 1e-9).ceil() as i64);
+                for j in j0..j1 {
+                    ch.query(j, t0 + (j as f64 - a) * sub, sub, out);
+                }
+                let end = t0 + span - 1e-9;
+                retain_from(out, start, |e| e.t >= t0 - 1e-9 && e.t < end);
+            }
+            Node::Ply(ch, k) => {
+                let start = out.len();
+                ch.query(cyc, t0, span, out);
+                let (m, k) = (out.len() - start, *k as usize);
+                if k > 1 && m > 0 {
+                    // Sur place, en partant de la fin : le coup i devient les coups i·k … i·k + k − 1.
+                    let last = out[out.len() - 1];
+                    out.resize(start + m * k, last);
+                    for i in (0..m).rev() {
+                        let e = out[start + i];
+                        let d = e.dur / k as f64;
+                        for j in 0..k {
+                            out[start + i * k + j] = Event { t: e.t + d * j as f64, dur: d, v: e.v };
+                        }
+                    }
+                }
+            }
+            Node::Shift(ch, d) => {
+                let start = out.len();
+                let off = d * span;
+                ch.query(cyc, t0 + off, span, out);
+                // Ce qui sort d'un côté de la mesure vient de la mesure voisine, de l'autre côté.
+                if *d > 0.0 {
+                    ch.query(cyc - 1, t0 + off - span, span, out);
+                } else if *d < 0.0 {
+                    ch.query(cyc + 1, t0 + off + span, span, out);
+                }
+                let end = t0 + span - 1e-9;
+                retain_from(out, start, |e| e.t >= t0 - 1e-9 && e.t < end);
+            }
         }
     }
 }
@@ -164,6 +228,9 @@ impl<T> Node<T> {
             Node::Slow(n, _) | Node::Degrade(n, _, _) | Node::Rev(n) => n.cost(),
             Node::Euclid(n, hits) => hits.len() as f64 + n.cost() * hits.iter().filter(|h| **h).count() as f64,
             Node::Poly(v, k) => v.iter().map(Node::cost).fold(0.0, f64::max) * *k as f64,
+            Node::FastF(n, f) => n.cost() * (f.ceil() + 1.0),
+            Node::Ply(n, k) => n.cost() * *k as f64,
+            Node::Shift(n, _) => n.cost() * 2.0,
         }
     }
 
@@ -218,6 +285,9 @@ impl<T> Node<T> {
             Node::Degrade(n, p, s) => Node::Degrade(boxed(n, f)?, *p, *s),
             Node::Euclid(n, h) => Node::Euclid(boxed(n, f)?, h.clone()),
             Node::Rev(n) => Node::Rev(boxed(n, f)?),
+            Node::FastF(n, k) => Node::FastF(boxed(n, f)?, *k),
+            Node::Ply(n, k) => Node::Ply(boxed(n, f)?, *k),
+            Node::Shift(n, d) => Node::Shift(boxed(n, f)?, *d),
         })
     }
 }
@@ -325,6 +395,30 @@ impl Parser {
         }
         let txt: String = self.s[st..self.i].iter().collect();
         txt.parse().or_else(|_| self.err("nombre trop grand"))
+    }
+
+    /// Le nombre après `*` ou `/` : entier (`*3`) ou à virgule (`*1.5`).
+    fn factor(&mut self, op: char) -> Result<f64, PatError> {
+        self.ws();
+        let st = self.i;
+        while matches!(self.peek(), Some(c) if c.is_ascii_digit() || (c == '.' && matches!(self.s.get(self.i + 1), Some(d) if d.is_ascii_digit()))) {
+            self.i += 1;
+        }
+        if st == self.i {
+            return self.err(format!("nombre attendu après '{op}' (ex. {op}3 ou {op}1.5)"));
+        }
+        let txt: String = self.s[st..self.i].iter().collect();
+        let Ok(f) = txt.parse::<f64>() else { return self.err(format!("nombre illisible après '{op}'")) };
+        if f <= 0.0 {
+            return self.err(format!("{op}0 n'a pas de sens"));
+        }
+        if f.fract() != 0.0 && !(0.01..=256.0).contains(&f) {
+            return self.err(format!("facteur à virgule après '{op}' : entre 0.01 et 256"));
+        }
+        if f > u32::MAX as f64 {
+            return self.err("nombre trop grand");
+        }
+        Ok(f)
     }
 
     fn num(&mut self) -> Result<f64, PatError> {
@@ -489,21 +583,10 @@ impl Parser {
         let (mut w, mut reps) = (1.0, 1usize);
         loop {
             match self.peek() {
-                Some('*') => {
+                Some(c @ ('*' | '/')) => {
                     self.i += 1;
-                    let n = self.int()?;
-                    if n == 0 {
-                        return self.err("*0 n'a pas de sens");
-                    }
-                    node = Node::Fast(Box::new(node), n);
-                }
-                Some('/') => {
-                    self.i += 1;
-                    let n = self.int()?;
-                    if n == 0 {
-                        return self.err("/0 n'a pas de sens");
-                    }
-                    node = Node::Slow(Box::new(node), n);
+                    let f = self.factor(c)?;
+                    node = speed(node, if c == '*' { f } else { 1.0 / f });
                 }
                 Some('?') => {
                     self.i += 1;
@@ -619,6 +702,59 @@ mod tests {
         // Une alternance dans une alternance avance moins vite : elle ne joue qu'une mesure sur deux.
         let bars: Vec<String> = (0..4).map(|c| events("<<a b> c>", c)[0].1.clone()).collect();
         assert_eq!(bars, ["a", "c", "b", "c"]);
+    }
+
+    #[test]
+    fn vitesse_fractionnaire() {
+        // `*1.5` : trois passages du motif en deux mesures.
+        assert_eq!(events("[a b]*1.5", 0), vec![(0.0, "a".into()), (0.333, "b".into()), (0.667, "a".into())]);
+        assert_eq!(events("[a b]*1.5", 1), vec![(0.0, "b".into()), (0.333, "a".into()), (0.667, "b".into())]);
+        assert_eq!(events("[a b]*1.5", 2), events("[a b]*1.5", 0), "le tout se répète toutes les deux mesures");
+        // `/1.5` : deux passages en trois mesures.
+        let bars: Vec<Vec<(f64, String)>> = (0..3).map(|c| events("[a b]/1.5", c)).collect();
+        assert_eq!(bars[0], vec![(0.0, "a".into()), (0.75, "b".into())]);
+        assert_eq!(bars[1], vec![(0.5, "a".into())]);
+        assert_eq!(bars[2], vec![(0.25, "b".into())]);
+        // Un facteur entier écrit avec une virgule reste exact, et les entiers ne changent pas.
+        assert_eq!(events("a*2.0", 0), events("a*2", 0));
+        assert_eq!(events("[a b]/0.5", 0), events("[a b]*2", 0));
+        assert_eq!(events("<a b>*2", 5), vec![(0.0, "a".into()), (0.5, "b".into())]);
+        // Mesures négatives et lointaines : jamais de coup hors de la mesure, jamais de doublon.
+        for c in [-7i64, -1, 0, 1, 9999, 100_003] {
+            let e = events("[a b c]*1.3", c);
+            assert!(e.iter().all(|(t, _)| (0.0..1.0).contains(t)), "{c} : {e:?}");
+            assert!(e.windows(2).all(|w| w[1].0 - w[0].0 > 0.2), "{c} : {e:?}");
+            assert!((3..=4).contains(&e.len()), "{c} : {e:?}");
+        }
+        assert!(parse("a*").is_err() && parse("a*0").is_err() && parse("a/0.0").is_err() && parse("a*0.001").is_err());
+        // Un point isolé reste le séparateur de groupes.
+        assert_eq!(events("a*2 . b", 0), vec![(0.0, "a".into()), (0.25, "a".into()), (0.5, "b".into())]);
+    }
+
+    #[test]
+    fn repetition_et_decalage() {
+        let q = |n: &Node<usize>, c: i64| {
+            let mut out = Vec::new();
+            n.query(c, 0.0, 1.0, &mut out);
+            out.sort_by(|a, b| a.t.total_cmp(&b.t));
+            out.iter().map(|e| ((e.t * 1000.0).round() / 1000.0, (e.dur * 1000.0).round() / 1000.0, e.v)).collect::<Vec<_>>()
+        };
+        let seq = |v: &[usize]| Node::Seq(v.iter().map(|x| (Node::Leaf(*x), 1.0)).collect());
+        // Ply : chaque coup rejoué dans sa propre durée.
+        let ply = Node::Ply(Box::new(seq(&[1, 2])), 3);
+        assert_eq!(q(&ply, 0), vec![(0.0, 0.167, 1), (0.167, 0.167, 1), (0.333, 0.167, 1), (0.5, 0.167, 2), (0.667, 0.167, 2), (0.833, 0.167, 2)]);
+        assert_eq!(ply.cost(), 6.0);
+        assert_eq!(q(&Node::Ply(Box::new(Node::<usize>::Rest), 4), 0), vec![]);
+        // Décalage : ce qui sort par la fin de la mesure revient au début de la suivante.
+        let alt = Node::Alt(vec![seq(&[1, 2]), seq(&[3, 4])]);
+        let late = Node::Shift(Box::new(alt.clone()), 0.25);
+        assert_eq!(q(&late, 1), vec![(0.25, 0.5, 3), (0.75, 0.5, 4)]);
+        let late = Node::Shift(Box::new(alt.clone()), 0.75);
+        assert_eq!(q(&late, 1), vec![(0.25, 0.5, 2), (0.75, 0.5, 3)], "le 2 de la mesure d'avant, puis le 3 de celle-ci");
+        // En avance : ce qui manque vient de la mesure d'après.
+        let early = Node::Shift(Box::new(alt), -0.25);
+        assert_eq!(q(&early, 0), vec![(0.25, 0.5, 2), (0.75, 0.5, 3)]);
+        assert_eq!(early.cost(), 4.0);
     }
 
     #[test]

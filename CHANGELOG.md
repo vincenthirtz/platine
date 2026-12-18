@@ -2,6 +2,29 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.28.0 — 2026-12-18
+
+Le langage `.dj` gagne des variations de piste, le pilote explique ses choix dans le script du mix, et le diagnostic mesure l'entrée audio.
+
+**Langage**
+- Plusieurs variations par piste, quatre au plus : `kick "bd*4" every 4 last ply 2 every 8+6 mute`. Quand deux tombent sur la même mesure, elles s'appliquent toutes les deux, dans l'ordre de la ligne.
+- `every` vise la mesure de ton choix : `every 4 last` pour la dernière de chaque groupe de 4 (la fin de phrase), `every 8+6` pour la septième sur huit. `every 4` seul reste la première.
+- `sometimes` : une mesure au hasard. `sometimes rev` (une sur deux), `sometimes 0.25 ply 2` (une sur quatre). Le tirage est le même à chaque passage.
+- `ply 2` répète chaque coup sur place. `off 1/8` ajoute une copie décalée du motif (`off 1/16 12` : une octave au-dessus ; `off -1/8` : avant). Les deux servent aussi après `every` et `sometimes`.
+- Vitesses à virgule : `"[bd sn hh]*1.5"`, `"…/1.5"`, `fast 1.5`, `slow 2.5`. Le motif se décale d'une mesure à l'autre.
+- La limite de densité (2048 coups ou pas par mesure) compte ces variations : `"bd*512" ply 16` est refusé avec un message.
+- VS Code et l'éditeur de la fenêtre : coloration, complétion après `every` et `sometimes`, aide au survol.
+
+**Pilote**
+- Ses décisions sont notées dans le script du mix (`script on`, ou `rec on`), à leur instant et avec leur raison : `2:10.004  // pilote : « Un » → « Deux » : fondu sur 16 mesures — même tonalité`. Ce sont des notes : `script rendu` et la timeline les ignorent.
+
+**Diagnostic**
+- Avec une entrée audio (platine vinyle, micro), la fenêtre DIAGNOSTIC et `diag` donnent sa latence jusqu'à la sortie : l'âge du son à son arrivée (daté par la carte son), son attente dans la file, et la latence de sortie. La conversion dans la carte elle-même n'est pas comptée.
+
+Tests : 281 (Rust) + extension VS Code. La soirée simulée passe par les nouvelles variations : toujours aucun appel à l'allocateur sur le fil audio.
+
+Pas vérifié : la latence d'entrée sur une vraie carte son (aucune entrée n'a été ouverte pendant le développement) ; personne n'a écouté les nouvelles variations.
+
 ## 0.27.0 — 2026-12-18
 
 **Bandeau d'erreur**

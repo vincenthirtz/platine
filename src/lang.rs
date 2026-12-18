@@ -21,7 +21,7 @@ use crate::voice::{Drum, Wave};
 pub const MAX_TRACKS: usize = 32;
 pub const MASTER_KEYS: [&str; 6] = ["bpm", "swing", "quant", "delaytime", "delayfb", "master"];
 pub const PARAM_NAMES: &str = "gain pan lpf res hpf att dec sus rel env legato speed fit stretch begin end cut crush coarse chorus phaser delay verb oct trans detune ratio index dist";
-pub const TRACK_KEYS: &str = "fast slow rev every degrade duck scale root sample slice arp";
+pub const TRACK_KEYS: &str = "fast slow rev ply off every sometimes degrade duck scale root sample slice arp";
 
 #[derive(Debug)]
 pub struct LangError {
@@ -366,8 +366,11 @@ pub struct Track {
     pub hash: u64,
     pub kind: TrackKind,
     pub pattern: Node<Value>,
-    /// `every N op` : motif alternatif joué un cycle sur N.
-    pub every: Option<(u32, Node<Value>)>,
+    /// `every N op` et `sometimes P op` : quand chaque variation s'applique.
+    pub vary: Vec<When>,
+    /// Le motif de chaque combinaison de variations actives (toutes préparées à la lecture du
+    /// fichier, pour ne rien construire sur le fil audio) : `variants[masque - 1]`.
+    pub variants: Vec<Node<Value>>,
     pub params: Params,
     /// (indice de la piste source, profondeur) pour le sidechain.
     pub duck: Option<(usize, f32)>,
@@ -400,12 +403,31 @@ impl Arp {
     }
 }
 
+/// Quand une variation de piste s'applique.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum When {
+    /// `every N` (la première mesure de chaque groupe de N), `every N+K` ou `every N last`.
+    Every { n: u32, at: u32 },
+    /// `sometimes P` : une mesure sur le tirage, le même à chaque passage.
+    Chance { p: f32, seed: u64 },
+}
+
+impl When {
+    pub fn hits(self, cyc: i64) -> bool {
+        match self {
+            When::Every { n, at } => cyc.rem_euclid(n as i64) == at as i64,
+            When::Chance { p, seed } => crate::dsp::hash01((cyc as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ seed) < p,
+        }
+    }
+}
+
+/// Variations par piste (`every`, `sometimes`) : au-delà, le nombre de combinaisons à préparer double à chaque fois.
+pub const MAX_VARY: usize = 4;
+
 impl Track {
     pub fn query(&self, cyc: i64, out: &mut Vec<Event<Value>>) {
-        let node = match &self.every {
-            Some((n, alt)) if cyc.rem_euclid(*n as i64) == 0 => alt,
-            _ => &self.pattern,
-        };
+        let mask = self.vary.iter().enumerate().fold(0usize, |m, (j, w)| m | (usize::from(w.hits(cyc)) << j));
+        let node = if mask == 0 { &self.pattern } else { &self.variants[mask - 1] };
         let start = out.len();
         node.query(cyc, 0.0, 1.0, out);
         if let Some(mode) = self.arp {
@@ -1038,22 +1060,128 @@ fn parse_map(toks: &[Tok], ln: usize) -> Result<Mapping, LangError> {
 #[derive(Clone, Copy)]
 enum Op {
     Rev,
-    Fast(u32),
-    Slow(u32),
+    /// Facteur de vitesse : `fast 2` vaut 2, `slow 2` vaut 0.5.
+    Speed(f64),
     Mute,
     Degrade(f32),
+    Ply(u32),
+    /// Copie décalée (fraction de mesure), transposée (demi-tons).
+    Off(f64, f32),
 }
+
+/// Opérations de `every` et de `sometimes`.
+const OPS: [&str; 7] = ["rev", "fast", "slow", "mute", "degrade", "ply", "off"];
 
 impl Op {
     fn apply(self, n: Node<Value>) -> Node<Value> {
         match self {
             Op::Rev => Node::Rev(Box::new(n)),
-            Op::Fast(k) => Node::Fast(Box::new(n), k),
-            Op::Slow(k) => Node::Slow(Box::new(n), k),
+            Op::Speed(f) => pattern::speed(n, f),
             Op::Mute => Node::Rest,
             Op::Degrade(p) => Node::Degrade(Box::new(n), p, 0xD15C),
+            Op::Ply(k) => Node::Ply(Box::new(n), k),
+            Op::Off(d, semis) => {
+                let copy = if semis == 0.0 {
+                    n.clone()
+                } else {
+                    let up: Result<Node<Value>, ()> = n.try_map(&mut |v: &Value| {
+                        Ok(match *v {
+                            Value::Note(x) => Value::Note(x + semis),
+                            other => other,
+                        })
+                    });
+                    up.unwrap_or_else(|_| n.clone())
+                };
+                Node::Stack(vec![n, Node::Shift(Box::new(copy), d)])
+            }
         }
     }
+
+    /// Lit une opération à partir de son nom (`fast 2`, `off 1/8 12`…).
+    fn parse(word: &str, toks: &[Tok], i: &mut usize, ln: usize, ctx: &str) -> Result<Op, LangError> {
+        Ok(match word {
+            "rev" => Op::Rev,
+            "fast" => Op::Speed(speed_at(toks, i, ln, "fast")?),
+            "slow" => Op::Speed(1.0 / speed_at(toks, i, ln, "slow")?),
+            "mute" => Op::Mute,
+            "degrade" => Op::Degrade(num_at(toks, i, ln, "degrade")?.clamp(0.0, 1.0)),
+            "ply" => {
+                let k = int_at(toks, i, ln, "ply")?;
+                if k > 16 {
+                    return err(ln, "'ply' : 16 répétitions au plus");
+                }
+                Op::Ply(k)
+            }
+            "off" => {
+                let d = time_at(toks, i, ln)?;
+                // Un nombre juste après : la copie est transposée d'autant de demi-tons.
+                let semis = match toks.get(*i) {
+                    Some(Tok::Word(w)) if w.parse::<f32>().is_ok() => {
+                        *i += 1;
+                        w.parse::<f32>().unwrap().clamp(-48.0, 48.0)
+                    }
+                    _ => 0.0,
+                };
+                Op::Off(d, semis)
+            }
+            o => return err(ln, format!("{ctx} : opération inconnue '{o}' ({}){}", "rev, fast N, slow N, mute, degrade P, ply N, off T", did_you_mean(o, OPS))),
+        })
+    }
+}
+
+/// Facteur de `fast` ou `slow` : un entier (`2`) ou un nombre à virgule (`1.5`).
+fn speed_at(toks: &[Tok], i: &mut usize, ln: usize, what: &str) -> Result<f64, LangError> {
+    let v = num_at(toks, i, ln, what)? as f64;
+    if !(v.is_finite() && v > 0.0) || (v.fract() != 0.0 && !(0.01..=256.0).contains(&v)) {
+        return err(ln, format!("'{what}' attend un nombre positif (ex. 2 ou 1.5)"));
+    }
+    Ok(v)
+}
+
+/// Le décalage de `off`, en fraction de mesure : `1/8`, `0.125`, `-1/16`.
+fn time_at(toks: &[Tok], i: &mut usize, ln: usize) -> Result<f64, LangError> {
+    let Some(Tok::Word(w)) = toks.get(*i) else { return err(ln, "'off' attend un décalage en fraction de mesure (ex. off 1/8)") };
+    *i += 1;
+    let v = match w.split_once('/') {
+        Some((a, b)) => match (a.parse::<f64>(), b.parse::<f64>()) {
+            (Ok(a), Ok(b)) if b != 0.0 => Some(a / b),
+            _ => None,
+        },
+        None => w.parse::<f64>().ok(),
+    };
+    match v {
+        Some(v) if v.is_finite() && v != 0.0 && v.abs() < 1.0 => Ok(v),
+        Some(_) => err(ln, "'off' : le décalage doit rester dans la mesure (entre -1 et 1, pas 0), ex. off 1/8"),
+        None => err(ln, format!("'off' : décalage illisible '{w}' (ex. off 1/8 ou off 0.125)")),
+    }
+}
+
+/// `every 4`, `every 4+3` ou `every 4 last` : la longueur du groupe et la mesure visée dedans.
+fn every_at(toks: &[Tok], i: &mut usize, ln: usize) -> Result<(u32, u32), LangError> {
+    let Some(Tok::Word(w)) = toks.get(*i) else { return err(ln, "valeur manquante après 'every'") };
+    *i += 1;
+    let bad = || err(ln, format!("'every' attend un nombre de mesures (`every 4`), avec un décalage au besoin (`every 4+3`, `every 4 last`) — trouvé '{w}'"));
+    let (n, mut at) = match w.split_once('+') {
+        Some((n, k)) => match (n.parse::<u32>(), k.parse::<u32>()) {
+            (Ok(n), Ok(k)) => (n, k),
+            _ => return bad(),
+        },
+        None => match w.parse::<u32>() {
+            Ok(n) => (n, 0),
+            Err(_) => return bad(),
+        },
+    };
+    if n == 0 {
+        return err(ln, "'every' attend un entier ≥ 1");
+    }
+    if at >= n {
+        return err(ln, format!("'every {n}+{at}' : le décalage va de 0 à {}", n - 1));
+    }
+    if matches!(toks.get(*i), Some(Tok::Word(l)) if l.eq_ignore_ascii_case("last")) {
+        *i += 1;
+        at = n - 1;
+    }
+    Ok((n, at))
 }
 
 fn num(t: &Tok, ln: usize, what: &str) -> Result<f32, LangError> {
@@ -1160,8 +1288,9 @@ fn parse_track(name: &str, toks: &[Tok], ln: usize, bank: &SampleBank, warns: &m
     i += 1;
 
     let mut params = Params::defaults(kind);
-    let (mut fast, mut slow, mut rev, mut degrade) = (1u32, 1u32, false, 0f32);
-    let mut every: Option<(u32, Op)> = None;
+    let (mut fast, mut slow, mut rev, mut degrade) = (1.0f64, 1.0f64, false, 0f32);
+    let (mut ply, mut off): (u32, Option<Op>) = (1, None);
+    let mut vary: Vec<(When, Op)> = Vec::new();
     let mut duck = None;
     let mut scale: Option<&'static [i32]> = None;
     let mut root = 60.0;
@@ -1178,21 +1307,37 @@ fn parse_track(name: &str, toks: &[Tok], ln: usize, bank: &SampleBank, warns: &m
         };
         i += 1;
         match key.as_str() {
-            "fast" => fast = int_at(toks, &mut i, ln, "fast")?,
-            "slow" => slow = int_at(toks, &mut i, ln, "slow")?,
+            "fast" => fast = speed_at(toks, &mut i, ln, "fast")?,
+            "slow" => slow = speed_at(toks, &mut i, ln, "slow")?,
+            "ply" => {
+                if let Op::Ply(k) = Op::parse("ply", toks, &mut i, ln, "ply")? {
+                    ply = k;
+                }
+            }
+            "off" => off = Some(Op::parse("off", toks, &mut i, ln, "off")?),
             "rev" => rev = true,
             "degrade" => degrade = num_at(toks, &mut i, ln, "degrade")?.clamp(0.0, 1.0),
-            "every" => {
-                let n = int_at(toks, &mut i, ln, "every")?;
-                let op = match word_at(toks, &mut i, ln, "every N")?.as_str() {
-                    "rev" => Op::Rev,
-                    "fast" => Op::Fast(int_at(toks, &mut i, ln, "fast")?),
-                    "slow" => Op::Slow(int_at(toks, &mut i, ln, "slow")?),
-                    "mute" => Op::Mute,
-                    "degrade" => Op::Degrade(num_at(toks, &mut i, ln, "degrade")?.clamp(0.0, 1.0)),
-                    o => return err(ln, format!("every : opération inconnue '{o}' (rev, fast N, slow N, mute, degrade P){}", did_you_mean(o, ["rev", "fast", "slow", "mute", "degrade"]))),
+            "every" | "sometimes" => {
+                if vary.len() == MAX_VARY {
+                    return err(ln, format!("piste '{name}' : {MAX_VARY} variations au plus (`every`, `sometimes`)"));
+                }
+                let when = if key == "every" {
+                    let (n, at) = every_at(toks, &mut i, ln)?;
+                    When::Every { n, at }
+                } else {
+                    // Un nombre juste après : la part des mesures concernées (une sur deux sinon).
+                    let p = match toks.get(i) {
+                        Some(Tok::Word(w)) if w.parse::<f32>().is_ok() => {
+                            i += 1;
+                            w.parse::<f32>().unwrap().clamp(0.0, 1.0)
+                        }
+                        _ => 0.5,
+                    };
+                    When::Chance { p, seed: name_hash(&name) ^ (vary.len() as u64 + 1).wrapping_mul(0x5EED_5EED_5EED) }
                 };
-                every = Some((n, op));
+                let ctx = if key == "every" { "every N" } else { "sometimes" };
+                let word = word_at(toks, &mut i, ln, ctx)?;
+                vary.push((when, Op::parse(&word, toks, &mut i, ln, ctx.split(' ').next().unwrap_or(ctx))?));
             }
             "duck" => {
                 let src = word_at(toks, &mut i, ln, "duck")?;
@@ -1240,7 +1385,7 @@ fn parse_track(name: &str, toks: &[Tok], ln: usize, bank: &SampleBank, warns: &m
             }
             k => {
                 let Some(slot) = params.slot(k) else {
-                    let hint = did_you_mean(k, PARAM_NAMES.split(' ').chain(TRACK_KEYS.split(' ')).chain(["every", "synth"]));
+                    let hint = did_you_mean(k, PARAM_NAMES.split(' ').chain(TRACK_KEYS.split(' ')).chain(["synth"]));
                     if hint.is_empty() {
                         return err(ln, format!("paramètre inconnu '{k}' (possibles : {PARAM_NAMES} {TRACK_KEYS})"));
                     }
@@ -1285,26 +1430,33 @@ fn parse_track(name: &str, toks: &[Tok], ln: usize, bank: &SampleBank, warns: &m
         }
     };
     let mut base = raw.try_map_multi(&mut leaf).map_err(|m| LangError { line: pline, msg: format!("piste '{name}' : {m}") })?;
-    if fast > 1 {
-        base = Node::Fast(Box::new(base), fast);
-    }
-    if slow > 1 {
-        base = Node::Slow(Box::new(base), slow);
-    }
+    // Toujours dans cet ordre, quel que soit celui de la ligne : vitesse, sens, répétition, copie décalée, trous.
+    base = pattern::speed(base, fast);
+    base = pattern::speed(base, 1.0 / slow);
     if rev {
         base = Node::Rev(Box::new(base));
+    }
+    if ply > 1 {
+        base = Node::Ply(Box::new(base), ply);
+    }
+    if let Some(op) = off {
+        base = op.apply(base);
     }
     if degrade > 0.0 {
         base = Node::Degrade(Box::new(base), degrade, 0xDE6);
     }
-    let every = every.map(|(n, op)| (n, op.apply(base.clone())));
+    // Une variante par combinaison de variations actives (bit j : la j-ième s'applique), dans l'ordre de la ligne.
+    let variants: Vec<Node<Value>> = (1..1usize << vary.len())
+        .map(|mask| vary.iter().enumerate().filter(|(j, _)| mask >> j & 1 == 1).fold(base.clone(), |n, (_, (_, op))| op.apply(n)))
+        .collect();
+    let vary: Vec<When> = vary.into_iter().map(|(w, _)| w).collect();
     // Le motif est évalué sur le fil audio à chaque mesure : sa densité doit rester bornée.
-    let cost = every.as_ref().map_or(0.0, |(_, alt)| alt.cost()).max(base.cost());
+    let cost = variants.iter().map(Node::cost).fold(base.cost(), f64::max);
     if cost > pattern::MAX_COST {
         return err(pline, format!("piste '{name}' : motif trop dense ({cost:.0} coups ou pas par mesure, au plus {:.0}) — réduis les `*N` imbriqués", pattern::MAX_COST));
     }
     let hash = name_hash(&name);
-    let track = Track { name, hash, kind, pattern: base, every, params, duck: None, muted: false, fader: 1.0, arp };
+    let track = Track { name, hash, kind, pattern: base, vary, variants, params, duck: None, muted: false, fader: 1.0, arp };
     if arp.is_some() && !matches!(kind, TrackKind::Synth(_)) {
         warns.push(format!("ligne {ln} : 'arp' égrène des accords : il sert sur une piste de synthé"));
     }
@@ -1558,6 +1710,134 @@ mod tests {
         let e = p("pad saw \"c3'mni7\"").err().unwrap().msg;
         assert!(e.contains("« min7 »"), "{e}");
         assert!(p("k \"c3'maj\"").err().unwrap().msg.contains("forme d'onde"));
+    }
+
+    /// Les coups d'une piste de batterie sur une mesure : (début, durée), au millième.
+    fn hits(src: &str, cyc: i64) -> Vec<(f64, f64)> {
+        let set = p(src).unwrap();
+        let mut out = Vec::new();
+        set.tracks[0].query(cyc, &mut out);
+        let mut v: Vec<(f64, f64)> = out.iter().map(|e| ((e.t * 1000.0).round() / 1000.0, (e.dur * 1000.0).round() / 1000.0)).collect();
+        v.sort_by(|a, b| a.0.total_cmp(&b.0));
+        v
+    }
+    fn starts(src: &str, cyc: i64) -> Vec<f64> {
+        hits(src, cyc).into_iter().map(|h| h.0).collect()
+    }
+
+    #[test]
+    fn cles_de_piste_fast_slow_rev_degrade() {
+        assert_eq!(starts("k \"bd sn\" fast 2", 0), [0.0, 0.25, 0.5, 0.75]);
+        assert_eq!(starts("k \"bd sn\" slow 2", 0), [0.0]);
+        assert_eq!(starts("k \"bd sn\" slow 2", 1), [0.0], "la caisse claire, une mesure plus tard");
+        assert_eq!(starts("k \"bd ~ ~ ~\" rev", 0), [0.75]);
+        // Vitesses à virgule : trois passages en deux mesures, ou l'inverse.
+        assert_eq!(starts("k \"bd sn\" fast 1.5", 0), [0.0, 0.333, 0.667]);
+        assert_eq!(starts("k \"bd sn\" slow 1.5", 1), [0.5]);
+        assert!(p("k \"bd\" fast 0").is_err() && p("k \"bd\" slow -2").is_err() && p("k \"bd\" fast x").is_err());
+        // L'ordre de la ligne ne compte pas : vitesse d'abord, sens ensuite.
+        assert_eq!(starts("k \"bd ~ ~ ~\" rev fast 2", 0), starts("k \"bd ~ ~ ~\" fast 2 rev", 0));
+        // degrade : une part des coups, les mêmes à chaque passage de la même mesure, pas d'une mesure à l'autre.
+        let all: usize = (0..64).map(|c| starts("k \"hh*16\" degrade 0.25", c).len()).sum();
+        assert!((700..=840).contains(&all), "{all} coups sur 1024 : un quart en moins");
+        assert_eq!(starts("k \"hh*16\" degrade 0.25", 5), starts("k \"hh*16\" degrade 0.25", 5));
+        assert_ne!(starts("k \"hh*16\" degrade 0.25", 5), starts("k \"hh*16\" degrade 0.25", 6));
+        assert_eq!(starts("k \"hh*16\" degrade 0", 0).len(), 16);
+        assert!(starts("k \"hh*16\" degrade 1", 0).is_empty());
+    }
+
+    #[test]
+    fn every_plusieurs_et_decales() {
+        let dense = |src: &str| (0..8).map(|c| starts(src, c).len()).collect::<Vec<_>>();
+        // La première mesure de chaque groupe, comme avant.
+        assert_eq!(dense("k \"bd*4\" every 4 fast 2"), [8, 4, 4, 4, 8, 4, 4, 4]);
+        // Décalée : `4+3` et `4 last` visent la dernière mesure du groupe.
+        assert_eq!(dense("k \"bd*4\" every 4+3 fast 2"), [4, 4, 4, 8, 4, 4, 4, 8]);
+        assert_eq!(dense("k \"bd*4\" every 4 last fast 2"), dense("k \"bd*4\" every 4+3 fast 2"));
+        assert_eq!(dense("k \"bd*4\" every 4+1 mute"), [4, 0, 4, 4, 4, 0, 4, 4]);
+        // Plusieurs sur la même piste ; quand deux tombent ensemble, elles se cumulent dans l'ordre de la ligne.
+        assert_eq!(dense("k \"bd*4\" every 2 fast 2 every 4+3 mute"), [8, 4, 8, 0, 8, 4, 8, 0]);
+        assert_eq!(dense("k \"bd*4\" every 2 fast 2 every 4 fast 2"), [16, 4, 8, 4, 16, 4, 8, 4]);
+        assert_eq!(dense("k \"bd*4\" every 4 mute every 4 fast 2"), [0, 4, 4, 4, 0, 4, 4, 4]);
+        // Mesures négatives (avant le début) : même règle.
+        assert_eq!(starts("k \"bd*4\" every 4 last mute", -1).len(), 0);
+        let set = p("k \"bd\" every 4 last rev every 3 fast 2").unwrap();
+        assert_eq!(set.tracks[0].vary, [When::Every { n: 4, at: 3 }, When::Every { n: 3, at: 0 }]);
+        assert_eq!(set.tracks[0].variants.len(), 3, "une variante par combinaison");
+        // Erreurs lisibles.
+        assert!(p("k \"bd\" every 4+4 rev").err().unwrap().msg.contains("0 à 3"));
+        assert!(p("k \"bd\" every 0 rev").is_err() && p("k \"bd\" every x rev").is_err() && p("k \"bd\" every 4").is_err());
+        assert!(p("k \"bd\" every 4 revv").err().unwrap().msg.contains("rev"));
+        let five = "k \"bd\" every 2 rev every 3 rev every 4 rev every 5 rev every 6 rev";
+        assert!(p(five).err().unwrap().msg.contains("4 variations"));
+        assert!(p("k \"bd*400\" every 2 fast 2 every 3 fast 2 every 5 fast 2").is_err(), "le cumul compte dans la densité");
+    }
+
+    #[test]
+    fn sometimes_tire_par_mesure() {
+        let src = "k \"bd*4\" sometimes fast 2";
+        let n: Vec<usize> = (0..200).map(|c| starts(src, c).len()).collect();
+        assert!(n.iter().all(|x| *x == 4 || *x == 8));
+        let fast = n.iter().filter(|x| **x == 8).count();
+        assert!((70..=130).contains(&fast), "{fast} mesures sur 200 : une sur deux à peu près");
+        assert_eq!(starts(src, 17), starts(src, 17), "la même mesure donne toujours le même tirage");
+        let rare = (0..200).filter(|c| starts("k \"bd*4\" sometimes 0.1 mute", *c).is_empty()).count();
+        assert!((5..=40).contains(&rare), "{rare}");
+        assert!((0..50).all(|c| starts("k \"bd*4\" sometimes 0 mute", c).len() == 4));
+        assert!((0..50).all(|c| starts("k \"bd*4\" sometimes 1 mute", c).is_empty()));
+        // Deux pistes, ou deux `sometimes` sur la même, ne tirent pas ensemble.
+        let other: Vec<usize> = (0..200).map(|c| starts("j \"bd*4\" sometimes fast 2", c).len()).collect();
+        assert_ne!(n, other);
+        let both: Vec<usize> = (0..200).map(|c| starts("k \"bd*4\" sometimes fast 2 sometimes mute", c).len()).collect();
+        assert!([0usize, 4, 8].iter().all(|x| both.contains(x)), "aucune, l'une, l'autre");
+        assert!(p("k \"bd\" sometimes").is_err() && p("k \"bd\" sometimes 0.5").is_err() && p("k \"bd\" sometimes maybe").is_err());
+    }
+
+    #[test]
+    fn ply_et_off() {
+        assert_eq!(hits("k \"bd sn\" ply 2", 0), [(0.0, 0.25), (0.25, 0.25), (0.5, 0.25), (0.75, 0.25)]);
+        assert_eq!(hits("k \"bd ~ sn ~\" ply 3", 0).len(), 6);
+        assert_eq!(starts("k \"bd sn\" every 2 ply 2", 0).len(), 4);
+        assert_eq!(starts("k \"bd sn\" every 2 ply 2", 1).len(), 2);
+        assert!(p("k \"bd\" ply 0").is_err() && p("k \"bd\" ply 17").is_err() && p("k \"bd\" ply 1.5").is_err());
+        // off : une copie décalée s'ajoute, et ce qui dépasse la mesure revient au début de la suivante.
+        assert_eq!(starts("k \"bd ~ ~ ~\" off 1/8", 0), [0.0, 0.125]);
+        assert_eq!(starts("k \"bd ~ ~ ~\" off 0.125", 0), [0.0, 0.125]);
+        assert_eq!(starts("k \"~ ~ ~ bd\" off 1/2", 0), [0.25, 0.75]);
+        // Mesures paires : `bd` au début ; impaires : `sn` à la fin, dont la copie tombe dans la mesure paire suivante.
+        assert_eq!(starts("k \"<bd ~> ~ ~ <~ sn>\" off 1/2", 0), [0.0, 0.25, 0.5], "0.25 : la caisse claire de la mesure d'avant");
+        assert_eq!(starts("k \"<bd ~> ~ ~ <~ sn>\" off 1/2", 1), [0.75], "sa copie sort de la mesure, celle du kick est restée dans la précédente");
+        assert_eq!(starts("k \"bd ~ ~ ~\" off -1/8", 0), [0.0, 0.875]);
+        // Sur un synthé, la copie peut être transposée.
+        assert_eq!(chord_events("a pluck \"c3 ~ ~ ~\" off 1/8 12", 0), [(0.0, 48.0), (0.125, 60.0)]);
+        assert_eq!(chord_events("a pluck \"c3 ~ ~ ~\" off 1/8 -5", 0), [(0.0, 48.0), (0.125, 43.0)]);
+        assert_eq!(chord_events("a pluck \"c3 ~ ~ ~\" off 1/8", 0), [(0.0, 48.0), (0.125, 48.0)]);
+        // En variation : seulement les mesures visées.
+        assert_eq!(starts("k \"bd ~ ~ ~\" every 4 last off 1/8", 2), [0.0]);
+        assert_eq!(starts("k \"bd ~ ~ ~\" every 4 last off 1/8", 3), [0.0, 0.125]);
+        for bad in ["off", "off 0", "off 1", "off 3/2", "off 1/0", "off x"] {
+            assert!(p(&format!("k \"bd\" {bad}")).is_err(), "{bad}");
+        }
+        // La densité compte les copies.
+        assert!(p("k \"bd*1024\" off 1/8").is_err() && p("k \"bd*600\" ply 4").is_err());
+    }
+
+    #[test]
+    fn parametres_en_suite_et_au_hasard() {
+        let set = p("k \"bd\" gain <0.2 0.4 0.8> pan rand -1 1 lpf <200 800>").unwrap();
+        let pr = &set.tracks[0].params;
+        // Une valeur par mesure, qui boucle ; lue à la mesure du coup, pas au milieu.
+        assert_eq!([0.0, 1.0, 2.0, 3.0, 1.99, -1.0].map(|c| pr.gain.at(c)), [0.2, 0.4, 0.8, 0.2, 0.4, 0.8]);
+        assert_eq!([0.5, 1.5].map(|c| pr.lpf.at(c)), [200.0, 800.0]);
+        // Au hasard : dans les bornes, le même tirage au même instant, pas le même d'un coup à l'autre.
+        let draws: Vec<f32> = (0..200).map(|i| pr.pan.at(i as f64 * 0.25)).collect();
+        assert!(draws.iter().all(|v| (-1.0..=1.0).contains(v)));
+        assert_eq!(pr.pan.at(3.25), pr.pan.at(3.25));
+        let (lo, hi) = draws.iter().fold((1.0f32, -1.0f32), |(l, h), v| (l.min(*v), h.max(*v)));
+        assert!(lo < -0.8 && hi > 0.8, "{lo} … {hi}");
+        let mean = draws.iter().sum::<f32>() / draws.len() as f32;
+        assert!(mean.abs() < 0.2, "{mean}");
+        assert!(p("k \"bd\" gain <>").is_err() && p("k \"bd\" gain <a b>").is_err());
     }
 
     #[test]

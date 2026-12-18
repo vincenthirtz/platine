@@ -75,7 +75,7 @@
           "name": "support.function.lfo.platine"
         },
         {
-          "match": "\\b(fast|slow|rev|every|degrade|duck|scale|root|mute|sample|slice|arp|preset)\\b",
+          "match": "\\b(fast|slow|rev|ply|off|every|sometimes|last|degrade|duck|scale|root|mute|sample|slice|arp|preset)\\b",
           "name": "keyword.other.transform.platine"
         },
         {

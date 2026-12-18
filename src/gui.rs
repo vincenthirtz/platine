@@ -1628,6 +1628,9 @@ impl Gui {
                     row(ui, "Fréquence", format!("{} Hz", v.sr));
                     row(ui, "Tampon", format!("{} échantillons · {:.1} ms", v.block, v.buffer_ms()));
                     row(ui, "Latence", v.latency_text());
+                    if let Some(t) = v.input_text() {
+                        row(ui, "Latence d'entrée", t);
+                    }
                     row(
                         ui,
                         "Synchro",
@@ -6038,7 +6041,7 @@ fn dj_layout(text: &str, err_line: Option<usize>, track: Color32) -> egui::text:
                 let w = &rest[..end];
                 let color = if first && !indented {
                     if crate::lang::MASTER_KEYS.contains(&w) || matches!(w, "scene" | "map" | "let" | "preset") { BLUE } else { track }
-                } else if keyword(w) || matches!(w, "every" | "preset") {
+                } else if keyword(w) || matches!(w, "preset" | "last") {
                     VIOLET
                 } else if SOUNDS.contains(&w) {
                     ORANGE

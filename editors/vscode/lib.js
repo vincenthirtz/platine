@@ -33,7 +33,10 @@ const PARAMS = {
 
 const KEYS = {
   fast: 'Accélère le motif : `fast 2`.', slow: 'Ralentit le motif : `slow 2` = sur 2 mesures.', rev: 'Joue le motif à l\'envers.',
-  every: 'Une mesure sur N : `every 4 fast 2` (rev, fast N, slow N, mute, degrade P).',
+  every: 'Une mesure sur N : `every 4 fast 2` (rev, fast N, slow N, mute, degrade P, ply N, off T). `every 4 last` vise la dernière mesure du groupe, `every 8+6` la septième. Jusqu\'à 4 variations par piste.',
+  sometimes: 'Une mesure au hasard : `sometimes rev` (une sur deux), `sometimes 0.25 ply 2` (une sur quatre). Le tirage est le même à chaque passage.',
+  ply: 'Répète chaque coup sur place : `ply 2` double chaque note dans sa durée.',
+  off: 'Ajoute une copie décalée du motif : `off 1/8` (un écho d\'une croche), `off 1/16 12` (copie une octave au-dessus).',
   degrade: 'Supprime une part des notes au hasard : `degrade 0.3`.', duck: 'Sidechain : `duck kick 0.8` baisse la piste à chaque kick.',
   scale: 'Les nombres deviennent des degrés de gamme : `scale minor`.', root: 'Note de base de la gamme : `root c3`.',
   sample: 'Joue un sample par numéro de variante ou de tranche : `sample brk slice 8`.', slice: 'Découpe le sample en N tranches.',
@@ -45,7 +48,7 @@ const DRUMS = { bd: 'Grosse caisse.', sn: 'Caisse claire.', cp: 'Clap.', hh: 'Ch
 const SCALES = ['major', 'minor', 'dorian', 'phrygian', 'lydian', 'mixolydian', 'harmonic', 'pentamin', 'pentamaj', 'blues', 'chromatic'];
 const CHORDS = { maj: '0 4 7', min: '0 3 7', dim: '0 3 6', aug: '0 4 8', sus2: '0 2 7', sus4: '0 5 7', five: '0 7', six: '0 4 7 9', m6: '0 3 7 9', 7: '0 4 7 10', maj7: '0 4 7 11', min7: '0 3 7 10', dim7: '0 3 6 9', m7b5: '0 3 6 10', 9: '0 4 7 10 14', maj9: '0 4 7 11 14', min9: '0 3 7 10 14', add9: '0 4 7 14', min11: '0 3 7 10 14 17' };
 const ARP = { up: 'Du grave à l\'aigu.', down: 'De l\'aigu au grave.', updown: 'Monte, puis descend au pas suivant.', random: 'Ordre au hasard (reproductible).' };
-const EVERY_OPS = ['rev', 'fast', 'slow', 'mute', 'degrade'];
+const EVERY_OPS = ['rev', 'fast', 'slow', 'mute', 'degrade', 'ply', 'off'];
 const MAP_CC = ['filter', 'fader', 'eq', 'bpm', 'xfade', 'cuemix', 'cuevol', 'fxamt', 'macro', 'vol', 'pitch', 'jog'];
 const MAP_NOTE = ['mute', 'solo', 'kill', 'tap', 'back', 'play', 'nudge', 'scene', 'cue', 'cuepoint', 'sync', 'keylock', 'hot', 'loop', 'jump', 'echo', 'echoout', 'brake', 'roll', 'repeat', 'freeze', 'slip', 'keysync', 'pad', 'sample', 'spinback', 'fx'];
 const DECKS = ['a', 'b', 'c', 'd'];
@@ -147,7 +150,12 @@ function completions(line, col, prevLines, ctx) {
     case 'sample': return samples.map((s) => item(s, 'sample', 'Sample du dossier samples/'));
     case 'synth': return fromMap(WAVES, 'wave');
   }
-  if (words.length >= 2 && words[words.length - (startsNew ? 2 : 3)] === 'every') return EVERY_OPS.map((o) => item(o, 'keyword'));
+  // Après `every 4`, `every 4 last`, `sometimes` ou `sometimes 0.3` : l'opération à appliquer.
+  const done = startsNew ? words : words.slice(0, -1);
+  const [w1, w2, w3] = [done[done.length - 1], done[done.length - 2], done[done.length - 3]];
+  const ops = () => EVERY_OPS.map((o) => item(o, 'keyword'));
+  if (w2 === 'every') return [...ops(), item('last', 'keyword', 'La dernière mesure du groupe')];
+  if ((w3 === 'every' && w1 === 'last') || w1 === 'sometimes' || (w2 === 'sometimes' && /^[0-9.]+$/.test(w1))) return ops();
   if (PARAMS[prev]) return fromMap(LFO, 'function');
   const list = [...fromMap(PARAMS, 'param'), ...fromMap(KEYS, 'keyword')];
   // Juste après le nom d'une nouvelle piste : forme d'onde possible.

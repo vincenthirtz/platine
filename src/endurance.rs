@@ -39,11 +39,13 @@ const LENT_US: f64 = 2500.0;
 const POINTE_MAX_US: f64 = BLOCK as f64 / SR as f64 * 1e6 / 2.0;
 
 /// Le deuxième code du set : le scénario alterne avec `SET_DENSE`, comme une sauvegarde en live.
+/// Il passe par les variations de piste (`every`, `sometimes`, `ply`, `off`, vitesse à virgule),
+/// pour que le compte des allocations les couvre aussi.
 const SET_BIS: &str = "bpm 126
 kick \"bd*4\" gain 1.1
-hats \"hh*8\" gain 0.5 hpf 7000
-clap \"~ cp ~ [cp cp]\" verb 0.3
-perc \"rim(3,8)\" delay 0.3
+hats \"hh*8\" gain 0.5 hpf 7000 sometimes 0.3 ply 2 sometimes rev
+clap \"~ cp ~ [cp cp]\" verb 0.3 off 1/16 every 4 last fast 2
+perc \"rim(3,8)*1.5\" delay 0.3 every 2+1 ply 3
 bass saw \"c2 c2 eb2 g1\" lpf sin 300 2500 4 res 0.5 env 0.5 duck kick 0.8
 lead pluck \"<g4 bb4 c5 eb5>*4\" delay 0.4 verb 0.3
 pad supersaw \"<ab2'maj7 c3'min7>\" att 0.2 rel 1.5 verb 0.5 chorus 0.5

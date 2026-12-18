@@ -13,6 +13,9 @@ pub struct DiagView {
     pub block: u32,
     /// Latence de sortie mesurée par la carte son, en ms (None : elle ne la donne pas).
     pub latency_ms: Option<f32>,
+    /// L'entrée audio, en ms : l'âge du son à son arrivée (None : la carte ne date pas ses captures)
+    /// et son attente dans la file avant le mixage. None : pas d'entrée audio.
+    pub input_ms: Option<(Option<f32>, f32)>,
     /// Charge audio : dernier bloc, crête récente qui retombe d'elle-même (1.0 = tout le temps du bloc).
     pub cpu: (f32, f32),
     pub voices: u32,
@@ -35,6 +38,17 @@ impl DiagView {
             Some(ms) => format!("{ms:.1} ms (mesurée par la carte son)"),
             None => format!("≈ {:.1} ms (estimée : un tampon)", self.buffer_ms()),
         }
+    }
+
+    /// La latence de l'entrée audio en clair, de la capture jusqu'à la sortie (None : pas d'entrée).
+    /// La conversion dans la carte son elle-même (quelques ms) n'est vue par personne : elle n'y est pas.
+    pub fn input_text(&self) -> Option<String> {
+        let (age, wait) = self.input_ms?;
+        let out = self.latency_ms.unwrap_or_else(|| self.buffer_ms());
+        Some(match age {
+            Some(a) => format!("≈ {:.1} ms jusqu'à la sortie (capture {a:.1} + file {wait:.1} + sortie {out:.1}), hors conversion de la carte", a + wait + out),
+            None => format!("≈ {:.1} ms entre la file et la sortie (file {wait:.1} + sortie {out:.1}) ; la carte ne date pas ses captures", wait + out),
+        })
     }
 
     /// Un conseil d'après les incidents survenus depuis `base` (une lecture précédente).
@@ -64,6 +78,10 @@ impl Control {
             sr: shared.sr.load(Ordering::Relaxed),
             block: shared.block.load(Ordering::Relaxed),
             latency_ms: shared.measured_latency().map(|s| (s * 1000.0) as f32),
+            input_ms: shared.input_wait().map(|w| {
+                let age = crate::engine::INPUT_LAT_NS.load(Ordering::Relaxed);
+                ((age > 0).then_some(age as f32 * 1e-6), (w * 1000.0) as f32)
+            }),
             cpu: shared.cpu_diag(),
             voices: shared.voices.load(Ordering::Relaxed),
             counts: shared.diag_counts(),
@@ -85,6 +103,9 @@ impl Control {
             v.latency_text(),
             v.cue.as_deref().unwrap_or("aucun")
         ));
+        if let Some(t) = v.input_text() {
+            say(format!("  entrée audio{} · latence {t}", v.input_deck.map_or(String::new(), |d| format!(" sur le deck {}", deck_letter(d)))));
+        }
         let lim = shared.take_limiter_db();
         say(format!(
             "  charge audio {:.0} % (crête {:.0} %) · {} voix · limiteur {} · synchro {}",

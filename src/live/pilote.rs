@@ -11,7 +11,7 @@ impl Control {
                 let style = crate::pilot::Style::Equilibre;
                 self.automix = None;
                 self.autogain = true;
-                let mut p = Pilot::new(style);
+                let mut p = Pilot::new(style, self.tx.clone());
                 p.note(format!(
                     "aux commandes ({}) : je choisis, charge et enchaîne les morceaux{} — `pilote off` pour reprendre la main",
                     style.label(),
@@ -22,6 +22,7 @@ impl Control {
             }
             (false, true) => {
                 self.pilot = None;
+                self.tx.note("// pilote : coupé, tu as la main".into());
                 say("  pilote coupé : tu as la main (la transition en cours continue)");
             }
             _ => {}

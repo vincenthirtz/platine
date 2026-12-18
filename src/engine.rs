@@ -124,6 +124,9 @@ pub enum Timed {
 pub const AT_MAX: usize = 256;
 /// Échantillons perdus par l'entrée audio (son callback n'a pas accès à `Shared`).
 pub static INPUT_DROPS: AtomicU32 = AtomicU32::new(0);
+/// Âge du son de l'entrée audio quand il arrive dans Platine, en ns : le temps entre la capture
+/// par la carte son et son rappel, lissé (0 : la carte ne date pas ses captures).
+pub static INPUT_LAT_NS: AtomicU64 = AtomicU64::new(0);
 
 /// Places de la corbeille de secours du moteur (voir `Engine::dispose`).
 const SPILL: usize = 64;
@@ -320,6 +323,8 @@ pub struct Shared {
     pub block: AtomicU32,
     /// Latence de sortie mesurée par la carte son, en ns (u64::MAX : pas de mesure).
     out_lat_ns: AtomicU64,
+    /// Attente moyenne du son de l'entrée dans sa file avant le mixage, en ns (u64::MAX : pas d'entrée).
+    in_wait_ns: AtomicU64,
     /// Nombre de blocs rendus par la carte son (le gardien du flux voit s'il s'arrête).
     pub callbacks: AtomicU32,
     pub sr: AtomicU32,
@@ -382,6 +387,7 @@ impl Shared {
             starts: AtomicU32::new(0),
             block: AtomicU32::new(512),
             out_lat_ns: AtomicU64::new(u64::MAX),
+            in_wait_ns: AtomicU64::new(u64::MAX),
             callbacks: AtomicU32::new(0),
             sr: AtomicU32::new(48000),
             seq: AtomicU64::new(0),
@@ -517,6 +523,13 @@ impl Shared {
     /// Latence de sortie mesurée par la carte son (None : elle ne la donne pas).
     pub fn measured_latency(&self) -> Option<f64> {
         match self.out_lat_ns.load(Relaxed) {
+            u64::MAX => None,
+            ns => Some(ns as f64 * 1e-9),
+        }
+    }
+    /// Attente moyenne du son de l'entrée audio dans sa file, avant le mixage (None : pas d'entrée).
+    pub fn input_wait(&self) -> Option<f64> {
+        match self.in_wait_ns.load(Relaxed) {
             u64::MAX => None,
             ns => Some(ns as f64 * 1e-9),
         }
@@ -737,6 +750,8 @@ pub struct Engine {
     spill: Vec<Garbage>,
     // Entrée audio (platine vinyle, autre table…).
     input: Option<rtrb::Consumer<f32>>,
+    /// Attente moyenne dans la file de l'entrée, en secondes, lissée (négatif : pas encore mesurée).
+    in_wait: f64,
     input_deck: Option<usize>,
     tap: Option<rtrb::Producer<f32>>,
     tap_acc: f32,
@@ -880,6 +895,7 @@ impl Engine {
             at_next: f64::INFINITY,
             spill: Vec::with_capacity(SPILL),
             input: None,
+            in_wait: -1.0,
             input_deck: None,
             tap: None,
             tap_acc: 0.0,
@@ -1016,6 +1032,7 @@ impl Engine {
     /// Entrée rouverte après une coupure : nouveau tampon, même écoute pour le tempo.
     pub fn replace_input(&mut self, input: rtrb::Consumer<f32>) {
         self.input = Some(input);
+        self.in_wait = -1.0;
     }
 
     fn apply_mute(&mut self, hash: u64, on: bool) {
@@ -1583,6 +1600,11 @@ impl Engine {
             while c.slots() > max {
                 let _ = c.pop();
             }
+            // Attente moyenne dans la file = remplissage moyen / débit. Relevé avant de lire ce bloc :
+            // la moitié du bloc en moins donne le remplissage au milieu du bloc.
+            let wait = (c.slots() as f64 - out.len() as f64 * 0.5).max(0.0) / 2.0 / self.sr as f64;
+            self.in_wait = if self.in_wait < 0.0 { wait } else { self.in_wait + (wait - self.in_wait) * 0.02 };
+            self.shared.in_wait_ns.store((self.in_wait * 1e9) as u64, Relaxed);
         }
         let (mut pl, mut pr, mut gmin, mut ss) = (0f32, 0f32, 1f32, 0f32);
         for fr in out.as_chunks_mut::<2>().0 {
@@ -3052,11 +3074,27 @@ mod tests {
             sum += buf.iter().map(|x| (*x as f64).powi(2)).sum::<f64>();
         }
         assert!(sum > 10.0, "l'entrée sort par le deck D : {sum}");
+        // La file est lue aussi vite qu'elle se remplit : un bloc y entre, le même bloc en sort. Son
+        // remplissage moyen est d'un demi-bloc, soit 256 images = 5,3 ms d'attente.
+        let wait = e.shared.input_wait().expect("l'entrée est là : son attente est mesurée");
+        assert!((wait - 256.0 / 48000.0).abs() < 1e-4, "{wait}");
         let mut n = 0;
         while tap_c.pop().is_ok() {
             n += 1;
         }
         assert_eq!(n, 40 * 512 / TAP_DECIM as usize, "écoute décimée pour `follow`");
+        // Un bloc d'avance dans la file : l'attente monte d'autant (16 ms), lissée.
+        for _ in 0..1024 {
+            let _ = prod.push(0.0);
+        }
+        for _ in 0..400 {
+            for _ in 0..1024 {
+                let _ = prod.push(0.0);
+            }
+            e.process(&mut buf);
+        }
+        let wait = e.shared.input_wait().unwrap();
+        assert!((wait - (256.0 + 512.0) / 48000.0).abs() < 2e-4, "{wait}");
         e.handle(Cmd::Eject(3));
         assert_eq!(e.input_deck, None);
     }

@@ -647,6 +647,8 @@ pub struct Pilot {
     pub next: Option<NextUp>,
     /// Dernières décisions, la plus récente en dernier.
     pub log: std::collections::VecDeque<String>,
+    /// Le journal du mix : chaque décision y est notée, à son instant (`// pilote : …`).
+    tx: Tx,
     /// Morceaux écartés pour ce choix (« autre », chargement raté).
     skip: Vec<PathBuf>,
     /// Silence entendu pendant la lecture (secondes) : filet de sécurité.
@@ -677,13 +679,15 @@ pub struct NextUp {
 }
 
 impl Pilot {
-    fn new(style: crate::pilot::Style) -> Pilot {
-        Pilot { style, fx: 1, next: None, log: Default::default(), skip: Vec::new(), quiet: 0.0, glide: None, holding: false, played: Vec::new(), starved: false, mixes: 0 }
+    fn new(style: crate::pilot::Style, tx: Tx) -> Pilot {
+        Pilot { style, fx: 1, next: None, log: Default::default(), tx, skip: Vec::new(), quiet: 0.0, glide: None, holding: false, played: Vec::new(), starved: false, mixes: 0 }
     }
 
     fn note(&mut self, msg: impl Into<String>) {
         let msg = msg.into();
         say(format!("  pilote : {msg}"));
+        // Dans le script du mix : une note datée, que le rendu ignore (une seule ligne).
+        self.tx.note(format!("// pilote : {}", msg.replace('\n', " ")));
         self.log.push_back(format!("{} {msg}", crate::session::clock_now()));
         while self.log.len() > 40 {
             self.log.pop_front();

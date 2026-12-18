@@ -15,7 +15,11 @@
 //! 0:00.000  a cue 31.25 play
 //! 1:02.437  xf 0.5 8
 //! 1:05.020  b eq 0 0
+//! 1:05.020  // pilote : « Un » → « Deux » : fondu sur 16 mesures — même tonalité
 //! ```
+//!
+//! Une ligne `// …` datée est une note : le pilote y écrit ses décisions et leur raison. Elle
+//! reste dans le script, le rendu l'ignore.
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -291,6 +295,10 @@ pub fn parse(script: &str) -> Result<Vec<(f64, Step)>, String> {
         let (t, rest) = line.split_once(char::is_whitespace).ok_or_else(err)?;
         let t = time_parse(t).ok_or_else(err)?;
         let rest = rest.trim();
+        // Une note datée (une décision du pilote) : rien à rejouer.
+        if rest.starts_with("//") {
+            continue;
+        }
         let w: Vec<&str> = rest.split_whitespace().collect();
         let step = match w.first().copied() {
             Some("fin") => Step::End,
@@ -580,8 +588,10 @@ mod tests {
         j.push_at_start("code c \"D:\\sets\\jam.dj\"\nbpm 124\nkick \"bd*4\"".into());
         j.push_at_start("stems a on".into());
         j.lines.push((61.5, "a eq 0 0".into()));
+        j.lines.push((61.5, "// pilote : « Un » → « Deux » : fondu sur 16 mesures".into()));
         let text = j.text("// test\n", false);
         assert!(text.contains("          | kick \"bd*4\""), "{text}");
+        assert!(text.contains("1:01.500  // pilote : « Un » → « Deux »"), "la note du pilote est datée : {text}");
         let steps = parse(&format!("{text}1:10.000  fin\n")).unwrap();
         assert_eq!(steps.len(), 6);
         assert!(matches!(&steps[1].1, Step::Track { deck: 0, gain, keylock: false, path } if (*gain - 1.12).abs() < 1e-6 && path.ends_with("Un morceau.flac")));

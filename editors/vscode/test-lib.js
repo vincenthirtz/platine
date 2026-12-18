@@ -38,7 +38,12 @@ assert.deepStrictEqual(labels('map cc 19 ch 2 vol '), ['a', 'b', 'c', 'd']);
 assert.ok(labels('map cc 4 eq ').includes('b') && labels('map cc 4 eq ').includes('low'), 'eq : deck ou bande');
 assert.deepStrictEqual(labels('map cc 4 eq b '), ['low', 'mid', 'high']);
 assert.deepStrictEqual(labels('scene drop '), ['kick', 'bass']);
-assert.ok(labels('kick "bd" every 4 ').includes('rev'));
+assert.ok(labels('kick "bd" every 4 ').includes('rev') && labels('kick "bd" every 4 ').includes('last'));
+assert.ok(labels('kick "bd" every 4 last ').includes('ply') && !labels('kick "bd" every 4 last ').includes('last'));
+assert.ok(labels('kick "bd" sometimes ').includes('off') && labels('kick "bd" sometimes 0.25 ').includes('rev'));
+assert.ok(labels('kick "bd" sometimes rev ').includes('gain'), 'après l\'opération : la suite des paramètres');
+assert.ok(labels('kick "bd" ').includes('sometimes') && labels('kick "bd" ').includes('ply') && labels('kick "bd" ').includes('off'));
+assert.ok(lib.hover('sometimes').includes('hasard') && lib.hover('ply').includes('Répète') && lib.hover('off').includes('décalée'));
 // Survol
 assert.ok(lib.hover('chorus').includes('Chorus'));
 assert.ok(lib.hover("c3'min7").includes('0 3 7 10'));

@@ -1174,7 +1174,10 @@ Pendant que tu mixes, Platine écrit la soirée dans un script `.mix` lisible : 
 1:30.512  code c "D:\mix\sets\monset.dj"
           | bpm 124
           | kick "bd*4"
+2:10.004  // pilote : « Morceau » → « Suivant » : fondu sur 16 mesures, mesure 81 (dans 2:39) — même tonalité, tempos proches
 ```
+
+Les lignes `// pilote : …` sont les décisions du pilote automatique, notées à leur instant avec leur raison : ce qu'il garde, ce qu'il choisit ensuite, la transition prévue, un tempo qui glisse, un morceau écarté. Ce sont des notes pour relire la soirée : le rendu et la timeline les ignorent.
 
 | | |
 |---|---|
@@ -1278,6 +1281,7 @@ Le `bpm` du fichier ne s'impose que si tu le modifies : une rampe lancée en con
 | `0..7` | suite de nombres | `"0..7"` = `"0 1 2 3 4 5 6 7"` |
 | `a*4` | répète dans le pas | `"hh*8"` |
 | `a/2` | s'étale sur 2 mesures | `"[c3 e3]/2"` |
+| `a*1.5` `a/1.5` | vitesse à virgule : le motif se décale d'une mesure à l'autre | `"[bd sn hh]*1.5"` |
 | `a?` `a?0.3` | aléatoire (50 % / 30 % d'absence) | `"hh*16?"` |
 | `a(3,8)` `a(3,8,2)` | euclidien : k coups sur n, rotation | `"bd(5,8)"` |
 | `a!3` `a !` | duplique | `"bd!3 sn"` |
@@ -1292,7 +1296,8 @@ Le hasard est reproductible : la même mesure donne le même tirage à chaque pa
 - Les nombres d'un rythme euclidien s'écrivent en clair : `"bd(3,8,<1 2>)"` est refusé, `"<bd(3,8,1) bd(3,8,2)>"` passe.
 - Un motif tient sur **une ligne** : seuls les paramètres continuent sur la ligne suivante. Un motif trop long se découpe avec `let` (voir [Variables et presets](#variables-et-presets)).
 - `arp` répartit les notes de l'accord sur la durée du pas : trois notes font un triolet, quatre des doubles-croches, cinq un quintolet.
-- `every N` agit sur la première mesure de chaque groupe de N. Pour une variation en fin de phrase : `"<a a a b>"`.
+- `every N` agit sur la première mesure de chaque groupe de N. Pour une variation en fin de phrase : `every 4 last` (la dernière mesure du groupe), ou `every 8+6` pour viser la septième mesure sur huit.
+- `off` est une clé de piste (`off 1/8`) ; pour couper une piste, c'est la commande `mute`.
 
 ### Sons
 
@@ -1360,7 +1365,12 @@ Une valeur animée est lue **au départ de chaque note** : une note tenue garde 
 |---|---|
 | `fast 2` / `slow 2` | double / divise la vitesse du motif |
 | `rev` | motif à l'envers |
-| `every 4 fast 2` | une mesure sur 4 : `rev`, `fast N`, `slow N`, `mute`, `degrade P` |
+| `fast 1.5` | vitesse à virgule : une fois et demie par mesure, le motif retombe sur le temps toutes les 2 mesures (polyrythmie) |
+| `ply 2` | répète chaque coup sur place, dans sa durée (`ply 3` : triolets de roulement) |
+| `off 1/8` | ajoute une copie du motif décalée d'une croche ; `off 1/16 12` la transpose d'une octave, `off -1/8` la place avant |
+| `every 4 fast 2` | une mesure sur 4 : `rev`, `fast N`, `slow N`, `mute`, `degrade P`, `ply N`, `off T` |
+| `every 4 last rev` | la **dernière** mesure de chaque groupe de 4 ; `every 8+6 mute` : la septième sur huit |
+| `sometimes rev` | une mesure sur deux, au hasard ; `sometimes 0.25 ply 2` : une sur quatre |
 | `degrade 0.3` | supprime 30 % des notes au hasard |
 | `duck kick 0.8` | **sidechain** : la piste baisse à chaque coup de `kick` (pompage house/techno) |
 
@@ -1420,12 +1430,14 @@ Certaines lignes sont valides mais louches : Platine les joue quand même et l'a
 
 Le **CPU %** en haut de la fenêtre est la charge audio : la part du temps de chaque tampon passée à calculer le son (100 % = décrochage). Clic dessus, ou `diag` en console :
 
-- **chaîne** : sortie et casque, fréquence, taille du tampon de sortie (échantillons et ms), latence de sortie, entrée audio, synchro (interne, Ableton Link, horloge MIDI), transport ;
+- **chaîne** : sortie et casque, fréquence, taille du tampon de sortie (échantillons et ms), latence de sortie, entrée audio et sa latence, synchro (interne, Ableton Link, horloge MIDI), transport ;
 - **charge** : crête et valeur actuelle, voix, réduction du limiteur ;
 - **incidents**, depuis le lancement et depuis ta dernière remise à zéro : rappels en retard de la carte son, blocs trop longs à calculer, blocs muets (moteur occupé), pertes de l'enregistreur et de l'entrée audio, coups non joués (mesure trop chargée), actions datées perdues, libérations sur le fil audio, rappels où le fil audio a alloué de la mémoire ;
 - un **conseil** quand un incident arrive (tampon plus grand, applications à fermer, disque plus rapide…).
 
 La **latence de sortie** est celle que la carte son annonce à chaque rappel : le temps entre le calcul d'un bloc et le moment où elle le joue (ce qui attend déjà dans son tampon, plus son propre délai). Elle est souvent bien plus longue que le tampon seul : 40 ms pour un tampon de 10 ms n'a rien d'anormal sous Windows. C'est cette valeur, lissée, qui cale l'horloge MIDI, Ableton Link et le tap tempo sur ce qu'on entend. Si la carte ne l'annonce pas, Platine l'estime à un tampon et le diagnostic le dit (« estimée »). Ce qui se passe après la carte son (une table de mixage numérique, des enceintes sans fil) reste invisible : `--midi-offset` sert à ça.
+
+Avec une entrée audio (platine vinyle, micro, autre table), le diagnostic donne aussi la **latence d'entrée**, de la capture jusqu'à la sortie : l'âge du son quand il arrive dans Platine (la carte son date chaque paquet capturé), son attente dans la file avant le mixage (bornée à 20 ms), et la latence de sortie. La conversion dans la carte elle-même, quelques millisecondes, n'est datée par personne : elle n'est pas comptée. Si la carte ne date pas ses captures, le diagnostic le dit et ne donne que la file et la sortie.
 
 ### Banc d'essai
 

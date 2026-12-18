@@ -139,7 +139,9 @@ impl Timeline {
                 let timed = (!line.starts_with('|') && !line.starts_with("//"))
                     .then(|| line.split_once(char::is_whitespace))
                     .flatten()
-                    .and_then(|(t, rest)| Some((time_parse(t)?, rest.trim().to_string())));
+                    .and_then(|(t, rest)| Some((time_parse(t)?, rest.trim().to_string())))
+                    // Une note datée (`1:02.000  // pilote : …`) n'est pas un geste : elle reste telle quelle.
+                    .filter(|(_, body)| !body.starts_with("//"));
                 Row { raw: raw.to_string(), timed, dirty: false }
             })
             .collect();
