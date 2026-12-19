@@ -2,6 +2,17 @@
 
 Les versions de Platine, de la plus récente à la plus ancienne. Chaque entrée dit ce qui change pour la personne qui joue ; le détail technique est dans l'historique git.
 
+## 0.32.0 — 2026-12-19
+
+**Séquenceur**
+- Corrigé : sur une piste vidée (bouton ×), le coup posé ensuite écrivait le nom de la piste au lieu d'un son (`open "~ ~ ~ open"`), et le set ne se lisait plus : « son inconnu 'open' ». Le coup reprend maintenant le son que la piste avait. À défaut (fenêtre rouverte après un redémarrage), Platine choisit d'après le nom de la piste : `oh` pour `open`, `hh` pour `hats`, une note pour un synthé, la première tranche pour un sample découpé.
+- Un clic ne peut plus casser un set : si le motif ne se lisait plus, rien n'est écrit et le journal dit pourquoi. Un set déjà en erreur reste modifiable.
+- Corrigé : le clavier MIDI armé sur une piste de batterie au motif avancé (`hats "[~ hh]*4"`) enregistrait lui aussi le nom de la piste.
+
+Tests : 298 (Rust) + extension VS Code. L'un d'eux vide puis rallume chaque piste des 36 sets tout faits.
+
+Pas vérifié : les clics dans la fenêtre du séquenceur.
+
 ## 0.31.0 — 2026-12-18
 
 **Copier les erreurs**

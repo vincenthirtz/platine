@@ -1075,6 +1075,33 @@ fn clavier_enregistre_dans_le_set() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Un clic du séquenceur n'écrit pas un motif qui casserait le set ; un set déjà cassé se répare ;
+/// et le clavier armé sur un motif avancé enregistre un vrai son, pas le nom de la piste.
+#[test]
+fn sequenceur_ne_casse_pas_le_set() {
+    let dir = std::env::temp_dir().join(format!("platine-seq-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let set = dir.join("monset.dj");
+    let v1 = "bpm 120\nopen \"~ ~ oh ~\"\nhats \"[~ hh]*4\"\n";
+    std::fs::write(&set, v1).unwrap();
+    let (tx, _rx) = mpsc::channel();
+    let mut c = Control::new(tx, false, Vec::new());
+    c.load(0, &set).unwrap();
+    let pas = |s: &str| (0..16).map(|i| (i == 6).then(|| s.to_string())).collect::<Vec<_>>();
+    let e = c.steps_edit(0, false, "open", &pas("open")).unwrap_err();
+    assert!(e.contains("rien n'est écrit") && e.contains("son inconnu 'open'"), "{e}");
+    assert_eq!(std::fs::read_to_string(&set).unwrap(), v1);
+    c.steps_edit(0, false, "open", &pas("oh")).unwrap();
+    // Cassé à la main : le séquenceur peut le remettre d'aplomb.
+    std::fs::write(&set, v1.replace("oh", "open")).unwrap();
+    c.steps_edit(0, false, "open", &pas("oh")).unwrap();
+    assert!(lang::parse(&std::fs::read_to_string(&set).unwrap(), Default::default()).is_ok());
+    c.keys_arm(0, "hats", None);
+    assert_eq!(c.keys.as_ref().unwrap().drum.as_ref().unwrap().1, "hh");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Séquenceur : sur le set qui joue, ou sur une copie chargée sur un deck libre (en face sur le
 /// crossfader), réutilisée ensuite ; une nouvelle copie si la première a été éjectée.
 #[test]

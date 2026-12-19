@@ -107,7 +107,7 @@ fn mutate_bar(name: &str, s: &mut [Option<String>], rng: &mut Rng, key: Option<K
         }
     } else {
         let kick = is_kick(name, s);
-        let main = steps::main_sound(s, name);
+        let main = steps::main_sound(s)?;
         let hat = main == "hh";
         let choice = rng.below(if hat { 4 } else { 3 });
         match choice {

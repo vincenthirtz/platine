@@ -216,7 +216,7 @@ impl Gui {
     /// Séquenceur 16 pas du set du deck `d` : les motifs simples deviennent des grilles à cliquer.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn steps_window(&mut self, ctx: &egui::Context, d: usize, path: &Path, name: &str, tracks: &[(String, bool)], fork: Option<(usize, PathBuf)>, acts: &mut Acts) {
-        use crate::steps::{STEPS, from_steps, main_sound, replace, rows, to_steps};
+        use crate::steps::{STEPS, fallback_sound, from_steps, main_sound, replace, rows, to_steps};
         let new_set = self.steps_new[d];
         // Le deck dont on montre le code : celui du set, ou celui de sa copie de travail.
         let (sd, path) = match &fork {
@@ -234,6 +234,9 @@ impl Gui {
         let head = on.then(|| ((self.shared.pos_now().rem_euclid(1.0)) * STEPS as f64) as usize);
         let screen = ctx.content_rect();
         let x = if self.left == d { screen.center().x + 8.0 } else { screen.left() + 16.0 };
+        // Une copie de travail garde les sons de son original.
+        let stem = path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
+        let set_key = stem.split(" (copie").next().unwrap_or(&stem).to_string();
         let mut open = true;
         let mut write: Option<(String, Vec<Option<String>>)> = None;
         egui::Window::new(RichText::new(format!("Séquenceur — {name} (deck {})", deck_letter(d))).color(GOLD))
@@ -287,7 +290,20 @@ impl Gui {
                                 .on_hover_text("Motif avancé (crochets, alternances, euclidiens…) : modifie-le dans ✎ CODE");
                             return;
                         };
-                        let sound = main_sound(&steps, &row.name);
+                        // Piste vide : le son qu'elle avait, sinon d'après son nom (jamais un nom qui ne se joue pas).
+                        let key = (set_key.clone(), row.name.clone());
+                        let sound = match main_sound(&steps) {
+                            Some(s) => {
+                                if self.steps_sound.get(&key) != Some(&s) {
+                                    self.steps_sound.insert(key, s.clone());
+                                }
+                                s
+                            }
+                            None => self.steps_sound.get(&key).cloned().unwrap_or_else(|| {
+                                let c = self.ctl.lock().unwrap();
+                                fallback_sound(&row.name, row.kind, |s| c.has_sample(sd, s))
+                            }),
+                        };
                         for (i, st) in steps.iter().enumerate() {
                             if i > 0 && i % 4 == 0 {
                                 ui.add_space(5.0);

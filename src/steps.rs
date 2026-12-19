@@ -15,6 +15,18 @@ pub struct Row {
     /// Position du motif dans le texte (sans les guillemets).
     pub at: std::ops::Range<usize>,
     pub pattern: String,
+    pub kind: Kind,
+}
+
+/// Ce qu'écrivent les pas d'une piste.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    /// Des sons (`bd`, `oh`, un sample).
+    Sounds,
+    /// Des notes : piste de synthé (`bass saw "…"`).
+    Notes,
+    /// Des numéros de tranche ou de variante (`amen "0 3" sample brk slice 8`).
+    Slices,
 }
 
 /// Mots en tête de ligne qui ne sont pas des pistes.
@@ -22,15 +34,24 @@ const NOT_TRACKS: [&str; 8] = ["bpm", "swing", "quant", "delaytime", "delayfb", 
 
 /// Les pistes du set, dans l'ordre du fichier, avec leur premier motif entre guillemets.
 pub fn rows(src: &str) -> Vec<Row> {
-    let mut out = Vec::new();
+    let mut out: Vec<Row> = Vec::new();
     let mut start = 0;
+    let slices = |params: &str| params.split_whitespace().any(|w| w.eq_ignore_ascii_case("sample"));
+    // La ligne d'avant est une piste : une ligne en retrait porte la suite de ses paramètres.
+    let mut open = false;
     for line in src.split_inclusive('\n') {
         let base = start;
         start += line.len();
+        let code = line.split("//").next().unwrap_or("");
         if line.starts_with([' ', '\t']) {
+            if let Some(r) = out.last_mut().filter(|r| open && r.kind == Kind::Sounds && slices(code)) {
+                r.kind = Kind::Slices;
+            }
             continue;
         }
-        let code = line.split("//").next().unwrap_or("");
+        if !code.trim().is_empty() {
+            open = false;
+        }
         let Some(name) = code.split_whitespace().next() else { continue };
         if NOT_TRACKS.contains(&name) || !name.chars().all(|c| c.is_alphanumeric() || c == '_') {
             continue;
@@ -42,7 +63,16 @@ pub fn rows(src: &str) -> Vec<Row> {
         let Some(q0) = code.find('"') else { continue };
         let Some(len) = code[q0 + 1..].find('"') else { continue };
         let at = base + q0 + 1..base + q0 + 1 + len;
-        out.push(Row { name: name.to_string(), pattern: src[at.clone()].to_string(), at });
+        let synth = code[..q0].split_whitespace().nth(1).map(str::to_lowercase).is_some_and(|w| w == "synth" || crate::voice::Wave::from_name(&w).is_some());
+        let kind = if synth {
+            Kind::Notes
+        } else if slices(&code[q0 + 1 + len..]) {
+            Kind::Slices
+        } else {
+            Kind::Sounds
+        };
+        open = true;
+        out.push(Row { name: name.to_string(), pattern: src[at.clone()].to_string(), at, kind });
     }
     out
 }
@@ -91,8 +121,8 @@ pub fn from_steps(steps: &[Option<String>]) -> String {
     toks.join(" ")
 }
 
-/// Le son à poser quand on allume un pas : le plus fréquent du motif, sinon le nom de la piste.
-pub fn main_sound(steps: &[Option<String>], track: &str) -> String {
+/// Le son à poser quand on allume un pas : le plus fréquent du motif. None si la piste est vide.
+pub fn main_sound(steps: &[Option<String>]) -> Option<String> {
     let mut best: Option<(&str, usize)> = None;
     for s in steps.iter().flatten() {
         let n = steps.iter().flatten().filter(|o| *o == s).count();
@@ -100,7 +130,34 @@ pub fn main_sound(steps: &[Option<String>], track: &str) -> String {
             best = Some((s, n));
         }
     }
-    best.map_or_else(|| track.to_string(), |(s, _)| s.to_string())
+    best.map(|(s, _)| s.to_string())
+}
+
+/// Ce que joue une piste d'après son nom, quand rien d'autre ne le dit : un début de nom, un son.
+const BY_NAME: [(&str, &str); 24] = [
+    ("open", "oh"), ("hat", "hh"), ("top", "hh"), ("tamb", "hh"), ("charl", "hh"),
+    ("snare", "sn"), ("roll", "sn"), ("roul", "sn"), ("ghost", "sn"), ("fill", "sn"), ("caisse", "sn"),
+    ("clap", "cp"), ("kick", "bd"), ("shak", "sh"), ("crash", "cy"), ("ride", "rd"),
+    ("tom", "mt"), ("conga", "mt"), ("bongo", "mt"), ("timb", "mt"),
+    ("cow", "cb"), ("bell", "cb"), ("clav", "cl"), ("guiro", "cl"),
+];
+
+/// Le son d'une piste vide. Le nom de la piste n'en est un que s'il se joue : un sample du set
+/// (`sample` le dit) ou un son intégré (`kick`, `rim`) ; sinon le plus proche (`open` : `oh`,
+/// `hats` : `hh`), à défaut `rim`. Une piste de synthé reçoit une note, un sample
+/// découpé sa première tranche.
+pub fn fallback_sound(track: &str, kind: Kind, sample: impl Fn(&str) -> bool) -> String {
+    let name = track.to_lowercase();
+    match kind {
+        Kind::Notes if ["bass", "sub", "rumble"].iter().any(|b| name.contains(b)) => return "c2".into(),
+        Kind::Notes => return "c4".into(),
+        Kind::Slices => return "0".into(),
+        Kind::Sounds => {}
+    }
+    if sample(&name) || crate::voice::Drum::from_name(&name).is_some() {
+        return name;
+    }
+    BY_NAME.iter().find(|(n, _)| name.starts_with(n)).map_or("rim", |(_, s)| s).into()
 }
 
 /// Le texte du set avec le motif d'une piste remplacé.
@@ -139,6 +196,35 @@ mod tests {
         }
     }
 
+    /// Une piste vidée puis rallumée : le son posé se lit toujours, quel que soit le nom de la piste.
+    #[test]
+    fn son_d_une_piste_vide() {
+        let son = |t: &str| fallback_sound(t, Kind::Sounds, |s| s == "vox");
+        assert_eq!([son("open"), son("hats"), son("toms"), son("snare2")], ["oh", "hh", "mt", "sn"]);
+        assert_eq!([son("kick"), son("rim"), son("vox"), son("machin")], ["kick", "rim", "vox", "rim"]);
+        assert_eq!([fallback_sound("bass", Kind::Notes, |_| false), fallback_sound("lead", Kind::Notes, |_| false)], ["c2", "c4"]);
+        let r = rows("a \"0 1\" sample brk\nb \"0\" gain 1\n\n  // suite\n  sample brk slice 8\nbass saw \"c2\"\nc \"bd\" // sample\n");
+        assert_eq!(r.iter().map(|r| r.kind).collect::<Vec<_>>(), [Kind::Slices, Kind::Slices, Kind::Notes, Kind::Sounds]);
+        // Toutes les pistes de tous les sets tout faits, vidées puis rallumées sur un pas.
+        let bank = std::sync::Arc::new(crate::samples::SampleBank::load(std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/sets/samples"))).0);
+        let mut n = 0;
+        for f in std::fs::read_dir(concat!(env!("CARGO_MANIFEST_DIR"), "/sets")).unwrap().flatten().map(|e| e.path()) {
+            if f.extension().is_none_or(|e| e != "dj") {
+                continue;
+            }
+            let src = std::fs::read_to_string(&f).unwrap();
+            for row in rows(&src) {
+                let mut s = vec![None; STEPS];
+                s[4] = Some(fallback_sound(&row.name, row.kind, |x| bank.names.contains_key(x)));
+                let out = replace(&src, &row, &from_steps(&s));
+                let r = crate::lang::parse(&out, bank.clone());
+                assert!(r.is_ok(), "{} : {} {:?} : {}", f.display(), row.name, s[4], r.err().map(|e| e.msg).unwrap_or_default());
+                n += 1;
+            }
+        }
+        assert!(n > 200, "{n}");
+    }
+
     #[test]
     fn pistes_du_fichier() {
         let src = "bpm 128\n// kick \"x\"\nkick \"bd*4\" gain 1\n  hpf 300 \"y\"\nbass saw \"c2 ~ ~ c2\" // basse\nscene a kick\nhats   \"[~ hh]*4\"\n";
@@ -149,7 +235,7 @@ mod tests {
         let out = replace(src, &r[0], "bd ~ bd ~");
         assert!(out.contains("kick \"bd ~ bd ~\" gain 1\n"));
         assert_eq!(rows(&out)[1].pattern, "c2 ~ ~ c2", "les autres pistes ne bougent pas");
-        assert_eq!(main_sound(&to_steps("hh hh oh hh").unwrap(), "hats"), "hh");
-        assert_eq!(main_sound(&vec![None; STEPS], "kick"), "kick");
+        assert_eq!(main_sound(&to_steps("hh hh oh hh").unwrap()).as_deref(), Some("hh"));
+        assert_eq!(main_sound(&vec![None; STEPS]), None);
     }
 }

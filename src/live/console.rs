@@ -14,6 +14,12 @@ impl Control {
             return Err(format!("le motif de « {track} » est avancé : modifie-le dans ✎ CODE"));
         }
         let new = crate::steps::replace(&src, &row, &crate::steps::from_steps(steps));
+        // Un clic ne casse pas un set qui se lit (un set déjà en erreur, lui, reste modifiable).
+        if let Err(e) = self.check_set_src(deck, &new)
+            && self.check_set_src(deck, &src).is_ok()
+        {
+            return Err(format!("séquenceur : rien n'est écrit, le set ne se lirait plus ({})", e.msg));
+        }
         self.save_set_src(deck, &new)
     }
 

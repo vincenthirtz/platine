@@ -695,6 +695,8 @@ struct Gui {
     /// Edit en préparation, par deck : le morceau, et pour chaque section 0 (coupée), 1 ou 2 fois.
     edits: [(PathBuf, Vec<u8>); DECKS],
     steps_src: [Option<(PathBuf, String, Instant)>; DECKS],
+    /// Séquenceur : le dernier son de chaque piste (set, piste), pour la retrouver après l'avoir vidée.
+    steps_sound: std::collections::HashMap<(String, String), String>,
     /// Planificateur : fenêtre ouverte, durée (minutes), courbe, liste source.
     plan_open: bool,
     plan_minutes: f64,
@@ -815,6 +817,7 @@ impl Gui {
             capture_bars: 4,
             edits: Default::default(),
             steps_src: Default::default(),
+            steps_sound: Default::default(),
             plan_open: false,
             plan_minutes: 120.0,
             plan_curve: crate::plan::Curve::Plateau,

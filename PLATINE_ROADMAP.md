@@ -1,6 +1,6 @@
 # Platine — feuille de route technique
 
-Dernière mise à jour : 2026-12-18 (version 0.31.0).
+Dernière mise à jour : 2026-12-19 (version 0.32.0).
 
 Ce document part d'un **audit du code réel**, pas du README. Chaque constat renvoie à un fichier ; chaque chantier dit s'il est fait, en cours ou à faire. Un chantier n'est « fait » que s'il est implémenté et couvert par des tests.
 
@@ -16,10 +16,10 @@ Au moment de l'audit (0.24.0) :
 - **Tests** : 227. La couverture est très inégale : `live.rs` en a 43 et `engine.rs` 30, mais `gui.rs` (6 100 lignes) n'en a que 2.
 - **Concentration** : deux fichiers font 44 % du code. `live.rs` (11 300 lignes) contient le contrôleur, les commandes, les transitions, le pilote, les sorties audio et la session ; `gui.rs` (6 100 lignes) contient toute l'interface.
 
-Aujourd'hui (version 0.31.0) :
+Aujourd'hui (version 0.32.0) :
 
 - **Taille** : 49 230 lignes de Rust en 84 fichiers, et 36 sets tout faits compilés dans le programme.
-- **Tests** : 296 (dont 58 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 7 pour la bibliothèque, 7 pour la fenêtre, 5 pour les raccourcis).
+- **Tests** : 298 (dont 59 pour le contrôleur, 40 pour le moteur, 30 pour le langage et les motifs, 16 pour le lecteur, 7 pour la bibliothèque, 7 pour la fenêtre, 5 pour les raccourcis).
 - **Concentration** : `live.rs` est découpé en 18 fichiers sous `src/live/` ; le plus gros (`mod.rs`) fait 2 340 lignes. `gui.rs` est découpé à son tour en 21 fichiers sous `src/gui/`, un par panneau ; le plus gros (`mod.rs` : l'état, l'instantané, la boucle d'affichage) fait 1 390 lignes.
 
 ### 1.2 Fils d'exécution
@@ -216,4 +216,4 @@ Les priorités suivent la règle du projet : **jamais de fonctionnalité au prix
 
 ## 4. Journal des incréments
 
-Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.31.0.
+Le détail de ce qui a été fait, testé et ce qui reste, incrément par incrément, est dans [CHANGELOG.md](CHANGELOG.md), versions 0.25.0 à 0.32.0.

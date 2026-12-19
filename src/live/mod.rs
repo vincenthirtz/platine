@@ -1303,6 +1303,11 @@ impl Control {
         lang::parse(src, bank).map(|s| (s.tracks.len(), s.warnings))
     }
 
+    /// Le set du deck a-t-il un sample de ce nom (en minuscules) ?
+    pub fn has_sample(&self, deck: usize, name: &str) -> bool {
+        self.decks[deck].as_ref().is_some_and(|d| d.bank.names.contains_key(name))
+    }
+
     /// Les pistes d'un code pas encore enregistré, avec leur ligne (0 : la première) : pour montrer
     /// dans l'éditeur ce qu'il jouera. Vide si le code ne se lit pas.
     pub fn preview_set_src(&self, deck: usize, src: &str) -> Vec<(usize, Arc<lang::Track>)> {

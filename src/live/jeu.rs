@@ -2,6 +2,17 @@
 
 use super::*;
 
+/// Un son tel qu'il s'écrit dans un motif (`oh`, `brk`, `brk:2`, ou son numéro sur une piste `sample`).
+fn sound_name(v: &lang::Value, kind: crate::steps::Kind, bank: &crate::samples::SampleBank) -> Option<String> {
+    match v {
+        lang::Value::Slice { slice, .. } => Some(slice.to_string()),
+        lang::Value::Sample(id) if kind == crate::steps::Kind::Slices => bank.names.values().find_map(|ids| ids.iter().position(|i| i == id)).map(|i| i.to_string()),
+        lang::Value::Drum(d) => crate::voice::Drum::NAMES.split(' ').find(|n| crate::voice::Drum::from_name(n) == Some(*d)).map(str::to_string),
+        lang::Value::Sample(id) => bank.names.iter().find_map(|(n, ids)| ids.iter().position(|i| i == id).map(|i| if i == 0 { n.clone() } else { format!("{n}:{i}") })),
+        _ => None,
+    }
+}
+
 impl Control {
     // ─── Clavier MIDI ───────────────────────────────────────────────────────
 
@@ -73,7 +84,13 @@ impl Control {
                 let mut ev = Vec::new();
                 tr.pattern.query(0, 0.0, 1.0, &mut ev);
                 let row = crate::steps::rows(&src).into_iter().find(|r| r.name == name);
-                let sound = row.and_then(|r| crate::steps::to_steps(&r.pattern).map(|s| crate::steps::main_sound(&s, &name))).unwrap_or_else(|| name.clone());
+                // Le son écrit dans les prises : le plus fréquent d'un motif simple, le premier joué d'un
+                // motif avancé, sinon d'après le nom de la piste.
+                let kind = row.as_ref().map_or(crate::steps::Kind::Sounds, |r| r.kind);
+                let sound = row
+                    .and_then(|r| crate::steps::to_steps(&r.pattern).and_then(|s| crate::steps::main_sound(&s)))
+                    .or_else(|| ev.first().and_then(|e| sound_name(&e.v, kind, &f.bank)))
+                    .unwrap_or_else(|| crate::steps::fallback_sound(&name, kind, |s| f.bank.names.contains_key(s)));
                 let v = ev.first().map(|e| e.v).or_else(|| crate::voice::Drum::from_name(&sound).map(lang::Value::Drum)).unwrap_or(lang::Value::Drum(crate::voice::Drum::Bd));
                 Some((v, sound))
             }
